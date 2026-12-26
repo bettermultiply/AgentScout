@@ -1713,6 +1713,48 @@ mod delivery_tests {
     }
 
     #[test]
+    fn session_cache_admits_scratch_writes_but_rejects_and_invalidates_workspace_writes() {
+        use crate::control_plane::policy::PolicyMetric;
+        let root = "/var/tmp/ascout-live/work/output";
+        let workspace = format!("{root}/workspace");
+        let scratch = format!("{root}/tmp");
+        let read = format!("{workspace}/test_app.py");
+        let mut tree = SpeculativeTree::with_workspace_path("agent", format!("{root}/run"), &workspace).unwrap();
+        tree.agent_launch = Some(serde_json::from_value(json!({
+            "command":"node", "args":[], "cwd":workspace, "log":format!("{root}/run/agent.log"),
+            "env":{"TMPDIR":scratch},
+        })).unwrap());
+        tree.metrics.extend([PolicyMetric::ActionReads, PolicyMetric::ActionWrites]);
+        tree.create_authority("authority", "").unwrap();
+        let donor = candidate(&mut tree, "old-model");
+        let scratch_write = format!("{scratch}/pytest-of-nobody/");
+        for (branch, id, writes, truncated, retained) in [
+            (donor.as_str(), "test", vec![scratch_write.as_str()], false, vec!["test"]),
+            ("authority", "disjoint", vec!["/tmp/other", &format!("{workspace}/unrelated.py")], false, vec!["test"]),
+            ("authority", "state", vec![&format!("{root}/run/state.json")], false, vec!["test"]),
+            ("authority", "overlap", vec![scratch_write.as_str(), read.as_str()], false, vec![]),
+            ("authority", "unknown", vec![scratch_write.as_str()], true, vec![]),
+        ] {
+            let task_id = tree.execution_id.clone();
+            tree.handle_message(AgentMessage::ActionStarted {
+                task_id: task_id.clone(), branch_id: branch.into(), action_id: id.into(),
+                action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}),
+                parent_action_id: None, checkpoint: None, timestamp_ms: 10,
+            }).unwrap();
+            tree.handle_message(AgentMessage::ActionFinished {
+                task_id, branch_id: branch.into(), action_id: id.into(),
+                action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+                result: json!({"tool_name":"bash", "arguments":{"command":"python -m pytest"}, "exit_code":0}),
+                timestamp_ms: 20, evidence: Some(json!({
+                    "action_reads":{"paths":[read], "truncated":false},
+                    "action_writes":{"paths":writes, "truncated":truncated},
+                })),
+            }).unwrap();
+            assert_eq!(tree.session_reusable_tools.iter().map(|tool| tool.action_id.as_str()).collect::<Vec<_>>(), retained, "{id}");
+        }
+    }
+
+    #[test]
     fn session_cache_evicts_intersecting_writes_but_keeps_disjoint_writes() {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.session_reusable_tools.push_back(SessionReusableTool {

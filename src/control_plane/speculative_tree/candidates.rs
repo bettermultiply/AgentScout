@@ -495,14 +495,28 @@ impl SpeculativeTree {
         let Some(result) = fact.result.as_ref() else { return };
         let Some(read) = branch.progress.action_read_entries().into_iter().find(|entry| entry.action_id == action_id) else { return };
         if read.truncated { return; }
-        let writes = branch.progress.action_write_entries().into_iter()
-            .find(|entry| entry.action_id == action_id);
-        if !writes.as_ref().is_some_and(|write| !write.truncated && write.paths.is_empty()) { return; }
+        let writes = branch.progress.action_write_entries();
+        let workspace = self.workspace();
+        let scratch = self.agent_launch.as_ref().and_then(|launch| launch.env.get("TMPDIR"))
+            .map(std::path::Path::new);
+        let scratch_write = |path: &str| {
+            let path = std::path::Path::new(path);
+            workspace.is_absolute() && !path.starts_with(&workspace) && !workspace.starts_with(path)
+                && (path.starts_with("/tmp") && !path.starts_with(&self.workspace_root)
+                    || scratch.is_some_and(|root| {
+                        root.is_absolute() && !workspace.starts_with(root)
+                            && !self.workspace_root.starts_with(root) && path.starts_with(root)
+                    }))
+        };
+        if !writes.iter().find(|write| write.action_id == action_id).is_some_and(|write| {
+            !write.truncated && write.paths.iter().all(|path| scratch_write(path))
+        }) { return; }
         if branch.role == BranchRole::Candidate {
             let Some(authority) = self.authority_branch_id.as_ref().and_then(|id| self.branches.get(id)) else { return; };
             let overlaps = |paths: &BTreeSet<String>| conflict::paths_overlap(&read.paths, paths)
                 || conflict::dir_listings_overlap(&read.dir_listings, paths);
-            if branch.progress.write_summary().is_some_and(|(paths, truncated)| truncated || overlaps(&paths))
+            // The tool's own scratch writes are not evidence of divergence from Authority.
+            if writes.iter().any(|write| write.action_id != action_id && (write.truncated || overlaps(&write.paths)))
                 || authority.progress.write_summary().is_some_and(|(paths, truncated)| truncated || overlaps(&paths))
             { return; }
         }

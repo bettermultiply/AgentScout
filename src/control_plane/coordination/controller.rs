@@ -2222,17 +2222,17 @@ fn resolve_partial_acceptance(
                     }
                     continue;
                 }
-                let fact = facts.get(action).filter(|fact| {
+                if !facts.get(action).is_some_and(|fact| {
                     fact.kind == ActionKind::ToolExecution
                         && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
                         && fact.has_result
-                }).ok_or("invalid tool reuse at the current Authority boundary")?;
+                }) {
+                    return Err("invalid tool reuse at the current Authority boundary".into());
+                }
                 if !results.iter().any(|result| result.id == action) {
-                    let files = fact.default_files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
-                        path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
-                    }).collect::<Result<_, _>>()?;
+                    // The synthetic result carries output, not filesystem changes.
                     results.push(NotifiedResult {
-                        id: action.to_owned(), files,
+                        id: action.to_owned(), files: Vec::new(),
                         notification: "Matching tool result transferred.".into(),
                     });
                 }
@@ -2782,6 +2782,33 @@ mod partial_acceptance_tests {
                 assert!(partial.results[0].files.is_empty());
                 assert_eq!(partial.results[0].notification, "summary");
             }
+        }
+    }
+
+    #[test]
+    fn output_only_tool_reuse_does_not_materialize_scratch_directories() {
+        let scratch = "/var/tmp/ascout-live/work/output/tmp/pytest-of-nobody";
+        let facts = BTreeMap::from([("source".into(), ResultMetadata {
+            kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded,
+            has_result: true,
+            default_files: Ok(vec![scratch.into()]),
+            allowed_files: Ok([scratch.into()].into()),
+        })]);
+        let boundary = ToolReuseBoundary {
+            model_action_id: "model".into(),
+            targets: HashSet::from(["target".into()]),
+            sibling_sources: BTreeMap::new(),
+        };
+        for results in [json!([]), json!([{"id":"source", "files":[], "notification":"passed"}])] {
+            let partial = resolve_partial_acceptance(&facts, "candidate", &json!({
+                "results": results,
+                "reuse_tool_result": [{"source_action_id":"source", "target_action_id":"target"}],
+            }), false, Some(&boundary), false).unwrap();
+            let selection = partial.runtime_selection();
+            assert!(selection.is_notification_only());
+            assert_eq!(selection.results.len(), 1);
+            assert_eq!(partial.reuse.unwrap().len(), 1);
         }
     }
 
