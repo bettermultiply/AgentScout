@@ -1755,6 +1755,36 @@ mod delivery_tests {
     }
 
     #[test]
+    fn session_cache_ignores_verification_artifact_writes() {
+        use crate::control_plane::policy::PolicyMetric;
+        let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
+        tree.metrics.extend([PolicyMetric::ActionReads, PolicyMetric::ActionWrites]);
+        tree.create_authority("authority", "").unwrap();
+        let artifacts = ["/work/.pytest_cache/v/cache/nodeids", "/work/.benchmarks/", "/work/.git/index", "/work/tests/a.pyc"];
+        for (id, writes, expected) in [
+            ("first", artifacts.as_slice(), vec!["first"]),
+            ("second", artifacts.as_slice(), vec!["first", "second"]),
+            ("edit", ["/work/tests/test_app.py"].as_slice(), vec![]),
+        ] {
+            tree.handle_message(AgentMessage::ActionStarted {
+                task_id: String::new(), branch_id: "authority".into(), action_id: id.into(),
+                action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}),
+                parent_action_id: None, checkpoint: None, timestamp_ms: 10,
+            }).unwrap();
+            tree.handle_message(AgentMessage::ActionFinished {
+                task_id: String::new(), branch_id: "authority".into(), action_id: id.into(),
+                action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+                result: json!({"tool_name":"bash", "arguments":{"command":"python -m pytest"}}),
+                timestamp_ms: 20, evidence: Some(json!({
+                    "action_reads":{"paths":["/work/tests/test_app.py", "/work/.git/index"], "truncated":false},
+                    "action_writes":{"paths":writes, "truncated":false},
+                })),
+            }).unwrap();
+            assert_eq!(tree.session_reusable_tools.iter().map(|tool| tool.action_id.as_str()).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
     fn session_cache_evicts_intersecting_writes_but_keeps_disjoint_writes() {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.session_reusable_tools.push_back(SessionReusableTool {

@@ -1,6 +1,14 @@
 
 use super::*;
 use serde_json::json;
+fn tool_artifact(workspace: &std::path::Path, path: &str) -> bool {
+    let Ok(relative) = std::path::Path::new(path).strip_prefix(workspace) else { return false };
+    relative == std::path::Path::new(".git/index")
+        || relative.extension().is_some_and(|ext| ext == "pyc")
+        || relative.iter().any(|part| part.to_str().is_some_and(|part| matches!(part,
+            ".pytest_cache" | "__pycache__" | ".benchmarks" | ".mypy_cache" | ".ruff_cache" | ".coverage")))
+}
+
 impl SpeculativeTree {
     #[cfg(test)]
     pub(crate) fn start_candidate(
@@ -509,12 +517,14 @@ impl SpeculativeTree {
                     }))
         };
         if !writes.iter().find(|write| write.action_id == action_id).is_some_and(|write| {
-            !write.truncated && write.paths.iter().all(|path| scratch_write(path))
+            !write.truncated && write.paths.iter().all(|path| tool_artifact(&workspace, path) || scratch_write(path))
         }) { return; }
         if branch.role == BranchRole::Candidate {
             let Some(authority) = self.authority_branch_id.as_ref().and_then(|id| self.branches.get(id)) else { return; };
-            let overlaps = |paths: &BTreeSet<String>| conflict::paths_overlap(&read.paths, paths)
-                || conflict::dir_listings_overlap(&read.dir_listings, paths);
+            let overlaps = |paths: &BTreeSet<String>| {
+                let paths = paths.iter().filter(|path| !tool_artifact(&workspace, path)).cloned().collect();
+                conflict::paths_overlap(&read.paths, &paths) || conflict::dir_listings_overlap(&read.dir_listings, &paths)
+            };
             // The tool's own scratch writes are not evidence of divergence from Authority.
             if writes.iter().any(|write| write.action_id != action_id && (write.truncated || overlaps(&write.paths)))
                 || authority.progress.write_summary().is_some_and(|(paths, truncated)| truncated || overlaps(&paths))
@@ -539,6 +549,9 @@ impl SpeculativeTree {
         self.session_reusable_tools.retain(|old| !(old.branch_id == entry.branch_id && old.action_id == entry.action_id));
         if self.session_reusable_tools.len() == 64 { self.session_reusable_tools.pop_front(); }
         self.session_reusable_tools.push_back(entry);
+        let tool = self.session_reusable_tools.back().unwrap();
+        self.pending_records.push(json!({"message":"session_tool_cached", "branch_id":branch_id,
+            "action_id":action_id, "tool_name":tool.tool_name, "pool_size":self.session_reusable_tools.len()}));
     }
 
     pub(crate) fn invalidate_session_tool_cache(&mut self, branch_id: &str, action_id: &str) {
@@ -547,7 +560,13 @@ impl SpeculativeTree {
         let (write_paths, truncated) = branch.progress.action_write_entries().into_iter()
             .find(|entry| entry.action_id == action_id)
             .map_or_else(|| (BTreeSet::new(), true), |entry| (entry.paths, entry.truncated));
-        self.session_reusable_tools.retain(|tool| !tool.conflicts_with(&write_paths, truncated));
+        self.invalidate_session_tool_cache_for_writes(write_paths, truncated);
+    }
+
+    pub(super) fn invalidate_session_tool_cache_for_writes(&mut self, mut paths: BTreeSet<String>, truncated: bool) {
+        let workspace = self.workspace();
+        paths.retain(|path| !tool_artifact(&workspace, path));
+        self.session_reusable_tools.retain(|tool| !tool.conflicts_with(&paths, truncated));
     }
 
     pub(super) fn tool_source_pinned(&self, branch: &str) -> bool {
