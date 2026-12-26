@@ -1062,15 +1062,30 @@ class OrchestrateTest(unittest.TestCase):
             deviation['attribution_consistency']['target_saved_seconds'], 0.3 * len(STANDARDS['matrix']))
         self.assertEqual(deviation['cross_task_replication']['tasks_total'], len(STANDARDS['matrix']))
 
+        self.assertTrue((self.state / 'reviews/fact_table.json').is_file())
+        self.assertTrue((folder / 'fact_table.json').is_file())
+        self.assertTrue((folder / 'counterexamples.json').is_file())
+
         code, diag = self.run_cli('diagnose', '--focus', 'all')
         self.assertEqual(code, 0)
+        full_table = corpus.load(self.state / 'reviews/fact_table.json')
+        self.assertGreater(len(full_table['rows']), 0)
+        self.assertGreater(len(corpus.load(folder / 'fact_table.json')['rows']), 0)
         self.assertIn('fact_table', diag)
         self.assertEqual(diag['fact_table']['fact_version'], '1.0')
+        self.assertIn('fact_table_path', diag['fact_table'])
+        self.assertIn('action_type_break_stage_summary', diag['fact_table'])
+        self.assertIn('top_unbenefited_rows', diag['fact_table'])
+        self.assertLessEqual(len(diag['fact_table']['top_unbenefited_rows']), 20)
+        self.assertNotIn('rows', diag['fact_table'])
         self.assertIn('time_shares', diag)
         self.assertIn('timeline_summary', diag)
         self.assertIn('relative_to_tool', diag['time_shares'])
         self.assertIn('relative_to_model', diag['time_shares'])
         self.assertIn('relative_to_total', diag['time_shares'])
+        saved_diag = corpus.load(self.state / 'reviews/diagnosis.json')
+        self.assertEqual(saved_diag['fact_table'], diag['fact_table'])
+        self.assertNotIn('rows', saved_diag['fact_table'])
 
         code, facts = self.run_cli('facts')
         self.assertEqual(code, 0)
@@ -1085,6 +1100,115 @@ class OrchestrateTest(unittest.TestCase):
         self.assertEqual(evaluated['fact_version'], '1.0')
         self.assertGreater(evaluated['matched_count'], 0)
         self.assertIn('realistic_saved_seconds', evaluated)
+        self.assertIn('counterexamples', evaluated)
+        self.assertIn('contradicting_samples', evaluated['counterexamples'])
+        self.assertIn('boundary_risk_samples', evaluated['counterexamples'])
+        self.assertIn('formal_verification', evaluated)
+        self.assertTrue(evaluated['formal_verification']['passed'])
+
+
+    def test_holistic_track_skips_local_claim_gate_even_with_require_claim(self):
+        events = [
+            dict(message='task_started', t_ms=0),
+            dict(message='action_started', branch_id='authority', action_id='m1',
+                 action_kind='model_inference', t_ms=0, arguments={'model': 'mock'}),
+            dict(message='action_finished', branch_id='authority', action_id='m1',
+                 action_kind='model_inference', t_ms=1000, status='succeeded'),
+            dict(message='action_started', branch_id='authority', action_id='t1',
+                 action_kind='tool_execution', t_ms=1000, name='bash',
+                 arguments={'command': 'pytest -q'}),
+            dict(message='action_finished', branch_id='authority', action_id='t1',
+                 action_kind='tool_execution', t_ms=2000, status='succeeded'),
+            dict(message='task_completed', branch_id='authority', t_ms=2000, status='succeeded'),
+        ]
+        self._seed_historical_run(events)
+        pilot = STANDARDS['matrix'][0]
+        base_plan = {
+            'decision': 'continue', 'direction': 'holistic', 'objective': 'holistic',
+            'kind': 'general_logic', 'design': 'x',
+            'gain_upper_bound': {'metric': 'tool_mask', 'value': 0.5, 'unit': 'ratio', 'basis': 'x'},
+            'track': 'holistic_exploration',
+            'timeline_basis': 'compress model wait by 2s per task',
+            'pilot_instances': [pilot],
+            'fact_table_gap': ['model latency dimension'],
+        }
+        original_cfg = orchestrate._cfg
+
+        def require_claim_cfg(standards):
+            cfg = original_cfg(standards)
+            cfg['analysis'] = dict(cfg['analysis'], require_claim=True)
+            return cfg
+
+        for claim in (None, {'target_filter': {'action_type': 'write_tool'},
+                             'non_regression_scope': {}}):
+            with self.subTest(claim=claim):
+                self.reset()
+                self._seed_historical_run(events)
+                plan = dict(base_plan)
+                if claim is not None:
+                    plan['claim'] = claim
+                env = self.base_env(MOCK_PLANNER_RESPONSE=json.dumps(plan))
+                with patch.object(orchestrate, '_cfg', side_effect=require_claim_cfg), \
+                        patch.object(verify, 'verify', side_effect=[
+                            (0, dict(exit_code=0, duration_seconds=0.01)),
+                            (0, dict(exit_code=0, duration_seconds=0.02)),
+                        ]):
+                    code, result = self.run_cli(
+                        'orchestrate', '--max-rounds', '1', '--focus', 'all',
+                        '--dry-run', env=env)
+                self.assertEqual(code, 0)
+                self.assertEqual((result['status'], result['reason']),
+                                 ('stopped', 'dry_run'))
+                folder = board.round_dir(self.state, board.cursor(self.state))
+                evaluation = corpus.load(folder / 'claim_evaluation.json')
+                self.assertTrue(evaluation.get('skipped'))
+                self.assertFalse(evaluation.get('rejected'))
+
+    def test_counterexamples_persisted_and_passed_to_implementer_and_handoff(self):
+        events = [
+            dict(message='task_started', t_ms=0),
+            dict(message='action_started', branch_id='authority', action_id='m1',
+                 action_kind='model_inference', t_ms=0, arguments={'model': 'mock'}),
+            dict(message='action_finished', branch_id='authority', action_id='m1',
+                 action_kind='model_inference', t_ms=1000, status='succeeded'),
+            dict(message='action_started', branch_id='authority', action_id='t1',
+                 action_kind='tool_execution', t_ms=1000, name='bash',
+                 arguments={'command': 'pytest -q'}),
+            dict(message='action_finished', branch_id='authority', action_id='t1',
+                 action_kind='tool_execution', t_ms=2000, status='succeeded'),
+            dict(message='task_completed', branch_id='authority', t_ms=2000, status='succeeded'),
+        ]
+        self._seed_historical_run(events)
+        plan = {
+            'decision': 'continue', 'direction': 'mask pytest', 'objective': 'mask pytest',
+            'kind': 'general_logic', 'design': 'x',
+            'gain_upper_bound': {'metric': 'tool_mask', 'value': 0.5, 'unit': 'ratio', 'basis': 'x'},
+            'track': 'local_fact_table',
+            'claim': {'target_filter': {'action_type': 'test_build_tool',
+                                         'benefited': False},
+                      'decision_surface': 'tool masking',
+                      'expected_transition': 'mask pytest',
+                      'non_regression_scope': {'benefited': True}},
+        }
+        env = self.base_env(MOCK_PLANNER_RESPONSE=json.dumps(plan))
+        with patch.object(verify, 'verify', side_effect=[
+                (0, dict(exit_code=0, duration_seconds=0.01)),
+                (0, dict(exit_code=0, duration_seconds=0.02)),
+            ]):
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all',
+                                        '--dry-run', env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']), ('stopped', 'dry_run'))
+        folder = board.round_dir(self.state, board.cursor(self.state))
+        saved = corpus.load(folder / 'counterexamples.json')
+        self.assertGreaterEqual(saved['counts']['contradicting'], 1)
+        self.assertEqual(saved['contradicting_samples'][0]['action_id'], 't1')
+        implementers = [call for call in self.calls() if call['role'] == 'implementer']
+        self.assertTrue(implementers)
+        self.assertIn('Targeted counterexamples', implementers[0]['prompt'])
+        self.assertIn('"contradicting_samples"', implementers[0]['prompt'])
+        self.assertEqual(result['counterexamples']['counts'], saved['counts'])
+        self.assertEqual(result['counterexamples']['contradicting_samples'][0]['action_id'], 't1')
 
 
 if __name__ == '__main__':

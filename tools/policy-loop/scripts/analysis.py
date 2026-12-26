@@ -602,32 +602,28 @@ def _extract_fact_rows(events_path, records, run_id, instance):
     promoted_at = parsed["promoted_at"]
     record_dispositions = parsed["record_dispositions"]
     reuse_pairs = set(evidence.get("reuse_pairs") or ())
+    reuse_targets = {target: source for source, target in reuse_pairs}
+
+    action_durations = {}
+    for item in list(completed) + list(candidate_actions):
+        s_ms, e_ms = item.get("start_ms"), item.get("end_ms")
+        if (item.get("action_id") and s_ms is not None and e_ms is not None
+                and e_ms >= s_ms):
+            action_durations[item["action_id"]] = (e_ms - s_ms) / 1000.0
 
     # Stable ordering: start time, then branch/action id.
     completed.sort(key=lambda item: (item.get("start_ms") is None, item.get("start_ms") or 0,
                                      item.get("branch") or "", item.get("action_id") or ""))
 
     rows = []
-    branch_covered_end = {}
     previous_tokens = []
     previous_rows = []
     for index, action in enumerate(completed):
         start_ms = action.get("start_ms")
         end_ms = action.get("end_ms")
         valid = start_ms is not None and end_ms is not None and end_ms >= start_ms
-        duration = (end_ms - start_ms) / 1000.0 if valid else 0.0
+        wall_duration = (end_ms - start_ms) / 1000.0 if valid else 0.0
         branch = action.get("branch")
-        # Critical-path marginal contribution: union on the same branch.
-        if valid:
-            covered = branch_covered_end.get(branch)
-            if covered is None or start_ms >= covered:
-                marginal = duration
-                branch_covered_end[branch] = end_ms
-            else:
-                marginal = max(0.0, (end_ms - covered) / 1000.0)
-                branch_covered_end[branch] = max(covered, end_ms)
-        else:
-            marginal = 0.0
 
         chance_id = action.get("chance_id")
         if chance_id is None and action.get("authority_start") != branch:
@@ -699,32 +695,38 @@ def _extract_fact_rows(events_path, records, run_id, instance):
                 speculation_cost=_round(speculation_cost),
                 speculation_overhead_seconds=_round(overhead),
             )
-            promoted = promoted_at.get(branch)
-            if promoted is None and matched_branch:
-                promoted = promoted_at.get(matched_branch)
-            discarded = disposition in ("Discard", "Yield", "NotSelected")
-            if valid and not discarded and (branch in promoted_at or matched_branch in promoted_at or chance_id):
-                if promoted is not None and start_ms < promoted < end_ms:
-                    raw_saved = (min(end_ms, promoted) - start_ms) / 1000.0
-                elif promoted is not None and end_ms <= promoted:
-                    raw_saved = duration
-                elif link_type != "none" and matched_branch and matched_branch != branch:
-                    # Cross-step candidate work that pre-executed the same action.
-                    raw_saved = duration
-                elif link_type != "none" and candidate_start_ms is not None and candidate_start_ms <= start_ms:
-                    raw_saved = duration
-                elif disposition in ("Promote", "Salvage", "Reuse"):
-                    raw_saved = duration
-            if not discarded and action.get("action_id") in {src for src, _ in reuse_pairs}:
-                raw_saved = max(raw_saved, duration)
-        if action.get("action_id") in {src for src, _ in reuse_pairs}:
-            raw_saved = max(raw_saved, duration)
+
+        # Separate authority wait (mainline blocking) from saved speculative work.
         promoted = action.get("promoted_at") or promoted_at.get(branch)
-        if valid and promoted is not None:
-            if start_ms < promoted < end_ms:
-                raw_saved = max(raw_saved, (min(end_ms, promoted) - start_ms) / 1000.0)
-            elif end_ms <= promoted:
-                raw_saved = max(raw_saved, duration)
+        authority_wait = 0.0
+        wait_start_ms = start_ms
+        if valid:
+            if promoted is not None and start_ms < promoted:
+                if promoted >= end_ms:
+                    raw_saved = max(raw_saved, wall_duration)
+                    authority_wait = 0.0
+                    wait_start_ms = end_ms
+                else:
+                    raw_saved = max(raw_saved, (promoted - start_ms) / 1000.0)
+                    authority_wait = (end_ms - promoted) / 1000.0
+                    wait_start_ms = promoted
+            else:
+                authority_wait = wall_duration
+                wait_start_ms = start_ms
+
+        if chance is not None:
+            discarded = disposition in ("Discard", "Yield", "NotSelected")
+            if valid and not discarded:
+                if link_type != "none" and matched_branch and matched_branch != branch:
+                    raw_saved = max(raw_saved, wall_duration)
+                elif link_type != "none" and candidate_start_ms is not None and candidate_start_ms <= start_ms:
+                    raw_saved = max(raw_saved, wall_duration)
+                elif disposition in ("Promote", "Salvage", "Reuse"):
+                    raw_saved = max(raw_saved, wall_duration)
+
+        if valid and action.get("action_id") in reuse_targets:
+            source_duration = action_durations.get(reuse_targets[action["action_id"]], 0.0)
+            raw_saved = max(raw_saved, max(0.0, source_duration - wall_duration))
 
         # Previous-step overlap window (the immediately preceding authority action).
         prev_window = previous_rows[-1]["duration_seconds"] if previous_rows else 0.0
@@ -734,9 +736,14 @@ def _extract_fact_rows(events_path, records, run_id, instance):
         overlap_window = _round(max(0.0, overlap_window))
         chance_info["overlap_window_seconds"] = overlap_window
 
-        # For the first row, chance overlap can still exist if chance started before it.
         net_saved = max(0.0, raw_saved - overhead)
         benefited = net_saved > 0.0
+        saved = _round(net_saved if benefited else 0.0)
+        total_work = authority_wait + (net_saved if benefited else 0.0)
+        duration = _round(total_work)
+        ratio = saved / duration if benefited and duration > 0 else 0.0
+        if ratio > 1.0:
+            ratio = 1.0
         if benefited:
             break_stage = "benefited"
         elif raw_saved > 0.0 and overhead > 0.0:
@@ -745,10 +752,6 @@ def _extract_fact_rows(events_path, records, run_id, instance):
             break_stage = _break_stage(chance, disposition, branch, matched_branch,
                                        chance_start, start_ms, end_ms,
                                        parsed["admit_rejected"], parsed["match_failed"])
-        saved = _round(net_saved if benefited else 0.0)
-        ratio = saved / (saved + duration) if benefited and (saved + duration) > 0 else 0.0
-        if ratio > 1.0:
-            ratio = 1.0
 
         action_type = "model_inference" if action["action_kind"] == "model_inference" else _classify_tool(
             action.get("tool_name"), action.get("command"))
@@ -767,20 +770,42 @@ def _extract_fact_rows(events_path, records, run_id, instance):
             command=action.get("command") or "",
             start_ms=start_ms,
             end_ms=end_ms,
-            duration_seconds=_round(duration),
-            critical_path_seconds=_round(marginal),
+            authority_wait_seconds=_round(authority_wait),
+            saved_seconds=saved,
+            total_work_seconds=duration,
+            duration_seconds=duration,
+            critical_path_seconds=0.0,
             info_ready_timing=info_ready,
             chance=chance_info,
             benefited=benefited,
-            saved_seconds=saved,
             benefit_ratio=_round(ratio),
             extra_authority_action_suspected=extra_suspected,
             break_stage=break_stage,
             why_not_benefited="",
+            _wait_start_ms=wait_start_ms,
         )
         rows.append(row)
         previous_rows.append(row)
         previous_tokens.append(tokens)
+
+    # Critical-path contribution: union on the global authority-blocking
+    # timeline over [wait_start_ms, end_ms] (promoted background time excluded).
+    intervals = []
+    for row in rows:
+        wait_start = row.pop("_wait_start_ms", None)
+        end_ms = row.get("end_ms")
+        if wait_start is not None and end_ms is not None and end_ms > wait_start:
+            intervals.append((wait_start, end_ms, row))
+    intervals.sort(key=lambda item: (item[0], item[1]))
+    covered_end = None
+    for wait_start, end_ms, row in intervals:
+        if covered_end is None or wait_start >= covered_end:
+            marginal = (end_ms - wait_start) / 1000.0
+            covered_end = end_ms
+        else:
+            marginal = max(0.0, (end_ms - covered_end) / 1000.0)
+            covered_end = max(covered_end, end_ms)
+        row["critical_path_seconds"] = _round(marginal)
     return rows
 
 
@@ -884,17 +909,21 @@ def aggregate_fact_tables(tables):
     )
 
 
+def _authority_wait(row):
+    if row.get("authority_wait_seconds") is not None:
+        return max(0.0, _num(row.get("authority_wait_seconds")))
+    return max(0.0, _num(row.get("duration_seconds")) - _num(row.get("saved_seconds")))
+
+
 def compute_time_shares(rows):
     """Three explicit denominator views; never mix denominators implicitly."""
     rows = list(rows or [])
     tool_rows = [r for r in rows if r.get("action_kind") == "tool_execution"]
     model_rows = [r for r in rows if r.get("action_kind") == "model_inference"]
     saved_tool = sum(_num(r.get("saved_seconds")) for r in tool_rows)
-    authority_tool = sum(max(0.0, _num(r.get("duration_seconds")) - _num(r.get("saved_seconds")))
-                         for r in tool_rows)
+    authority_tool = sum(_authority_wait(r) for r in tool_rows)
     saved_model = sum(_num(r.get("saved_seconds")) for r in model_rows)
-    authority_model = sum(max(0.0, _num(r.get("duration_seconds")) - _num(r.get("saved_seconds")))
-                          for r in model_rows)
+    authority_model = sum(_authority_wait(r) for r in model_rows)
     total_critical = sum(
         _num(r.get("critical_path_seconds")) if r.get("critical_path_seconds") is not None
         else _num(r.get("duration_seconds")) for r in rows)
@@ -993,7 +1022,7 @@ def timeline_summary(rows):
         total_critical_seconds=_round(sum(
             _num(r.get("critical_path_seconds")) if r.get("critical_path_seconds") is not None
             else _num(r.get("duration_seconds")) for r in rows)),
-        total_authority_seconds=_round(sum(_num(r.get("duration_seconds")) for r in rows)),
+        total_authority_seconds=_round(sum(_authority_wait(r) for r in rows)),
         phase_seconds={k: _round(v) for k, v in sorted(phase_seconds.items())},
         phase_counts={k: v for k, v in sorted(phase_counts.items())},
         segments=segments,
@@ -1248,13 +1277,22 @@ def compute_bidirectional_deviation(plan, deviation, round_fact_rows, history_fa
         classification = "overperformed" if actual > expected else "underperformed"
 
     claim = plan.get("claim") if isinstance(plan.get("claim"), dict) else None
+    has_claim = isinstance(claim, dict)
     target_filter = (claim or {}).get("target_filter") if claim else {}
     target_filter = target_filter if isinstance(target_filter, dict) else {}
+    surface_keys = {
+        "action_kind", "action_type", "tool_name", "tool_name_regex",
+        "command_regex", "command_contains", "min_duration_seconds",
+        "max_duration_seconds", "read_only",
+    }
+    surface_filter = {k: v for k, v in target_filter.items() if k in surface_keys}
 
     def is_target(row):
-        if not target_filter:
+        if not has_claim:
             return False
-        return row_matches_filter(row, target_filter)
+        if not surface_filter:
+            return True
+        return row_matches_filter(row, surface_filter)
 
     target_rows = [r for r in round_fact_rows if is_target(r)]
     unrelated_rows = [r for r in round_fact_rows if not is_target(r)]
@@ -1277,7 +1315,7 @@ def compute_bidirectional_deviation(plan, deviation, round_fact_rows, history_fa
         total = sum(_num(r.get("duration_seconds")) for r in rows)
         if total <= 0:
             return None
-        if not target_filter:
+        if not has_claim:
             return 0.0
         target = sum(_num(r.get("duration_seconds")) for r in rows if is_target(r))
         return target / total
@@ -1300,7 +1338,7 @@ def compute_bidirectional_deviation(plan, deviation, round_fact_rows, history_fa
     for row in round_fact_rows:
         instance = row.get("instance") or "unknown"
         by_instance[instance]["total"] += 1
-        target = is_target(row) if target_filter else True
+        target = is_target(row) if has_claim else True
         if target and row.get("benefited"):
             by_instance[instance]["benefited"] += 1
     benefited_instances = sorted(inst for inst, data in by_instance.items() if data["benefited"] > 0)
@@ -1323,7 +1361,7 @@ def compute_bidirectional_deviation(plan, deviation, round_fact_rows, history_fa
         fact_version_mismatch = True
 
     flags = []
-    if total_saved > 0 and (not target_filter or saved_unrelated > saved_target):
+    if total_saved > 0 and (not has_claim or saved_unrelated > saved_target):
         flags.append("unrelated_step_gain")
     if significant and (classification == "overperformed" or (delta is not None and delta > 0)):
         flags.append("distribution_shift_tailwind")

@@ -91,13 +91,18 @@ class FactTableTest(unittest.TestCase):
         self.assertEqual(by_id['t2']['break_stage'], 'no_chance')
         self.assertEqual(by_id['t2']['why_not_benefited'], '')
         self.assertEqual(by_id['t2']['chance']['link_type'], 'none')
-        self.assertEqual(by_id['c1']['critical_path_seconds'], 1.0)
+        self.assertEqual(by_id['c1']['critical_path_seconds'], 0.0)
         self.assertEqual(by_id['t2']['critical_path_seconds'], 3.0)
+        self.assertAlmostEqual(by_id['c1']['authority_wait_seconds'], 0.0)
+        self.assertAlmostEqual(by_id['c1']['saved_seconds'], 0.95)
+        self.assertAlmostEqual(by_id['c1']['duration_seconds'], 0.95)
+        self.assertAlmostEqual(by_id['c1']['benefit_ratio'], 1.0)
         self.assertIn('model_tool_alternation', table['timeline_summary'])
         self.assertIn('no_chance_gaps', table['timeline_summary'])
         self.assertIn('long_serial_intervals', table['timeline_summary'])
         self.assertEqual(table['time_shares']['relative_to_tool']['saved_tool_seconds'], 0.95)
-        self.assertAlmostEqual(table['time_shares']['relative_to_total']['denominator_seconds'], 6.0)
+        self.assertAlmostEqual(table['time_shares']['relative_to_tool']['denominator_seconds'], 3.95)
+        self.assertAlmostEqual(table['time_shares']['relative_to_total']['denominator_seconds'], 5.0)
         self.assertIsNotNone(table['time_shares']['relative_to_tool']['overlap_window_utilization'])
 
     def test_break_stages_and_evidence_and_repeated_command(self):
@@ -217,6 +222,73 @@ class FactTableTest(unittest.TestCase):
         self.assertFalse(c1['benefited'])
         self.assertEqual(c1['break_stage'], 'overhead_offset')
         self.assertEqual(c1['benefit_ratio'], 0.0)
+
+
+class FactAccountingRegressionTest(unittest.TestCase):
+    def test_promote_benefit_ratio_and_critical_path_match_shares(self):
+        with tempfile.TemporaryDirectory() as temp:
+            events = [
+                dict(message='task_started', t_ms=0),
+                dict(message='action_started', branch_id='candidate', action_id='c1',
+                     action_kind='tool_execution', t_ms=100, name='bash',
+                     arguments={'command': 'pytest -q'}),
+                dict(observation=dict(event='authority_changed', branch_id='candidate',
+                                      previous_authority='authority'), t_ms=400),
+                dict(message='action_finished', branch_id='candidate', action_id='c1',
+                     action_kind='tool_execution', t_ms=1300, status='succeeded'),
+                dict(message='task_completed', branch_id='candidate', t_ms=1300,
+                     status='succeeded'),
+            ]
+            run_dir = write_run(Path(temp), 'promote', events)
+            table = analysis.extract_run_fact_table(run_dir, 'promote', 'inst')
+            row = table['rows'][0]
+            self.assertAlmostEqual(row['authority_wait_seconds'], 0.9)
+            self.assertAlmostEqual(row['saved_seconds'], 0.3)
+            self.assertAlmostEqual(row['duration_seconds'], 1.2)
+            self.assertAlmostEqual(row['benefit_ratio'], 0.25)
+            self.assertAlmostEqual(row['critical_path_seconds'], 0.9)
+            tool_share = table['time_shares']['relative_to_tool']
+            self.assertAlmostEqual(tool_share['denominator_seconds'], 1.2)
+            self.assertAlmostEqual(tool_share['saved_ratio'], row['benefit_ratio'])
+
+    def test_reuse_target_saved_uses_source_minus_target_and_excludes_from_critical_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            events = [
+                dict(message='task_started', t_ms=0),
+                dict(message='action_started', branch_id='authority', action_id='s1',
+                     action_kind='tool_execution', t_ms=0, name='bash',
+                     arguments={'command': 'pytest -q'}),
+                dict(message='action_finished', branch_id='authority', action_id='s1',
+                     action_kind='tool_execution', t_ms=2000, status='succeeded'),
+                dict(message='action_started', branch_id='authority', action_id='t1',
+                     action_kind='tool_execution', t_ms=2000, name='bash',
+                     arguments={'command': 'pytest -q'}),
+                dict(message='action_finished', branch_id='authority', action_id='t1',
+                     action_kind='tool_execution', t_ms=2010, status='succeeded'),
+                dict(message='task_completed', branch_id='authority', t_ms=2010,
+                     status='succeeded'),
+            ]
+            records = [dict(record_id='r1', bundle='b', at_ms=2000, settlement=dict(
+                request=dict(branch_id='authority', arguments={'command': 'pytest -q'}),
+                candidates=[],
+                status=dict(answers=[['final_disposition', [dict(
+                    branch_id='authority',
+                    intent={'Reuse': {'reuse': [{'source_action_id': 's1',
+                                                 'target_action_id': 't1'}]}})] ]])
+            ))]
+            run_dir = write_run(Path(temp), 'reuse', events, records)
+            table = analysis.extract_run_fact_table(run_dir, 'reuse', 'inst')
+            target = next(row for row in table['rows'] if row['action_id'] == 't1')
+            self.assertAlmostEqual(target['authority_wait_seconds'], 0.01)
+            self.assertAlmostEqual(target['saved_seconds'], 1.99)
+            self.assertAlmostEqual(target['duration_seconds'], 2.0)
+            self.assertAlmostEqual(target['benefit_ratio'], 1.99 / 2.0, places=5)
+            self.assertAlmostEqual(target['critical_path_seconds'], 0.01)
+            shares = table['time_shares']
+            self.assertAlmostEqual(shares['relative_to_tool']['saved_tool_seconds'], 1.99)
+            self.assertAlmostEqual(shares['relative_to_tool']['authority_tool_seconds'], 2.01)
+            self.assertAlmostEqual(shares['relative_to_tool']['denominator_seconds'], 4.0)
+            self.assertAlmostEqual(shares['relative_to_total']['denominator_seconds'], 2.01)
 
 
 class TimeShareTest(unittest.TestCase):
@@ -390,6 +462,44 @@ class BidirectionalDeviationTest(unittest.TestCase):
         self.assertIn('fact_version_mismatch', under['coincidence_flags'])
 
 
+class BidirectionalFilterRegressionTest(unittest.TestCase):
+    def test_result_state_keys_are_stripped_when_attributing_next_round(self):
+        plan = dict(claim=dict(target_filter=dict(
+            action_type='test_build_tool', break_stage='no_chance', benefited=False,
+            min_duration_seconds=1.0)))
+        rows = [
+            dict(fact_version='1.0', run_id='r1', instance='i1', action_id='a1', seq_index=0,
+                 action_kind='tool_execution', action_type='test_build_tool',
+                 duration_seconds=2.0, saved_seconds=2.0, benefited=True,
+                 break_stage='benefited', chance=dict(overlap_window_seconds=2.0)),
+            dict(fact_version='1.0', run_id='r2', instance='i2', action_id='a2', seq_index=0,
+                 action_kind='tool_execution', action_type='test_build_tool',
+                 duration_seconds=2.0, saved_seconds=1.0, benefited=True,
+                 break_stage='benefited', chance=dict(overlap_window_seconds=2.0)),
+            dict(fact_version='1.0', run_id='r1', instance='i1', action_id='a3', seq_index=1,
+                 action_kind='tool_execution', action_type='write_tool',
+                 duration_seconds=2.0, saved_seconds=1.0, benefited=True,
+                 break_stage='benefited', chance=dict(overlap_window_seconds=2.0)),
+        ]
+        history = [dict(fact_version='1.0', run_id='old', instance='i1', action_id='a0',
+                        seq_index=0, action_kind='tool_execution', action_type='test_build_tool',
+                        duration_seconds=8.0, saved_seconds=0.0, benefited=False,
+                        break_stage='no_chance', chance=dict(overlap_window_seconds=2.0))]
+        result = analysis.compute_bidirectional_deviation(
+            plan, dict(comparison=dict(expected=0.5, actual=0.5,
+                                       direction='higher_is_better')),
+            rows, history)
+        attribution = result['attribution_consistency']
+        self.assertAlmostEqual(attribution['target_saved_seconds'], 3.0)
+        self.assertAlmostEqual(attribution['unrelated_saved_seconds'], 1.0)
+        self.assertAlmostEqual(attribution['target_saved_share'], 0.75)
+        self.assertNotIn('unrelated_step_gain', result['coincidence_flags'])
+        replication = result['cross_task_replication']
+        self.assertEqual(replication['tasks_total'], 2)
+        self.assertEqual(replication['tasks_with_target_benefit'], 2)
+        self.assertTrue(replication['replicated'])
+
+
 class FormalVerifyTest(unittest.TestCase):
     def test_real_z3_and_hypothesis_pass_valid_claim(self):
         claim = dict(
@@ -461,6 +571,66 @@ class FormalVerifyTest(unittest.TestCase):
         self.assertTrue(any('>' in c for c in hyp_cex), hyp_cex)
         self.assertTrue(any(c == '>' for c in hyp_cex), hyp_cex)
         self.assertEqual(result['results']['hypothesis']['status'], 'failed')
+
+    def test_z3_reads_real_policy_source_facts_and_detects_injections(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        policy_dir = Path(temp.name)
+        policy_file = policy_dir / 'policy.py'
+        policy_file.write_text(textwrap.dedent('''\
+            def dispose(candidates, winner):
+                return {c.branch_id: Promote() if c.branch_id == winner else Discard()
+                        for c in candidates}
+        '''))
+        cfg = dict(formal_verification=dict(z3=True, hypothesis=False, external_verifiers=[]))
+        clean = formal_verify.verify_claim(None, rows=[], analysis_cfg=cfg,
+                                           policy='tool_only', policy_dir=policy_dir)
+        self.assertTrue(clean['passed'], clean)
+        self.assertFalse(clean['results']['z3']['facts']['notification_injected'])
+        self.assertTrue(clean['results']['z3']['pure_tool_mode'])
+
+        policy_file.write_text(textwrap.dedent('''\
+            def dispose(candidates, winner):
+                return {c.branch_id: Promote(notification="hello")
+                        if c.branch_id == winner else Discard()
+                        for c in candidates}
+        '''))
+        injected = formal_verify.verify_claim(None, rows=[], analysis_cfg=cfg,
+                                              policy='tool_only', policy_dir=policy_dir)
+        self.assertFalse(injected['passed'])
+        self.assertEqual(injected['status'], 'failed')
+        cex = injected['results']['z3']['counterexamples'][0]
+        self.assertEqual(cex['reason'], 'policy_notification_injection')
+        self.assertEqual(cex['file'], str(policy_file))
+        self.assertEqual(cex['symbol'], 'dispose')
+        self.assertTrue(cex['model']['allow_notification'])
+        self.assertTrue(cex['facts']['notification_injected'])
+
+        policy_file.write_text(textwrap.dedent('''\
+            from pathlib import Path
+
+            def dispose(candidates):
+                Path("out.txt").write_text("bad")
+                return {}
+        '''))
+        write_injected = formal_verify.verify_claim(None, rows=[], analysis_cfg=cfg,
+                                                    policy='tool_only', policy_dir=policy_dir)
+        self.assertFalse(write_injected['passed'])
+        write_cex = write_injected['results']['z3']['counterexamples'][0]
+        self.assertEqual(write_cex['reason'], 'policy_workspace_write_intent')
+        self.assertEqual(write_cex['symbol'], 'dispose')
+        self.assertEqual(write_cex['file'], str(policy_file))
+
+        policy_file.write_text(textwrap.dedent('''\
+            def dispose(a, b):
+                return {a: Promote(), b: Promote()}
+        '''))
+        multi = formal_verify.verify_claim(None, rows=[], analysis_cfg=cfg,
+                                           policy='tool_only', policy_dir=policy_dir)
+        self.assertFalse(multi['passed'])
+        multi_cex = multi['results']['z3']['counterexamples'][0]
+        self.assertEqual(multi_cex['reason'], 'multiple_promotions_same_chance_allowed')
+        self.assertEqual(multi_cex['symbol'], 'dispose')
 
     def test_unavailable_formal_checker_fails_explicitly(self):
         with patch.object(formal_verify, '_load_z3', side_effect=ImportError('no z3')):

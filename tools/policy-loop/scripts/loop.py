@@ -255,6 +255,7 @@ def main():
                 run_id=a.run_id, instance=a.instance)
         elif cmd == 'evaluate-claim':
             import analysis
+            import formal_verify
             import orchestrate
             raw = None
             if a.claim_file is not None:
@@ -270,9 +271,14 @@ def main():
                 raise ValueError('provide --claim JSON/file or --claim-file')
             claim = json.loads(raw)
             table = orchestrate.fact_table(state, standards, focus=a.focus)
+            analysis_cfg = orchestrate._cfg(standards).get('analysis')
             result = analysis.evaluate_claim(
-                claim, table['rows'],
-                analysis_cfg=orchestrate._cfg(standards).get('analysis'))
+                claim, table['rows'], analysis_cfg=analysis_cfg)
+            result['counterexamples'] = analysis.select_counterexamples(claim, table['rows'])
+            result['formal_verification'] = formal_verify.verify_claim(
+                claim, rows=table['rows'], standards=standards,
+                analysis_cfg=analysis_cfg,
+                policy=orchestrate.resolve_policy(standards), cwd=corpus.ROOT)
         elif cmd == 'orchestrate':
             import orchestrate
             result = orchestrate.orchestrate(a, state, standards)

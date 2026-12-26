@@ -447,7 +447,7 @@ def _planner_prompt(state, standards, diagnosis, args, cursor, goals_data, previ
 
 
 def _implementer_prompt(direction, proposal, diagnosis, args, retry=0, failure=None,
-                        goals_data=None, policy='coding'):
+                        goals_data=None, policy='coding', counterexamples=None):
     text = (
         'You are the policy-loop implementer. Modify the repository directly to implement this round.\n'
         'Do NOT invoke any subagents or delegated tasks.\n'
@@ -460,8 +460,14 @@ def _implementer_prompt(direction, proposal, diagnosis, args, retry=0, failure=N
         f'Direction: {direction}\n'
         f'Proposal:\n{yaml.safe_dump(proposal, sort_keys=False)}\n'
         f'Diagnosis (summary):\n{json.dumps(diagnosis, ensure_ascii=False, indent=2)}\n'
-        'Finish by returning a JSON object with status and a concise summary.\n'
     )
+    if counterexamples:
+        text += (
+            'Targeted counterexamples from the historical fact table '
+            '(respect the non_regression_scope):\n'
+            f'{json.dumps(_counterexample_brief(counterexamples), ensure_ascii=False, indent=2)}\n'
+        )
+    text += 'Finish by returning a JSON object with status and a concise summary.\n'
     if retry:
         text += (
             f'\nPrevious validation attempt failed (fix attempt {retry}). '
@@ -667,6 +673,88 @@ def fact_table(state, standards, focus='all', run_dir=None, run_id=None, instanc
         rows=fact_rows,
         timeline_summary=analysis.timeline_summary(fact_rows),
         time_shares=analysis.compute_time_shares(fact_rows),
+    )
+
+
+def _fact_table_summary(fact_rows, fact_table_path, run_count, time_shares, timeline):
+    aggregate = defaultdict(lambda: dict(
+        action_type=None, break_stage=None, count=0, duration_seconds=0.0,
+        authority_wait_seconds=0.0, saved_seconds=0.0, benefited_count=0,
+    ))
+    for row in fact_rows:
+        action_type = row.get('action_type') or 'other_tool'
+        break_stage = row.get('break_stage') or 'no_chance'
+        key = (action_type, break_stage)
+        bucket = aggregate[key]
+        bucket['action_type'] = action_type
+        bucket['break_stage'] = break_stage
+        bucket['count'] += 1
+        bucket['duration_seconds'] += float(row.get('duration_seconds') or 0.0)
+        bucket['authority_wait_seconds'] += float(row.get('authority_wait_seconds') or 0.0)
+        bucket['saved_seconds'] += float(row.get('saved_seconds') or 0.0)
+        bucket['benefited_count'] += int(bool(row.get('benefited')))
+    summary = []
+    for bucket in sorted(aggregate.values(),
+                         key=lambda item: (item['action_type'], item['break_stage'])):
+        summary.append(dict(
+            action_type=bucket['action_type'], break_stage=bucket['break_stage'],
+            count=bucket['count'],
+            duration_seconds=round(bucket['duration_seconds'], 6),
+            authority_wait_seconds=round(bucket['authority_wait_seconds'], 6),
+            saved_seconds=round(bucket['saved_seconds'], 6),
+            benefited_count=bucket['benefited_count'],
+        ))
+    unbenefited = sorted(
+        [row for row in fact_rows if not row.get('benefited')],
+        key=lambda row: (-float(row.get('duration_seconds') or 0.0),
+                         str(row.get('run_id') or ''), int(row.get('seq_index') or 0)),
+    )[:20]
+    return dict(
+        fact_version=analysis.FACT_TABLE_VERSION,
+        fact_table_path=str(fact_table_path),
+        run_count=run_count,
+        row_count=len(fact_rows),
+        action_type_break_stage_summary=summary,
+        top_unbenefited_rows=unbenefited,
+        time_shares=time_shares,
+        timeline_summary=timeline,
+    )
+
+
+def _full_fact_rows(diagnosis):
+    fact_table = (diagnosis or {}).get('fact_table') or {}
+    if isinstance(fact_table.get('rows'), list):
+        return fact_table['rows']
+    path = fact_table.get('fact_table_path')
+    if path:
+        document = corpus.load(Path(path))
+        if isinstance(document, dict):
+            return document.get('rows') or []
+    return []
+
+
+def _counterexample_brief(counterexamples):
+    if not isinstance(counterexamples, dict):
+        return None
+    def brief_rows(rows, limit=10):
+        result = []
+        for row in (rows or [])[:limit]:
+            result.append(dict(
+                run_id=row.get('run_id'), instance=row.get('instance'),
+                action_id=row.get('action_id'), action_type=row.get('action_type'),
+                tool_name=row.get('tool_name'), command=row.get('command'),
+                duration_seconds=row.get('duration_seconds'),
+                saved_seconds=row.get('saved_seconds'),
+                benefited=row.get('benefited'), break_stage=row.get('break_stage'),
+                reason=row.get('contradiction_reason') or row.get('boundary_reason'),
+            ))
+        return result
+    return dict(
+        fact_version=counterexamples.get('fact_version'),
+        counts=counterexamples.get('counts') or {},
+        contradicting_samples=brief_rows(counterexamples.get('contradicting_samples')),
+        boundary_risk_samples=brief_rows(counterexamples.get('boundary_risk_samples')),
+        skipped_reason=counterexamples.get('skipped_reason'),
     )
 
 
@@ -935,6 +1023,23 @@ def diagnose(state, standards, focus='all', goals=None, policy=None, goal=None, 
     fact_rows = _fact_rows(state, rows)
     time_shares = analysis.compute_time_shares(fact_rows)
     timeline = analysis.timeline_summary(fact_rows)
+    folder = board.round_dir(state, cursor)
+    fact_table_path = state / 'reviews/fact_table.json'
+    full_fact_table = dict(
+        fact_version=analysis.FACT_TABLE_VERSION,
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        run_count=len(rows),
+        row_count=len(fact_rows),
+        runs=[row.get('run_id') for row in rows if row.get('run_id')],
+        rows=fact_rows,
+        time_shares=time_shares,
+        timeline_summary=timeline,
+    )
+    corpus.dump(fact_table_path, full_fact_table)
+    if folder.is_dir():
+        corpus.dump(folder / 'fact_table.json', full_fact_table)
+    fact_summary = _fact_table_summary(
+        fact_rows, fact_table_path, len(rows), time_shares, timeline)
     report = dict(
         generated_at=datetime.now(timezone.utc).isoformat(),
         round=cursor.get('round'), stage=cursor.get('stage'), focus=focus,
@@ -944,19 +1049,11 @@ def diagnose(state, standards, focus='all', goals=None, policy=None, goal=None, 
         model_account=_model_account(rows, index, standards),
         anomalies=_anomalies(rows, live, event_cache),
         lessons=_relevant_lessons(rows, focus),
-        fact_table=dict(
-            fact_version=analysis.FACT_TABLE_VERSION,
-            run_count=len(rows),
-            row_count=len(fact_rows),
-            rows=fact_rows,
-            time_shares=time_shares,
-            timeline_summary=timeline,
-        ),
+        fact_table=fact_summary,
         time_shares=time_shares,
         timeline_summary=timeline,
     )
     corpus.dump(state / 'reviews/diagnosis.json', report)
-    folder = board.round_dir(state, cursor)
     if folder.is_dir():
         corpus.dump(folder / 'diagnosis.json', report)
     return report
@@ -1064,7 +1161,7 @@ def _recover_verify_stage(state, outer):
 
 
 def _static_validate(state, standards, args, cfg, outer, folder, direction, proposal, diagnosis,
-                     goals_data, *, live_patch=False, claim=None):
+                     goals_data, *, live_patch=False, claim=None, counterexamples=None):
     attempt = 0
     boundary = tests = qreport = rreport = formal = None
     while True:
@@ -1157,7 +1254,8 @@ def _static_validate(state, standards, args, cfg, outer, folder, direction, prop
         retry_prompt = _implementer_prompt(
             direction, proposal, diagnosis, args, retry=attempt,
             failure=f"{failure['layer']} {failure['reason']}:\n{failure['detail']}",
-            goals_data=goals_data, policy=getattr(args, 'policy', 'coding'))
+            goals_data=goals_data, policy=getattr(args, 'policy', 'coding'),
+            counterexamples=counterexamples)
         try:
             _invoke_agent('implementer', retry_prompt, cfg, corpus.ROOT)
         except (OSError, RuntimeError, ValueError) as exc:
@@ -1640,6 +1738,11 @@ def orchestrate(args, state, standards):
             return _handoff(state, 'stopped', 'init_failed', rounds, str(exc))
         c = board.cursor(state)
         folder = board.round_dir(state, c)
+        fact_table_path = ((diagnosis or {}).get('fact_table') or {}).get('fact_table_path')
+        if fact_table_path and Path(fact_table_path).is_file():
+            full_fact_table = corpus.load(Path(fact_table_path))
+            if isinstance(full_fact_table, dict):
+                corpus.dump(folder / 'fact_table.json', full_fact_table)
         proposal = board.proposal(folder)
         plan = _normalize_plan(plan, direction, proposal, standards, goals_data, policy,
                                args.focus, previous_deviation)
@@ -1660,14 +1763,16 @@ def orchestrate(args, state, standards):
         corpus.dump(folder / 'plan.json', plan)
         corpus.dump(folder / 'diagnosis.json', diagnosis)
 
-        if plan.get('track') == 'holistic_exploration':
+        track = plan.get('track') or 'local_fact_table'
+        if track == 'holistic_exploration':
             pilots = plan.get('pilot_instances')
             missing = []
             if not plan.get('timeline_basis'):
                 missing.append('timeline_basis')
             if not plan.get('fact_table_gap'):
                 missing.append('fact_table_gap')
-            if not isinstance(pilots, list) or not 1 <= len(pilots) <= 2:
+            if (not isinstance(pilots, list) or not 1 <= len(pilots) <= 2
+                    or any(not isinstance(item, str) or not item.strip() for item in pilots)):
                 missing.append('pilot_instances')
             if missing:
                 _recover_verify_stage(state, outer)
@@ -1677,26 +1782,53 @@ def orchestrate(args, state, standards):
                     f'fact_table_gap; missing: {", ".join(missing)}',
                     folder=folder, diagnosis=diagnosis, plan=plan)
 
-        fact_rows = ((diagnosis or {}).get('fact_table') or {}).get('rows') or []
+        fact_rows = _full_fact_rows(diagnosis)
         analysis_cfg = cfg.get('analysis') or {}
-        claim_evaluation = analysis.evaluate_claim(
-            plan.get('claim'), fact_rows, analysis_cfg=analysis_cfg,
-            output_path=folder / 'single_step_eval.json')
-        corpus.dump(folder / 'claim_evaluation.json', claim_evaluation)
-        if claim_evaluation.get('rejected'):
-            _recover_verify_stage(state, outer)
-            return _handoff(
-                state, 'stopped',
-                claim_evaluation.get('rejection_reason') or 'claim_rejected_low_gain',
-                rounds,
-                'claim rejected before coding: '
-                f"{', '.join(claim_evaluation.get('rejection_details') or [])}; "
-                f"matched={claim_evaluation.get('matched_count')}, "
-                f"realistic_saved_seconds={claim_evaluation.get('realistic_saved_seconds')}, "
-                f"global_gain_ratio={claim_evaluation.get('potential_gain_ratio')}",
-                folder=folder, diagnosis=diagnosis, plan=plan,
-                claim_evaluation=claim_evaluation)
+        counterexamples = None
+        if track == 'holistic_exploration':
+            claim_evaluation = dict(
+                fact_version=analysis.FACT_TABLE_VERSION,
+                claim=plan.get('claim'),
+                total_rows=len(fact_rows),
+                matched_count=0,
+                rejected=False,
+                rejection_reason=None,
+                rejection_details=[],
+                skipped=True,
+                skip_reason='holistic_exploration_track',
+            )
+            counterexamples = dict(
+                fact_version=analysis.FACT_TABLE_VERSION,
+                claim=plan.get('claim'),
+                contradicting_samples=[],
+                boundary_risk_samples=[],
+                counts=dict(contradicting=0, boundary_risk=0),
+                skipped_reason='holistic_exploration_track',
+            )
+            corpus.dump(folder / 'claim_evaluation.json', claim_evaluation)
+            corpus.dump(folder / 'counterexamples.json', counterexamples)
+        else:
+            claim_evaluation = analysis.evaluate_claim(
+                plan.get('claim'), fact_rows, analysis_cfg=analysis_cfg,
+                output_path=folder / 'single_step_eval.json')
+            corpus.dump(folder / 'claim_evaluation.json', claim_evaluation)
+            if claim_evaluation.get('rejected'):
+                _recover_verify_stage(state, outer)
+                return _handoff(
+                    state, 'stopped',
+                    claim_evaluation.get('rejection_reason') or 'claim_rejected_low_gain',
+                    rounds,
+                    'claim rejected before coding: '
+                    f"{', '.join(claim_evaluation.get('rejection_details') or [])}; "
+                    f"matched={claim_evaluation.get('matched_count')}, "
+                    f"realistic_saved_seconds={claim_evaluation.get('realistic_saved_seconds')}, "
+                    f"global_gain_ratio={claim_evaluation.get('potential_gain_ratio')}",
+                    folder=folder, diagnosis=diagnosis, plan=plan,
+                    claim_evaluation=claim_evaluation)
+            counterexamples = analysis.select_counterexamples(plan.get('claim'), fact_rows)
+            corpus.dump(folder / 'counterexamples.json', counterexamples)
 
+        counterexample_brief = _counterexample_brief(counterexamples)
         formal = formal_verify.verify_claim(
             plan.get('claim'), rows=fact_rows, standards=standards,
             analysis_cfg=analysis_cfg, policy=policy, cwd=corpus.ROOT)
@@ -1714,19 +1846,22 @@ def orchestrate(args, state, standards):
             return _handoff(state, 'stopped', reason, rounds, detail,
                             folder=folder, diagnosis=diagnosis, plan=plan,
                             formal_verification=formal,
-                            claim_evaluation=claim_evaluation)
+                            claim_evaluation=claim_evaluation,
+                            counterexamples=counterexample_brief)
 
         prompt = _implementer_prompt(direction, proposal, diagnosis, args, goals_data=goals_data,
-                                     policy=policy)
+                                     policy=policy, counterexamples=counterexamples)
         try:
             _invoke_agent('implementer', prompt, cfg, corpus.ROOT)
         except (OSError, RuntimeError, ValueError) as exc:
             _recover_verify_stage(state, outer)
             return _handoff(state, 'stopped', 'implementer_failed', rounds, str(exc),
-                            folder=folder, diagnosis=diagnosis, plan=plan)
+                            folder=folder, diagnosis=diagnosis, plan=plan,
+                            counterexamples=counterexample_brief)
 
         static = _static_validate(state, standards, args, cfg, outer, folder, direction,
-                                  proposal, diagnosis, goals_data, claim=plan.get('claim'))
+                                  proposal, diagnosis, goals_data, claim=plan.get('claim'),
+                                  counterexamples=counterexamples)
         if not static['ok']:
             failure = static['failure']
             detail = failure.get('detail') or ''
@@ -1734,13 +1869,15 @@ def orchestrate(args, state, standards):
                             detail, folder=folder, diagnosis=diagnosis, plan=plan,
                             boundary=static.get('boundary'), tests=static.get('tests'),
                             quick_report=static.get('quick_report'),
-                            verify_report=static.get('verify_report'))
+                            verify_report=static.get('verify_report'),
+                            counterexamples=counterexample_brief)
 
         c = board.cursor(state)
         if args.dry_run:
             return _handoff(state, 'stopped', 'dry_run', rounds,
                             f"round {c['round']} passed offline checks; live execution skipped",
                             folder=folder, diagnosis=diagnosis, plan=plan,
+                            counterexamples=counterexample_brief,
                             round_result=_round_summary(c, dry_run=True,
                                                         tests=static['tests']['passed'],
                                                         attempts=static['attempts']))
@@ -1859,7 +1996,8 @@ def orchestrate(args, state, standards):
                     patch_prompt = _implementer_prompt(
                         direction, proposal, diagnosis, args, retry=patch_count,
                         failure='Live analysis requested a patch:\n' + json.dumps(record, ensure_ascii=False),
-                        goals_data=goals_data, policy=policy)
+                        goals_data=goals_data, policy=policy,
+                        counterexamples=counterexamples)
                     try:
                         _invoke_agent('implementer', patch_prompt, cfg, corpus.ROOT)
                     except (OSError, RuntimeError, ValueError) as exc:
@@ -1867,7 +2005,8 @@ def orchestrate(args, state, standards):
                         break
                     validated = _static_validate(
                         state, standards, args, cfg, outer, folder, direction, proposal,
-                        diagnosis, goals_data, live_patch=True, claim=plan.get('claim'))
+                        diagnosis, goals_data, live_patch=True, claim=plan.get('claim'),
+                        counterexamples=counterexamples)
                     if not validated['ok']:
                         stop_reason = (f"live_patch_validation_failed:"
                                        f"{validated['failure']['reason']}")

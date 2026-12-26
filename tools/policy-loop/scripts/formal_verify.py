@@ -3,6 +3,7 @@
 Enabled checkers that cannot be imported fail explicitly with
 ``status='unavailable'`` instead of silently passing.
 """
+import ast
 import json
 import posixpath
 import re
@@ -194,56 +195,248 @@ def _z3_model_assignment(z3, model, variables):
     return assignment
 
 
+def _call_short_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Call):
+        return _call_short_name(node.func)
+    return ""
+
+
+def _call_full_name(node):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    if isinstance(node, ast.Call):
+        return _call_full_name(node.func)
+    return ""
+
+
+def _non_empty_expr(node):
+    if node is None:
+        return False
+    if isinstance(node, ast.Constant):
+        if node.value is None or node.value is False:
+            return False
+        if isinstance(node.value, str):
+            return bool(node.value.strip())
+        return True
+    if isinstance(node, ast.JoinedStr):
+        return bool(node.values)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return bool(node.elts)
+    if isinstance(node, ast.Dict):
+        return bool(node.keys)
+    return True
+
+
+class _PolicyFactVisitor(ast.NodeVisitor):
+    WRITE_ATTRS = frozenset({
+        "write_text", "write_bytes", "unlink", "rmtree", "mkdir", "touch",
+        "chmod", "chown",
+    })
+    WRITE_CALLS = frozenset({
+        "os.remove", "os.unlink", "os.system", "os.popen",
+        "shutil.rmtree", "shutil.move", "shutil.copy", "shutil.copy2",
+        "shutil.copytree",
+    })
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.functions = []
+        self.evidence = dict(notification=[], workspace_write=[], multiple_promote=[])
+        self.promote_sites = {}
+
+    def _symbol(self):
+        return self.functions[-1] if self.functions else "<module>"
+
+    def _record(self, kind, node, symbol=None, **extra):
+        entry = dict(file=self.path, line=getattr(node, "lineno", None),
+                     symbol=symbol or self._symbol(), **extra)
+        self.evidence[kind].append(entry)
+
+    def visit_FunctionDef(self, node):
+        self.functions.append(node.name)
+        self.generic_visit(node)
+        self.functions.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Call(self, node):
+        short = _call_short_name(node)
+        full = _call_full_name(node)
+        for keyword in node.keywords:
+            if keyword.arg == "notification" and _non_empty_expr(keyword.value):
+                value = (keyword.value.value if isinstance(keyword.value, ast.Constant)
+                         else f"<{type(keyword.value).__name__}>")
+                self._record("notification", node, call=full or short, value=value)
+        if short in self.WRITE_ATTRS:
+            self._record("workspace_write", node, call=full or short)
+        if full in self.WRITE_CALLS or full.startswith("subprocess."):
+            self._record("workspace_write", node, call=full)
+        if short == "open":
+            mode = None
+            if len(node.args) >= 2:
+                mode = node.args[1]
+            for keyword in node.keywords:
+                if keyword.arg == "mode":
+                    mode = keyword.value
+            if isinstance(mode, ast.Constant) and isinstance(mode.value, str) and any(
+                    char in mode.value for char in "wax+"):
+                self._record("workspace_write", node, call=full or short, value=mode.value)
+        if short == "Promote":
+            symbol = self._symbol()
+            self.promote_sites.setdefault(symbol, []).append(node)
+        self.generic_visit(node)
+
+    def visit_Dict(self, node):
+        for key, value in zip(node.keys, node.values):
+            if isinstance(key, ast.Constant) and key.value == "notification" and _non_empty_expr(value):
+                self._record("notification", node, call="dict", value="<expression>")
+        self.generic_visit(node)
+
+    def visit_Assign(self, node):
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "notification" and _non_empty_expr(node.value):
+                value = (node.value.value if isinstance(node.value, ast.Constant)
+                         else f"<{type(node.value).__name__}>")
+                self._record("notification", node, call="assign", value=value)
+        self.generic_visit(node)
+
+    def finalize(self):
+        for symbol, sites in sorted(self.promote_sites.items()):
+            if len(sites) >= 2:
+                for site in sites:
+                    self._record("multiple_promote", site, symbol=symbol, call="Promote")
+                break
+
+
+def extract_policy_facts(policy_dir):
+    """Extract objective capability facts from real policy Python sources via AST."""
+    path = Path(policy_dir)
+    facts = dict(
+        policy_dir=str(path), files=[], notification_injected=False,
+        workspace_write_intent=False, multiple_promote_risk=False,
+        evidence=dict(notification=[], workspace_write=[], multiple_promote=[]),
+    )
+    if not path.is_dir():
+        return facts
+    for file in sorted(path.glob("*.py")):
+        facts["files"].append(str(file))
+        try:
+            tree = ast.parse(file.read_text())
+        except (OSError, SyntaxError, ValueError):
+            continue
+        visitor = _PolicyFactVisitor(file)
+        visitor.visit(tree)
+        visitor.finalize()
+        for kind in ("notification", "workspace_write", "multiple_promote"):
+            facts["evidence"][kind].extend(visitor.evidence[kind])
+    facts["notification_injected"] = bool(facts["evidence"]["notification"])
+    facts["workspace_write_intent"] = bool(facts["evidence"]["workspace_write"])
+    facts["multiple_promote_risk"] = bool(facts["evidence"]["multiple_promote"])
+    return facts
+
+
 def z3_policy_invariants(z3_module=None, *, enforce_single_winner=True,
-                         enforce_pure_tool=True):
-    """Check pure-tool non-interference and single-winner invariants with Z3."""
+                         enforce_pure_tool=True, policy_dir=None, policy="coding",
+                         pure_tool=None, facts=None):
+    """Check real policy source facts against Z3 safety invariants."""
     z3 = z3_module or _load_z3()
-    checked = []
+    if facts is None:
+        source_dir = (Path(policy_dir) if policy_dir is not None
+                      else ROOT / "assets/policy" / str(policy or ""))
+        facts = extract_policy_facts(source_dir)
+    if pure_tool is None:
+        pure_tool = bool(policy_dir is not None
+                         or str(policy or "").startswith("tool_only"))
+    checked = [
+        "pure_tool_no_authority_notification_or_workspace_write",
+        "single_winner_no_two_promotions_same_chance",
+    ]
     counterexamples = []
+    source_facts = dict(
+        notification_injected=bool(facts.get("notification_injected")),
+        workspace_write_intent=bool(facts.get("workspace_write_intent")),
+        multiple_promote_risk=bool(facts.get("multiple_promote_risk")),
+        pure_tool_mode=bool(pure_tool),
+        files=list(facts.get("files") or []),
+        policy_dir=facts.get("policy_dir"),
+    )
+
     solver = z3.Solver()
     mode_pure_tool = z3.Bool("mode_pure_tool")
     allow_notification = z3.Bool("allow_notification")
     workspace_write_side_effect = z3.Bool("workspace_write_side_effect")
     if enforce_pure_tool:
-        solver.add(z3.Implies(mode_pure_tool, z3.Not(allow_notification)))
-        solver.add(z3.Implies(mode_pure_tool, z3.Not(workspace_write_side_effect)))
-    violation = z3.And(mode_pure_tool, z3.Or(allow_notification, workspace_write_side_effect))
-    result = solver.check(violation)
-    checked.append("pure_tool_no_authority_notification_or_workspace_write")
-    if result == z3.sat:
+        solver.add(mode_pure_tool == z3.BoolVal(bool(pure_tool)))
+        solver.add(allow_notification == z3.BoolVal(bool(facts.get("notification_injected"))))
+        solver.add(workspace_write_side_effect == z3.BoolVal(bool(facts.get("workspace_write_intent"))))
+    violation = z3.Or(
+        z3.And(mode_pure_tool, allow_notification),
+        workspace_write_side_effect,
+    )
+    if solver.check(violation) == z3.sat:
         model = solver.model()
         assignment = _z3_model_assignment(z3, model, dict(
             mode_pure_tool=mode_pure_tool, allow_notification=allow_notification,
             workspace_write_side_effect=workspace_write_side_effect,
         ))
-        counterexamples.append(dict(
-            solver="z3", check="policy_invariant",
-            reason="pure_tool_interference_allowed", solver_result="sat",
-            model=assignment,
-        ))
-    solver2 = z3.Solver()
-    promote_b1 = z3.Bool("promote_b1")
-    promote_b2 = z3.Bool("promote_b2")
+        if not enforce_pure_tool:
+            reason = "pure_tool_interference_allowed"
+            evidence = []
+        elif assignment.get("mode_pure_tool") and assignment.get("allow_notification"):
+            reason = "policy_notification_injection"
+            evidence = facts.get("evidence", {}).get("notification", [])
+        else:
+            reason = "policy_workspace_write_intent"
+            evidence = facts.get("evidence", {}).get("workspace_write", [])
+        entry = dict(
+            solver="z3", check="policy_invariant", reason=reason, solver_result="sat",
+            model=assignment, facts=source_facts, evidence=list(evidence),
+        )
+        if evidence:
+            entry["file"] = evidence[0].get("file")
+            entry["symbol"] = evidence[0].get("symbol")
+        counterexamples.append(entry)
+
+    solver_single = z3.Solver()
+    multiple_promote_allowed = z3.Bool("multiple_promote_allowed")
     if enforce_single_winner:
-        solver2.add(z3.Not(z3.And(promote_b1, promote_b2)))
-    result2 = solver2.check(z3.And(promote_b1, promote_b2))
-    checked.append("single_winner_no_two_promotions_same_chance")
-    if result2 == z3.sat:
-        model = solver2.model()
+        solver_single.add(
+            multiple_promote_allowed == z3.BoolVal(bool(facts.get("multiple_promote_risk"))))
+    if solver_single.check(multiple_promote_allowed) == z3.sat:
+        model = solver_single.model()
         assignment = _z3_model_assignment(z3, model, dict(
-            promote_b1=promote_b1, promote_b2=promote_b2,
+            multiple_promote_allowed=multiple_promote_allowed,
         ))
-        counterexamples.append(dict(
+        evidence = (facts.get("evidence", {}).get("multiple_promote", [])
+                    if enforce_single_winner else [])
+        entry = dict(
             solver="z3", check="policy_invariant",
             reason="multiple_promotions_same_chance_allowed", solver_result="sat",
-            model=assignment,
-        ))
+            model=assignment, facts=source_facts, evidence=list(evidence),
+        )
+        if evidence:
+            entry["file"] = evidence[0].get("file")
+            entry["symbol"] = evidence[0].get("symbol")
+        counterexamples.append(entry)
+
     return dict(
         passed=not counterexamples,
         status="passed" if not counterexamples else "failed",
         tool="z3",
         checked_properties=checked,
         counterexamples=counterexamples,
+        facts=source_facts,
+        policy_dir=str(facts.get("policy_dir") or ""),
+        pure_tool_mode=bool(pure_tool),
     )
 
 
@@ -370,9 +563,9 @@ def _z3_claim_checks(z3, claim):
     return checked, counterexamples
 
 
-def _z3_checks(claim, cfg):
+def _z3_checks(claim, cfg, *, policy="coding", policy_dir=None):
     z3 = _load_z3()
-    invariants = z3_policy_invariants(z3)
+    invariants = z3_policy_invariants(z3, policy=policy, policy_dir=policy_dir)
     claim_properties, claim_cex = _z3_claim_checks(z3, claim)
     checked = list(invariants["checked_properties"]) + claim_properties
     cex = list(invariants["counterexamples"]) + claim_cex
@@ -382,6 +575,9 @@ def _z3_checks(claim, cfg):
         tool="z3",
         checked_properties=checked,
         counterexamples=cex,
+        facts=invariants.get("facts"),
+        policy_dir=invariants.get("policy_dir"),
+        pure_tool_mode=invariants.get("pure_tool_mode"),
     )
 
 
@@ -634,7 +830,7 @@ def _run_external(verifiers, claim, rows, policy, cwd):
 
 
 def verify_claim(claim=None, rows=None, *, standards=None, analysis_cfg=None,
-                 policy="coding", cwd=None):
+                 policy="coding", cwd=None, policy_dir=None):
     """Run all enabled formal checkers and aggregate their verdicts."""
     cfg = _formal_cfg(analysis_cfg, standards)
     results = {}
@@ -644,7 +840,7 @@ def verify_claim(claim=None, rows=None, *, standards=None, analysis_cfg=None,
 
     if cfg.get("z3"):
         try:
-            z3_result = _z3_checks(claim, cfg)
+            z3_result = _z3_checks(claim, cfg, policy=policy, policy_dir=policy_dir)
         except ImportError as exc:
             unavailable.append(f"z3: {exc}")
             z3_result = dict(passed=False, status="unavailable", tool="z3",
