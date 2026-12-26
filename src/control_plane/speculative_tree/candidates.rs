@@ -508,6 +508,8 @@ impl SpeculativeTree {
                 && mapping.source_ids(&candidate.branch_id).all(|(branch, action)| {
                     self.branches.get(branch).is_some_and(|source| {
                         (branch == candidate.branch_id || self.ready_tool_sibling(candidate, source)
+                            || self.session_tool_sources().any(|(source_branch, fact)|
+                                source_branch == branch && fact.action_id == *action)
                             || (source.status.is_discarded()
                                 && !matches!(source.execution_state.agent, AgentExecutionState::Released | AgentExecutionState::Failed)
                                 && self.pending_acceptance.as_ref().is_some_and(|pending| {

@@ -309,6 +309,10 @@ def _readonly_segments(segments):
             return False
         if tokens and ('pytest' in tokens or tokens[0] == 'pytest'):
             continue
+        if tokens and tokens[0] in {'cat', 'grep', 'tail', 'head', 'wc', 'cut', 'sort', 'tr'} and all(
+                token.startswith('-') or token.startswith('/') or token in {'--'}
+                for token in tokens[1:]):
+            continue
         if tokens[0] in {'cat', 'tail', 'head'} and all(
                 token.startswith('-') or token.startswith('/tmp/') or token.startswith('/var/tmp/')
                 for token in tokens[1:]):
