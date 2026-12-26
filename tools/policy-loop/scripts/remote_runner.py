@@ -497,6 +497,9 @@ mkdir -m 700 {CREDENTIAL_DIR}
 touch tmpfs-verified
 export ASCOUT_CALLER="$(id -u nobody):$(id -g nobody)"
 install -d -m 0755 /run/ascout
+# Wrap only the filesystem holder; the adapter also launches Pi.
+mv ./{BINARIES[2]} ./{BINARIES[2]}.real
+install -m 0755 tools/policy-loop/scripts/tool-network.sh ./{BINARIES[2]}
 (
 echo "$BASHPID" > "$cgroup/cgroup.procs"
 ./{BINARIES[1]} --caller "$ASCOUT_CALLER" --listen unix:///run/ascout/runtime.sock \

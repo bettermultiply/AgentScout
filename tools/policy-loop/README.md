@@ -35,4 +35,6 @@ python3 "$loop" run-live --remote 193 --smoke-no-model \
 
 `run-live` 不带 `--smoke-no-model` 会调用模型并产生费用。每题使用独立微虚机；启动前删除其他题目目录和 `meta.json`，检查有残留时中止。Pi 凭据经 SSH 直接进入微虚机的 `/run`，不写入镜像或服务器磁盘。微虚机需要支持 cgroup v2 的 `cgroup.kill`；只有确认模型、控制面及 adapter 已退出，且凭据已清除，才从服务器 `swebench-meta/<instance>/meta.json`（缺失时回退到客户端题库）送入验收数据并在断网环境验分。正式录制写入远端语料；轻量结果写入本地 `.state/live/`，可用 `--out-dir` 覆盖。验分或收集失败也会尝试销毁微虚机。零模型冒烟测试使用假凭据并执行官方基线检查，确认传输后删除模拟语料。
 
+正式录制时，工具命令只能访问同一评测环境内的回环地址（如 `127.0.0.1`），外网连接会立即失败。Pi 和控制面仍使用微虚机的网络访问模型网关。微虚机需要提供 `unshare` 和 `ip` 来建立工具命令的网络隔离。
+
 推进一轮：`init-round --direction ...` 后填逐题预测，运行 `verify --round`；通过后才在外部执行真机。`run_live.py --help` 说明单题真机脚本用法，它需要已运行的 adapter，且会调用模型；只做离线核验时不要执行它。查首遍录制后用 `record-stop continue --reason ... --run-id ...` 记录续跑，最后用相同决定加 `--finish --expected-gain yes|no`；早停用 `record-stop early_stop --expected-gain no` 并提供原因与运行 ID。`ingest` 入库并刷新看板，逐题偏差只对比已测题目；离线通过但实际早停无收益或显著反减速时会提示 `false_negative`。巡检后用 `status --resume`，换周期用 `status --new-cycle`。
