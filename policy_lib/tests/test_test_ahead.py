@@ -1105,6 +1105,50 @@ class TestAheadIntegrationRegression(unittest.TestCase):
         self.assertIn('Do not repeat the standalone checks already dispatched: tests/test_neighbor.py',
                       broader.candidate_guidance)
 
+    def test_predict_dispatches_leaf_and_bounded_subpackage_without_index(self):
+        with TemporaryDirectory() as workspace, patch.object(policy.RepoProfile, 'load') as load:
+            leaf = 'pkg/sub/mixins/tests/test_a.py'
+            for path in (leaf, 'pkg/sub/tests/test_b.py', 'pkg/sub/tests/test_c.py'):
+                file = Path(workspace, path)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            writes = ap.ActionWrites._from_raw({'by_action': [
+                {'action_id': 'edit', 'mounts': {'workspace': {'paths': ['pkg/sub/mixins/a.py']}}},
+            ]})
+            prediction = policy.predict([], writes, workspace, ap.PolicyState())
+            commands = [p.payload['tool_calls'][0]['arguments']['command'] for p in prediction.result.proposals if p.payload]
+            self.assertEqual(commands, [f'python -m pytest -v -p no:cacheprovider {leaf}',
+                                        'python -m pytest -v -p no:cacheprovider pkg/sub'])
+            self.assertEqual(prediction.patch['test_ahead_epoch_targets'], [leaf, 'pkg/sub'])
+            load.assert_not_called()
+
+    def test_predict_dispatches_disjoint_group_in_flat_test_directory(self):
+        with TemporaryDirectory() as workspace:
+            folder = Path(workspace, 'pkg/tests')
+            folder.mkdir(parents=True)
+            leaf = 'pkg/tests/test_merge.py'
+            ranked = [leaf, 'pkg/tests/test_benchmark.py', *(f'pkg/tests/test_{i}.py' for i in range(45))]
+            for path in ranked:
+                Path(workspace, path).touch()
+            with patch.object(policy, '_prediction_candidates', side_effect=[([leaf], [leaf]), (ranked, ranked)]) as find:
+                prediction = policy.predict([], ap.ActionWrites(), workspace, ap.PolicyState())
+            self.assertTrue(find.call_args.kwargs['full'])
+            commands = [p.payload['tool_calls'][0]['arguments']['command'] for p in prediction.result.proposals if p.payload]
+            group = ranked[2:6]
+            self.assertEqual(commands, [f'python -m pytest -v -p no:cacheprovider {leaf}',
+                                        'python -m pytest -v -p no:cacheprovider ' + ' '.join(group)])
+            self.assertEqual(prediction.patch['test_ahead_epoch_targets'], [leaf, *group])
+
+    def test_prediction_ranks_tests_from_authority_pytest_history_first(self):
+        with TemporaryDirectory() as workspace, patch.dict(policy._INDEX_CACHE), \
+                patch.object(policy.RepoProfile, 'load', side_effect=OSError):
+            Path(workspace, 'module.py').touch()
+            Path(workspace, 'test_a.py').write_text('import module\n')
+            Path(workspace, 'test_b.py').write_text('import module\n')
+            history = [result(command='cd . && python -m pytest test_b.py::test_example -q 2>&1 | tail -3')]
+            ranked, _ = policy._prediction_candidates(history, ['module.py'], workspace, full=True)
+            self.assertEqual(ranked[:2], ['test_b.py', 'test_a.py'])
+
     def test_prediction_deduplicates_epoch_target_and_stops_extra_inference(self):
         writes = ap.ActionWrites._from_raw({'by_action': [
             {'action_id': 'edit-1', 'mounts': {'workspace': {'paths': ['src/app.py']}}},

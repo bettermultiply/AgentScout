@@ -20,6 +20,25 @@ OUTPUT = "============================== 1 passed in 0.01s =====================
 
 
 class CompoundReplayTests(unittest.TestCase):
+    def test_pytest_replay_keeps_stream_only_sed_failure_filter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = CachedRun(f'{COMMAND} -q', 'FAILED tests/test_sample.py::test_x - mismatch\n1 failed in 0.01s\n', 1)
+            log = f'/tmp/ascout-filter-{Path(directory).name}.txt'
+            self.addCleanup(Path(log).unlink, missing_ok=True)
+            commands = (f'{source.command} 2>&1 | grep -E "^FAILED" | sed \'s/ - .*//\'',
+                        f'{source.command} > {log} 2>&1; grep -E "^FAILED" {log} | sed \'s/ - .*//\'')
+            for command in commands:
+                with self.subTest(command=command):
+                    plan = DEFAULT_REGISTRY.match(source, command, directory)
+                    self.assertIsNotNone(plan)
+                    self.assertNotEqual(plan.category, 'legacy exact')
+                    replay = subprocess.run(['bash', '-c', plan.command], cwd=directory, input=source.output_text,
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual((replay.returncode, replay.stdout, replay.stderr),
+                                     (0, 'FAILED tests/test_sample.py::test_x\n', ''))
+                    for unsafe in ("sed -i 's/x/y/'", 'sed -f script.sed', "sed 's/x/y/w /tmp/out'", "sed 's/x/y/e'"):
+                        self.assertIsNone(DEFAULT_REGISTRY.match(source, command.replace("sed 's/ - .*//'", unsafe), directory))
+
     def test_compound_projects_each_segments_compact_sources(self):
         with tempfile.TemporaryDirectory() as directory:
             first = CachedRun('pytest tests/test_a.py -q', '1 passed in 0.01s\n', 0)

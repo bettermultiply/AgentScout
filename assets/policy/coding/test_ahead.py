@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+import os
 import shlex
 import subprocess
 from typing import Any
@@ -39,7 +40,8 @@ _INDEX_CACHE: dict[str, RepoTestIndex] = {}
 _FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
 
 
-def _prediction_candidates(history: ap.History, changed: Sequence[str], workspace: str) -> tuple[list[str], list[str]]:
+def _prediction_candidates(history: ap.History, changed: Sequence[str], workspace: str,
+                           *, full: bool = False) -> tuple[list[str], list[str]]:
     if not workspace or not changed:
         return [], []
     root = Path(workspace).resolve()
@@ -47,7 +49,7 @@ def _prediction_candidates(history: ap.History, changed: Sequence[str], workspac
     index = _INDEX_CACHE.get(key)
     if index is None:
         nearby = []
-        for change in changed:
+        for change in (() if full else changed):
             path = root / change
             if path.suffix != '.py' or not path.is_relative_to(root) or '..' in path.parts:
                 continue
@@ -75,15 +77,65 @@ def _prediction_candidates(history: ap.History, changed: Sequence[str], workspac
     index.update(changed_paths=changed)
     ranked = index.affected_tests(changed)
     tests = index.test_files
-    recent = []
+    recent = {}
     for entry in reversed(history):
-        if entry.tool_name in ('read', 'grep'):
-            path = entry.arguments.get('path')
-            if isinstance(path, str) and path in tests and path not in recent:
-                recent.append(path)
+        if entry.source_branch_id is not None:
+            continue
+        if entry.tool_name in ('read', 'grep', 'edit'):
+            paths = [entry.arguments.get('path')]
+        elif entry.tool_name == 'bash':
+            try:
+                lexer = shlex.shlex(str(entry.arguments.get('command') or ''), posix=True, punctuation_chars=True)
+                lexer.whitespace_split = True
+                words = list(lexer)
+            except ValueError:
+                continue
+            paths = words if any(Path(word).name in ('pytest', 'py.test') for word in words) else []
+        else:
+            continue
+        for path in paths:
+            if isinstance(path, str):
+                file = root / path.partition('::')[0]
+                if file.is_relative_to(root) and (relative := file.relative_to(root).as_posix()) in tests:
+                    recent.setdefault(relative, len(recent))
     return [item.path for item in sorted(ranked, key=lambda item: (
-        item.reason != 'changed_test', item.path not in recent,
+        item.reason != 'changed_test', recent.get(item.path, len(recent)),
     ))], sorted(tests)
+
+
+def _bounded_test_suite(root: Path, leaf: str) -> str | None:
+    path = Path(leaf)
+    if not (root / path).is_file():
+        return None
+    # Probe at most the two enclosing functional directories, never a top-level package.
+    parents = [parent for parent in path.parents if len(parent.parts) >= 2 and parent.name != 'tests'][:2]
+    scanned = 0
+    widest = None
+    for parent in parents:
+        count = 0
+        pending = [root / parent]
+        try:
+            while pending and count <= 30:
+                with os.scandir(pending.pop()) as entries:
+                    for entry in entries:
+                        scanned += 1
+                        if scanned > 4096 or 'benchmark' in entry.name.lower() or entry.is_symlink():
+                            raise ValueError
+                        if entry.name.startswith('.') or entry.name == '__pycache__':
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.name.endswith('.py') and (entry.name.startswith('test_') or entry.name.endswith('_test.py')):
+                            count += 1
+                            if count > 30:
+                                break
+        except (OSError, ValueError):
+            break
+        if count > 30:
+            break
+        if count >= 2:
+            widest = parent.as_posix()
+    return widest
 
 
 def _completed_tool_actions(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.ToolRecord]:
@@ -267,15 +319,36 @@ def predict(
     changed = [path for record in action_writes.by_action if record_wrote_workspace(record, workspace)
                for path in record.published_paths]
     ranked, tests = _prediction_candidates(history, changed, workspace)
-    targets = [path for path in ranked if path not in prior_targets and not any(
-        covers_verification(cmd, 'python -m pytest ' + shlex.quote(path), workspace) for cmd in already_ran
-    )][:1]
+    def eligible(path):
+        return ('benchmark' not in path.lower()
+                and not any(Path(path).is_relative_to(previous) for previous in prior_targets)
+                and not any(covers_verification(cmd, 'python -m pytest ' + shlex.quote(path), workspace)
+                            for cmd in already_ran))
+
+    targets = [path for path in ranked if eligible(path)][:1]
+    groups = [targets] if targets else []
+    if targets:
+        leaf = targets[0]
+        leaf_dir = Path(leaf).parent
+        wider = _bounded_test_suite(Path(workspace), leaf)
+        if wider and eligible(wider) and not any(Path(previous).is_relative_to(wider) for previous in prior_targets):
+            groups.append([wider])
+        else:
+            # A flat tests directory cannot be used as a functional subpackage.
+            # Load the graph on demand only for this layout, not on a nested miss.
+            if (len(ranked) < 3 and leaf_dir.name == 'tests' and len(leaf_dir.parts) <= 2
+                    and (Path(workspace) / leaf).is_file()):
+                ranked, tests = _prediction_candidates(history, changed, workspace, full=True)
+            related = [path for path in ranked if path != leaf and eligible(path)][:4]
+            if len(related) >= 2:
+                groups.append(related)
+    targets = [path for group in groups for path in group]
     proposals = [ap.Proposal(
         payload={'kind': 'predicted_tool_calls', 'tool_calls': [{'name': 'bash', 'arguments': {
-            'command': 'python -m pytest -v -p no:cacheprovider ' + shlex.quote(path),
+            'command': 'python -m pytest -v -p no:cacheprovider ' + shlex.join(group),
         }}]},
         provenance=ap.Provenance(source='rule', label='test_ahead'),
-    ) for path in targets]
+    ) for group in groups]
     if not prior_count and tests:
         guidance += ('\nOnly supplement dynamic or integration checks. Do not repeat dispatched tests: '
                      + ', '.join(targets) + '\nRepository test files:\n' + '\n'.join(tests))

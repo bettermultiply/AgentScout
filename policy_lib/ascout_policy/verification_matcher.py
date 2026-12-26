@@ -241,7 +241,7 @@ def _copy_replay(config):
 # exponentially backtracks when a long cd prefix is followed by a non-stash command.
 _WORD = r"(?:[\w./:@%+,=~-]|'[^'\n]*'|\"[^\"$`\\\n]*\")+"
 _TOKEN = re.compile(rf"2>&1|>>?|&&|;|\||\$\?|{_WORD}")
-_READONLY = {'grep', 'tail', 'head'}
+_READONLY = {'grep', 'tail', 'head', 'sed'}
 _PATH = re.compile(r'[\w./+-]+')
 
 
@@ -326,9 +326,17 @@ def _readonly_segments(segments):
     for segment, _ in segments:
         segment = segment.strip()
         safe_segment, _ = _temporary_redirect(segment)
-        tokens = [word for word, _ in _words(safe_segment.strip())]
-        if is_non_mutating_verification(segment):
+        if is_non_mutating_verification(safe_segment):
             continue
+        # A read-only observation may itself feed a stream-only filter.
+        from .shell_split import split_pipeline_stages
+        tokens = [word for word, _ in _words(safe_segment.strip())]
+        stages = split_pipeline_stages(safe_segment) if '|' in tokens else ()
+        if len(stages) > 1 and is_readonly_action('bash', {'command': stages[0]}):
+            from .verification import _readonly_pipe_stage, _stage_words
+            if all((words := _stage_words(stage)) and _readonly_pipe_stage(words[0], words[1:])
+                   for stage in stages[1:]):
+                continue
         if not tokens:
             stripped = safe_segment.strip()
             if stripped.startswith('echo ') or stripped.startswith('python -c '):
@@ -407,6 +415,10 @@ def _shell(command, workspace):
         if stage[0] == 'grep':
             flags = r'-(?:[EFivnqx]|[ABC][0-9]+)'
             if not args or args[-1].startswith('-') or any(not re.fullmatch(flags, x) for x in args[:-1]):
+                return None
+        elif stage[0] == 'sed':
+            from .verification import _readonly_pipe_stage
+            if not _readonly_pipe_stage('sed', list(args)):
                 return None
         elif not (not args or re.fullmatch(r'-\d+', ' '.join(args)) or re.fullmatch(r'-n \d+', ' '.join(args))):
             return None

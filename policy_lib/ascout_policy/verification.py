@@ -335,7 +335,10 @@ _SED_PRINT = re.compile(rf'[ \t]*(?:{_SED_PRINT_ADDRESS}(?:[ \t]*,[ \t]*{_SED_PR
 
 def _is_sed_stream_filter(args):
     quiet = ('-n', '--quiet', '--silent')
-    options, operands = shell._options(args, quiet, ('-e', '--expression'), intermixed=True)
+    try:
+        options, operands = shell._options(args, quiet, ('-e', '--expression'), intermixed=True)
+    except (ValueError, IndexError):
+        return False
     scripts = [value for flag, value in options if flag not in quiet]
     if scripts and operands:
         return False
@@ -395,7 +398,7 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
                         if (len(operands) < pattern_count or operands[pattern_count:] not in ([], ['-'])
                                 or any(flag in ('-r', '-R', '--recursive', '--dereference-recursive') for flag, _ in options)):
                             return []
-                    elif name != 'sed' or not _is_sed_stream_filter(args):
+                    elif name != 'sed' or not _readonly_pipe_stage(name, args):
                         return []
                 if not filters:
                     return []
