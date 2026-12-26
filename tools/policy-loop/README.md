@@ -17,22 +17,25 @@ python3 -m unittest discover -s tools/policy-loop/tests -v
 - `board` 写 `.state/reviews/`。`01-time.md` 保留 `Tool s`（主分支工具等待），并列出 `Tool mask`（先按运行计算，再取均值：分子是工具节省时间加上晋升前已执行的模型推理时间，分母是主分支工具等待时间加上工具节省时间；分母为零时不计）和 `Est saved s`（工具与模型节省时间减去关键路径策略开销，允许为负）。时间账本按模型、环境、驱动与思考档位分组，旧录制缺环境标签时不算档位 B 通过；可用 `--main-policy-version` 指定上一版 `main` 的录制版本。效率看板分列入库费用和中止／作废运行的沉没费用，并展示总实花及剩余预算。用 `record-aborted-spend RUN_ID COST` 记录不计入轮次的已知费用，再运行 `board` 刷新；同一运行不会重复扣费。阶段时间包括等待，正式核验前的开发及快速核验计入提出阶段；旧轮没有计时时显示 `—`。
 - 补丁债只按未清偿临时补丁笔数、同模块连续轮次及提 PR 前清偿判断。用 `ledger --for-pr` 检查清偿情况。`status` 和成功的 `status --resume` 同时列出待提交的机制、框架、策略文件，并提示 `knowledge/` 是否有改动。
 
-## 编排与自动诊断
+## 编排、内环 4 步与外环职责
 
-`diagnose` 汇总已索引语料和本地录像，写 `.state/reviews/diagnosis.json`（当前轮目录存在时也写该轮的 `diagnosis.json`）。报告把无损工具投机（单局工具专用 Tool mask、未掩盖工具耗时大头、额外成本，不依赖跨局 baseline）和有损模型/端到端账（相对 baseline 的中位数加速、通过率、花费、样本数 N 与方差提示）分账列出，并附带超时、启动失败、已知环境错误和 `knowledge/lessons.yaml` 中相关教训。`orchestrate` 每轮直接消费这份报告：
+`diagnose` 汇总已索引语料和本地录像，写 `.state/reviews/diagnosis.json`（当前轮目录存在时也写该轮的 `diagnosis.json`）。报告把无损工具投机（单局工具专用 Tool mask、未掩盖工具耗时大头、额外成本，不依赖跨局 baseline）和有损模型/端到端账（相对 baseline 的中位数加速、通过率、花费、样本数 N 与方差提示）分账列出，并附带超时、启动失败、已知环境错误、相关教训与顶层双目标。
+
+`orchestrate` 驱动内环 4 步；顶层双目标与策略可用 CLI 覆盖并全程透传到 Agent、诊断和偏差报告：
 
 ```sh
-python3 "$loop" diagnose --focus tool
-python3 "$loop" orchestrate --max-rounds 3 --focus tool --remote 193 \
+python3 "$loop" diagnose --focus tool --goal "minimize task completion wall time" --priority "reduce tool wait"
+python3 "$loop" orchestrate --max-rounds 3 --focus tool --policy coding --remote 193 \
+  --goal "minimize task completion wall time" --priority "improve tool masking rate" \
   --model zai/glm-5.4 --spec-model zai/glm-5.3-flash --max-spend 5
 python3 "$loop" orchestrate --max-rounds 1 --focus all --dry-run
 ```
 
-- `orchestrate` 只在需要决策或改代码时通过无头 CLI 唤醒 Agent：默认 planner 为 `agy --print --output-format json`，implementer 为 `pi --print --mode json`，提示词作为最后一个参数追加，Agent 返回 JSON。可用 `POLICY_LOOP_PLANNER_CMD` / `POLICY_LOOP_IMPLEMENTER_CMD` 或 `standards/v1.yaml` 的 `orchestrator.agents` 覆盖命令模板。planner 返回 `stop` / `need_human` 时脚本输出交接摘要并干净退出。
-- 每轮顺序：诊断 → planner → `init-round` → implementer → 边界与本地单测守门 → `verify --quick`（失败短路）→ `verify --round` → 预算校验 → 逐题真机（`--dry-run` 跳过真机）→ `record-stop continue --finish` → `ingest` → `board` → 下一轮或按上限/预算/连续无收益/周期上限停机。
-- 边界守门默认禁止修改 `src/`、`instrumentation/`（显式 `--allow-mechanism` 才放行）。改动 `tools/policy-loop/` 或 `assets/policy/`、`policy_lib/` 时相应本地单测必须通过；Layer 0 单测失败会把精简报错喂回 implementer，最多重试 `orchestrator.max_fix_attempts` 次（默认 2），超限停止本轮并记录原因。测试命令可用 `POLICY_LOOP_FRAMEWORK_TEST_CMD` / `POLICY_LOOP_POLICY_TEST_CMD` 覆盖。
-- 真机逐题执行，每题后立即按 `orchestrator.circuit_breaker` 判定熔断：启动/环境异常、超时、通过率硬红线，或 `--focus tool` 下连续无工具掩盖且额外成本超阈值；触发即 `record-stop early_stop --expected-gain no` 止损，不再运行剩余题目。剩余预算不足或超过 `--max-spend` 时不会进入真机。
-- 停机原因与每轮摘要写入 `.state/orchestrator.json`，停下的轮目录同时写 `orchestration.json`。
+- **内环第 1 步：分析、收益上限论证、复盘上轮落差、修改代码。** 唤醒 planner，输入顶层双目标、5 张看板、自动诊断、补丁债状态、3 层经验库、上一轮 `deviation.json` 与单题分析汇总；planner 输出 `last_round_gap_analysis`、`findings`（`optimizations`/`bugs`/`new_ideas`）、`design`、`gain_upper_bound`（定量数值与计算依据）和 `decision`，落盘本轮 `plan.json` 并同步写入 `proposal.yaml`。planner 返回 `stop` / `need_human` 时输出交接摘要并干净退出；补丁债要求整理时强制 `kind: general_logic`。随后按方案唤醒 implementer 改代码，保留禁嵌套子代理与边界守门。
+- **内环第 2 步：分层静态校验。** 顺序为边界守门（默认禁改 `src/`、`instrumentation/`，显式 `--allow-mechanism` 放行）→ Layer 0 本地单测（`policy_lib` + `tools/policy-loop`）→ Layer 1 `verify --quick` → Layer 2 `verify --round`（按 `--policy` 选择策略目录，默认 `coding`）。任意一层失败（`exit 2` 检查不完整除外）都把该层精简报错喂回 implementer 继续修改，受 `max_fix_attempts` 限制；`exit 2` 直接中断交外环。前置失败退出都会恢复 `cursor`。测试命令可用 `POLICY_LOOP_FRAMEWORK_TEST_CMD` / `POLICY_LOOP_POLICY_TEST_CMD` 覆盖。
+- **内环第 3 步：逐题真机 + 流水线并行 + 单题分析/打补丁。** 每题前校验剩余预算与 `--max-spend`。每题完成后先过确定性硬熔断（启动/环境错误含本地日志、超时、预算、纯工具无掩盖超费；`--focus tool` 或 `tool_only` 策略按单局工具掩盖口径，其余策略看通过率/端到端）。通过后若 `orchestrator.pipeline_live` 为真（默认），先并发启动下一题，同时分析当前题并写入本轮 `live_analysis.json`，动作可为 `continue` / `patch` / `early_stop`：`continue` 等待已启动的下一题；`early_stop` 安全收回已启动题并记录其 run_id 与费用后止损；`patch`（受 `live_analysis.max_live_patches` 默认 1 限制）先收回已启动题，唤醒 implementer 打补丁并重过第 2 步校验再继续余下题目。分析节点命令由 `orchestrator.agents.analyzer` 或 `POLICY_LOOP_ANALYZER_CMD` 配置，默认无配置时用确定性摘要；`live_analysis.mode` 支持 `every`（默认）、`on_issue`、`deterministic`、`off`。
+- **内环第 4 步：入库与收益上限偏差闭环。** 自动 `record-stop` → `ingest` → `board`（5 张看板），并将第 1 步的 `gain_upper_bound` 与实测工具掩盖/省时、端到端耗时、通过率、花费逐项对比，写本轮 `deviation.json` 与 `.state/reviews/deviation.json`，直接作为下一轮第 1 步的输入。停机原因与每轮摘要写 `.state/orchestrator.json`，停下的轮目录写 `orchestration.json`。
+- **外环职责。** 外环决定当期重点（`--priority`）与何时换周期/复审标准，观察 5 张看板与偏差趋势，修订内环脚本和 `standards/v1.yaml`，并在内环停机或 `need_human` 时介入；内环只负责按目标、预算和既定标准稳定推进并留下可审计的结构化记录。Agent 命令模板默认 planner 为 `agy --print --output-format json`，implementer 为 `pi --print --mode json`，可用 `POLICY_LOOP_PLANNER_CMD` / `POLICY_LOOP_IMPLEMENTER_CMD` / `POLICY_LOOP_ANALYZER_CMD` 或 `orchestrator.agents` 覆盖。
 
 ## 在服务器 193 上运行
 

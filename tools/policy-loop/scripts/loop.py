@@ -49,6 +49,7 @@ def parser():
     check.add_argument('--candidate-rev', default='WORKTREE')
     check.add_argument('--ascout-bin', type=Path, default=corpus.ROOT/'target/release/ascout-control-plane')
     check.add_argument('--jobs', type=int)
+    check.add_argument('--policy', default='coding')
     mode = check.add_mutually_exclusive_group()
     mode.add_argument('--round', action='store_true', help='apply an unfiltered verification result to the current round')
     mode.add_argument('--quick', action='store_true', help='replay the latest complete recording per matrix workload')
@@ -71,9 +72,15 @@ def parser():
     stop.add_argument('--expected-gain', choices=('yes','no'), help='required when closing the live stage')
     diagnose = commands.add_parser('diagnose', help='summarize tool and model speculation accounts from recordings')
     diagnose.add_argument('--focus', choices=('tool','model','all'), default='all')
+    diagnose.add_argument('--goal', help='top-level goal override')
+    diagnose.add_argument('--priority', help='current priority override')
+    diagnose.add_argument('--policy', help='policy name to diagnose (default from standards)')
     orchestrate = commands.add_parser('orchestrate', help='drive policy-loop rounds with headless agents')
     orchestrate.add_argument('--max-rounds', type=int, default=1)
     orchestrate.add_argument('--focus', choices=('tool','model','all'), default='all')
+    orchestrate.add_argument('--goal', help='top-level goal override')
+    orchestrate.add_argument('--priority', help='current priority override')
+    orchestrate.add_argument('--policy', help='policy name to optimize (default from standards)')
     orchestrate.add_argument('--remote')
     orchestrate.add_argument('--model', default='zai/glm-5.4')
     orchestrate.add_argument('--spec-model', default='zai/glm-5.3-flash')
@@ -134,9 +141,9 @@ def do_ingest(state, a, standards, c, folder, outer):
     return result
 
 
-def do_verify(state, a, standards, c, folder, outer):
+def do_verify(state, a, standards, c, folder, outer, *, apply_result=True, require_stage=True):
     if a.round:
-        if c['stage'] != 'verify' or any((a.instance, a.model, a.spec_model, a.tag, a.run_id)):
+        if (require_stage and c['stage'] != 'verify') or any((a.instance, a.model, a.spec_model, a.tag, a.run_id)):
             raise ValueError('--round requires the verify stage and an unfiltered scan')
         draft = board.proposal(folder)
         debt = board.patch_debt(standards)
@@ -156,7 +163,7 @@ def do_verify(state, a, standards, c, folder, outer):
     target = folder/f'verify-{timestamp()}.json' if a.round else state/'verification'/f'{timestamp()}.json'
     result['report_path'] = str(target)
     corpus.dump(target, result)
-    if a.round:
+    if a.round and apply_result:
         board.advance(state, ('pass','fail','incomplete')[code], outer=outer,
                       verify_seconds=result.get('duration_seconds'))
     return code, result
@@ -228,7 +235,10 @@ def main():
             result = do_record_stop(state, a, c, folder, outer)
         elif cmd == 'diagnose':
             import orchestrate
-            result = orchestrate.diagnose(state, standards, focus=a.focus)
+            result = orchestrate.diagnose(
+                state, standards, focus=a.focus,
+                goals=orchestrate.goals(standards, a.goal, a.priority),
+                policy=orchestrate.resolve_policy(standards, a.policy))
         elif cmd == 'orchestrate':
             import orchestrate
             result = orchestrate.orchestrate(a, state, standards)

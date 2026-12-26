@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -50,10 +51,13 @@ def append_log(path, entry):
 
 def fake_live_factory(root, bench, experiments, calls, *, cost=0.1, saved_tool=0.3, authority_tool=0.9,
                       pass_all=True, status='succeeded'):
+    seen = {}
     def fake_live(args, state, instance, host=None):
         calls.append(instance)
-        label = f'mock-live-{instance}'
-        run_id = f'run-{instance}'
+        seen[instance] = seen.get(instance, 0) + 1
+        suffix = '' if seen[instance] == 1 else f'-{seen[instance]}'
+        label = f'mock-live-{instance}{suffix}'
+        run_id = f'run-{instance}{suffix}'
         run_dir = bench / run_id
         (run_dir / 'policy_evidence').mkdir(parents=True, exist_ok=True)
         if saved_tool > 0:
@@ -122,18 +126,51 @@ class OrchestrateTest(unittest.TestCase):
         self.log = self.root / 'calls.jsonl'
         self.test_log = self.root / 'tests.log'
         self.impl_counter = self.root / 'impl.counter'
+        self.planner_counter = self.root / 'planner.counter'
+        self.analyzer_counter = self.root / 'analyzer.counter'
         self.broken = self.root / 'broken.marker'
 
         self.planner = write_script(self.root, 'planner.py', '''
-            import json, os, sys
+            import json, os, pathlib, sys
             log = os.environ.get('MOCK_LOG')
+            counter = pathlib.Path(os.environ['MOCK_PLANNER_COUNTER'])
+            count = int(counter.read_text()) + 1 if counter.exists() else 1
+            counter.write_text(str(count))
             if log:
                 with open(log, 'a') as handle:
-                    handle.write(json.dumps({'role': 'planner', 'prompt': sys.argv[-1]}) + '\\n')
-            response = os.environ.get('MOCK_PLANNER_RESPONSE') or json.dumps({
-                'decision': 'continue', 'direction': 'faster tool masking',
-                'objective': 'speed up tool reuse', 'kind': 'general_logic'})
-            print(response)
+                    handle.write(json.dumps({'role': 'planner', 'count': count, 'prompt': sys.argv[-1]}) + '\\n')
+            sequence = os.environ.get('MOCK_PLANNER_RESPONSES')
+            if sequence:
+                responses = json.loads(sequence)
+                response = responses[min(count - 1, len(responses) - 1)]
+            else:
+                response = os.environ.get('MOCK_PLANNER_RESPONSE') or {
+                    'decision': 'continue', 'direction': 'faster tool masking',
+                    'objective': 'speed up tool reuse', 'kind': 'general_logic',
+                    'last_round_gap_analysis': 'first round baseline check',
+                    'findings': {'optimizations': ['improve tool reuse'], 'bugs': [], 'new_ideas': []},
+                    'design': 'implement tool reuse improvement',
+                    'gain_upper_bound': {'metric': 'tool_mask', 'value': 0.5, 'unit': 'ratio',
+                                         'basis': 'saved_tool / (saved_tool + authority_tool)'}}
+            print(response if isinstance(response, str) else json.dumps(response))
+        ''')
+        self.analyzer = write_script(self.root, 'analyzer.py', '''
+            import json, os, pathlib, sys
+            log = os.environ.get('MOCK_LOG')
+            counter = pathlib.Path(os.environ['MOCK_ANALYZER_COUNTER'])
+            count = int(counter.read_text()) + 1 if counter.exists() else 1
+            counter.write_text(str(count))
+            if log:
+                with open(log, 'a') as handle:
+                    handle.write(json.dumps({'role': 'analyzer', 'count': count, 'prompt': sys.argv[-1]}) + '\\n')
+            sequence = os.environ.get('MOCK_ANALYZER_RESPONSES')
+            if sequence:
+                responses = json.loads(sequence)
+                response = responses[min(count - 1, len(responses) - 1)]
+            else:
+                response = os.environ.get('MOCK_ANALYZER_RESPONSE') or {
+                    'action': 'continue', 'reason': 'workload looks healthy'}
+            print(response if isinstance(response, str) else json.dumps(response))
         ''')
         self.implementer = write_script(self.root, 'implementer.py', '''
             import json, os, pathlib, sys
@@ -197,9 +234,12 @@ class OrchestrateTest(unittest.TestCase):
             'MOCK_LOG': str(self.log),
             'MOCK_TEST_LOG': str(self.test_log),
             'MOCK_IMPL_COUNTER': str(self.impl_counter),
+            'MOCK_PLANNER_COUNTER': str(self.planner_counter),
+            'MOCK_ANALYZER_COUNTER': str(self.analyzer_counter),
             'MOCK_BROKEN_MARKER': str(self.broken),
             'POLICY_LOOP_PLANNER_CMD': json.dumps(self.planner),
             'POLICY_LOOP_IMPLEMENTER_CMD': json.dumps(self.implementer),
+            'POLICY_LOOP_ANALYZER_CMD': json.dumps(self.analyzer),
             'POLICY_LOOP_FRAMEWORK_TEST_CMD': json.dumps([*self.test_cmd, 'framework']),
             'POLICY_LOOP_POLICY_TEST_CMD': json.dumps([*self.test_cmd, 'policy']),
         }
@@ -239,7 +279,8 @@ class OrchestrateTest(unittest.TestCase):
         self.assertEqual(live_calls, STANDARDS['matrix'])
         self.assertEqual(replay.call_count, 2)
         roles = [call['role'] for call in self.calls()]
-        self.assertEqual(roles, ['planner', 'implementer'])
+        self.assertEqual(roles[:2], ['planner', 'implementer'])
+        self.assertEqual(roles.count('analyzer'), len(STANDARDS['matrix']))
         self.assertEqual((self.state / 'reviews/diagnosis.json').is_file(), True)
         cursor = corpus.load(self.state / 'cursor.json')
         self.assertEqual(cursor['stage'], 'outer_review')
@@ -584,6 +625,264 @@ class OrchestrateTest(unittest.TestCase):
                 self.assertEqual(board.cursor(self.state)['stage'], 'propose')
                 replay.assert_not_called()
                 live.assert_not_called()
+
+    def test_goals_priority_and_policy_are_forwarded(self):
+        live_policies = []
+        base_live = fake_live_factory(self.root, self.bench, self.experiments, [])
+        def fake_live(args, state, instance, host=None):
+            live_policies.append(args.policy)
+            return base_live(args, state, instance, host=host)
+        verify_args = []
+        def fake_verify(a, state, standards):
+            verify_args.append(a)
+            return (0, dict(exit_code=0, duration_seconds=0.01))
+        with patch.object(verify, 'verify', side_effect=fake_verify), \
+                patch.object(orchestrate, 'run_live_instance', side_effect=fake_live):
+            code, result = self.run_cli(
+                'orchestrate', '--max-rounds', '1', '--focus', 'all',
+                '--goal', 'custom total goal', '--priority', 'custom priority focus',
+                '--policy', 'tool_only', '--model', 'mock', '--spec-model', 'mock')
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'completed')
+        planner = next(c for c in self.calls() if c['role'] == 'planner')
+        for token in ('custom total goal', 'custom priority focus', '"policy": "tool_only"',
+                      '"effective_focus": "tool"'):
+            self.assertIn(token, planner['prompt'])
+        implementer = next(c for c in self.calls() if c['role'] == 'implementer')
+        self.assertIn('custom total goal', implementer['prompt'])
+        self.assertIn('tool_only', implementer['prompt'])
+        analyzer = next(c for c in self.calls() if c['role'] == 'analyzer')
+        self.assertIn('custom total goal', analyzer['prompt'])
+        self.assertIn('tool_only', analyzer['prompt'])
+        self.assertTrue(verify_args)
+        self.assertTrue(all(a.policy == 'tool_only' for a in verify_args))
+        self.assertEqual(set(live_policies), {'tool_only'})
+        diagnosis = corpus.load(self.state / 'reviews/diagnosis.json')
+        self.assertEqual(diagnosis['goals'],
+                         {'goal': 'custom total goal', 'priority': 'custom priority focus'})
+        self.assertEqual((diagnosis['policy'], diagnosis['effective_focus']), ('tool_only', 'tool'))
+        folder = board.round_dir(self.state, board.cursor(self.state))
+        plan = corpus.load(folder / 'plan.json')
+        proposal = yaml.safe_load((folder / 'proposal.yaml').read_text())
+        self.assertEqual(plan['goals'], diagnosis['goals'])
+        self.assertEqual(plan['policy'], 'tool_only')
+        self.assertEqual((proposal['goal'], proposal['priority'], proposal['policy']),
+                         ('custom total goal', 'custom priority focus', 'tool_only'))
+        deviation = corpus.load(folder / 'deviation.json')
+        self.assertEqual(deviation['goals'], diagnosis['goals'])
+        self.assertEqual(deviation['policy'], 'tool_only')
+
+    def test_verify_stage_reads_selected_policy_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ('coding', 'tool_only'):
+                directory = root / 'assets/policy' / name
+                directory.mkdir(parents=True)
+                (directory / 'policy.yaml').write_text(yaml.safe_dump(
+                    {'requires': {'models': ['old-model']}, 'files': ['p.py']}))
+                (directory / 'p.py').write_text(f'NAME = {name!r}\n')
+            lib = root / 'policy_lib/ascout_policy'
+            lib.mkdir(parents=True)
+            (lib / '__init__.py').write_text('')
+            (lib / 'schema.py').write_text('X = 1\n')
+            with patch.object(verify, 'ROOT', root):
+                dest = root / 'staged'
+                cfg = yaml.safe_load(verify.stage('WORKTREE', dest, 'new-model', 'tool_only').read_text())
+                self.assertEqual(cfg['requires']['models'], ['new-model'])
+                self.assertIn("NAME = 'tool_only'", (dest / 'p.py').read_text())
+
+    def test_step2_quick_and_round_failures_retry_implementer_until_green(self):
+        live_calls = []
+        fake_live = fake_live_factory(self.root, self.bench, self.experiments, live_calls)
+        responses = [
+            (1, {'exit_code': 1, 'error': 'mock quick regression', 'added_errors': 1, 'incomplete': 0}),
+            (0, {'exit_code': 0, 'duration_seconds': 0.01}),
+            (1, {'exit_code': 1, 'error': 'mock round regression', 'added_errors': 2, 'incomplete': 0}),
+            (0, {'exit_code': 0, 'duration_seconds': 0.01}),
+            (0, {'exit_code': 0, 'duration_seconds': 0.02}),
+        ]
+        with patch.object(verify, 'verify', side_effect=responses) as replay, \
+                patch.object(orchestrate, 'run_live_instance', side_effect=fake_live):
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all')
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(replay.call_count, 5)
+        implementers = [c for c in self.calls() if c['role'] == 'implementer']
+        self.assertEqual([c['count'] for c in implementers], [1, 2, 3])
+        self.assertIn('mock quick regression', implementers[1]['prompt'])
+        self.assertIn('mock round regression', implementers[2]['prompt'])
+        self.assertEqual(live_calls, STANDARDS['matrix'])
+
+    def test_step2_incomplete_exit2_stops_without_retry(self):
+        with patch.object(verify, 'verify', return_value=(2, {
+                'exit_code': 2, 'error': 'incomplete env', 'incomplete': 1})) as replay, \
+                patch.object(orchestrate, 'run_live_instance') as live:
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all')
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']), ('stopped', 'quick_verify_incomplete'))
+        self.assertEqual(replay.call_count, 1)
+        implementers = [c for c in self.calls() if c['role'] == 'implementer']
+        self.assertEqual(len(implementers), 1)
+        live.assert_not_called()
+        self.assertEqual(board.cursor(self.state)['stage'], 'outer_review')
+
+    def test_step3_pipeline_overlaps_next_workload_with_analysis(self):
+        marker_dir = self.root / 'pipeline'
+        marker_dir.mkdir()
+        pipeline_analyzer = write_script(self.root, 'pipeline_analyzer.py', '''
+            import json, os, pathlib, sys, time
+            base = pathlib.Path(os.environ['MOCK_PIPELINE_DIR'])
+            called = base / 'analyzer_called'
+            if not called.exists():
+                called.write_text('1')
+                (base / 'analyzer_started').write_text('1')
+                deadline = time.monotonic() + 3
+                while not (base / 'next_started').exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                (base / 'saw_next').write_text('1' if (base / 'next_started').exists() else '0')
+                (base / 'analyzer_done').write_text('1')
+            else:
+                (base / 'analyzer_done').write_text('1')
+            print(json.dumps({'action': 'continue', 'reason': 'overlapped ok'}))
+        ''')
+        live_calls = []
+        base_live = fake_live_factory(self.root, self.bench, self.experiments, [])
+        next_instance = STANDARDS['matrix'][1]
+        def fake_live(args, state, instance, host=None):
+            live_calls.append(instance)
+            if instance == next_instance:
+                (marker_dir / 'next_started').write_text('1')
+                deadline = time.monotonic() + 3
+                while not (marker_dir / 'analyzer_done').exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                (marker_dir / 'next_finished').write_text('1')
+            return base_live(args, state, instance, host=host)
+        env = self.base_env()
+        env['POLICY_LOOP_ANALYZER_CMD'] = json.dumps(pipeline_analyzer)
+        env['MOCK_PIPELINE_DIR'] = str(marker_dir)
+        with patch.object(verify, 'verify', return_value=(0, dict(exit_code=0, duration_seconds=0.01))), \
+                patch.object(orchestrate, 'run_live_instance', side_effect=fake_live):
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all', env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual((marker_dir / 'saw_next').read_text(), '1')
+        self.assertTrue((marker_dir / 'next_finished').is_file())
+        self.assertEqual(live_calls, STANDARDS['matrix'])
+        folder = board.round_dir(self.state, board.cursor(self.state))
+        analyses = corpus.load(folder / 'live_analysis.json')
+        self.assertEqual(len(analyses), len(STANDARDS['matrix']))
+        self.assertTrue(all(record['action'] == 'continue' for record in analyses))
+
+    def test_step3_patch_reclaims_pipeline_and_revalidates_then_continues(self):
+        live_calls = []
+        fake_live = fake_live_factory(self.root, self.bench, self.experiments, live_calls)
+        verify_calls = []
+        def fake_verify(a, state, standards):
+            verify_calls.append((a.quick, a.round))
+            return (0, dict(exit_code=0, duration_seconds=0.01))
+        env = self.base_env(MOCK_ANALYZER_RESPONSES=json.dumps([
+            {'action': 'patch', 'reason': 'implementation bug', 'issue': 'bad tool mask',
+             'patch_instruction': 'fix bug now'},
+            {'action': 'continue', 'reason': 'ok'},
+        ]))
+        with patch.object(verify, 'verify', side_effect=fake_verify), \
+                patch.object(orchestrate, 'run_live_instance', side_effect=fake_live):
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all', env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(live_calls, STANDARDS['matrix'])
+        self.assertEqual(len(verify_calls), 4)
+        implementers = [c for c in self.calls() if c['role'] == 'implementer']
+        self.assertEqual([c['count'] for c in implementers], [1, 2])
+        self.assertIn('Live analysis requested a patch', implementers[1]['prompt'])
+        self.assertIn('fix bug now', implementers[1]['prompt'])
+        self.assertEqual(result['rounds'][0]['live_patches'], 1)
+        folder = board.round_dir(self.state, board.cursor(self.state))
+        analyses = corpus.load(folder / 'live_analysis.json')
+        self.assertTrue(any(r['action'] == 'patch' and r['source'] == 'agent' for r in analyses))
+        self.assertTrue(any(r['source'] == 'pipeline_reclaim' for r in analyses))
+        self.assertEqual(corpus.load(folder / 'actual.json')['decision'], 'continue')
+
+    def test_step3_early_stop_reclaims_inflight_and_skips_remaining(self):
+        live_calls, completed = [], []
+        base_live = fake_live_factory(self.root, self.bench, self.experiments, [])
+        def fake_live(args, state, instance, host=None):
+            live_calls.append(instance)
+            if instance == STANDARDS['matrix'][1]:
+                time.sleep(0.1)
+            result = base_live(args, state, instance, host=host)
+            completed.append(instance)
+            return result
+        env = self.base_env(MOCK_ANALYZER_RESPONSE=json.dumps({'action': 'early_stop', 'reason': 'no gain'}))
+        with patch.object(verify, 'verify', return_value=(0, dict(exit_code=0, duration_seconds=0.01))), \
+                patch.object(orchestrate, 'run_live_instance', side_effect=fake_live):
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all', env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']),
+                         ('stopped', 'analyzer_early_stop:no gain'))
+        self.assertEqual(live_calls, STANDARDS['matrix'][:2])
+        self.assertEqual(completed, STANDARDS['matrix'][:2])
+        cursor = board.cursor(self.state)
+        self.assertEqual(cursor['stage'], 'outer_review')
+        folder = board.round_dir(self.state, cursor)
+        actual = corpus.load(folder / 'actual.json')
+        self.assertEqual((actual['decision'], actual['expected_gain']), ('early_stop', False))
+        self.assertEqual(set(actual['run_ids']),
+                         {f'run-{instance}' for instance in STANDARDS['matrix'][:2]})
+        analyses = corpus.load(folder / 'live_analysis.json')
+        self.assertEqual(len(analyses), 2)
+        self.assertEqual(analyses[0]['action'], 'early_stop')
+        self.assertEqual(analyses[1]['source'], 'pipeline_reclaim')
+        self.assertTrue((folder / 'deviation.json').is_file())
+
+    def test_step4_deviation_feeds_next_round_planner_and_plan_files(self):
+        live_calls = []
+        fake_live = fake_live_factory(self.root, self.bench, self.experiments, live_calls)
+        plan1 = {
+            'decision': 'continue', 'direction': 'improve tool', 'objective': 'improve tool',
+            'kind': 'general_logic', 'last_round_gap_analysis': 'first round: no previous deviation',
+            'findings': {'optimizations': ['opt1'], 'bugs': ['bug1'], 'new_ideas': ['idea1']},
+            'design': 'design one',
+            'gain_upper_bound': {'metric': 'tool_mask', 'value': 0.8, 'unit': 'ratio',
+                                 'basis': 'saved/(saved+authority) upper bound'},
+        }
+        plan2 = dict(plan1, last_round_gap_analysis='round1 missed bound because measured 0.25 < 0.8',
+                     gain_upper_bound={'metric': 'tool_mask', 'value': 0.9, 'unit': 'ratio',
+                                       'basis': 'next bound'})
+        env = self.base_env(MOCK_PLANNER_RESPONSES=json.dumps([json.dumps(plan1), json.dumps(plan2)]))
+        with patch.object(verify, 'verify', return_value=(0, dict(exit_code=0, duration_seconds=0.01))), \
+                patch.object(orchestrate, 'run_live_instance', side_effect=fake_live):
+            code, result = self.run_cli('orchestrate', '--max-rounds', '2', '--focus', 'all',
+                                        '--model', 'mock', '--spec-model', 'mock', env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']), ('completed', 'max_rounds'))
+        self.assertEqual(len(result['rounds']), 2)
+        planners = [c for c in self.calls() if c['role'] == 'planner']
+        self.assertEqual([c['count'] for c in planners], [1, 2])
+        second_prompt = planners[1]['prompt']
+        self.assertIn('"expected": 0.8', second_prompt)
+        self.assertIn('0.55', second_prompt)
+        self.assertIn('"previous_live_analysis"', second_prompt)
+        self.assertIn(f'run-{STANDARDS["matrix"][0]}', second_prompt)
+        folder1, folder2 = self.state / 'rounds/0001', self.state / 'rounds/0002'
+        plan_json = corpus.load(folder1 / 'plan.json')
+        proposal = yaml.safe_load((folder1 / 'proposal.yaml').read_text())
+        for key in ('last_round_gap_analysis', 'findings', 'design', 'gain_upper_bound'):
+            self.assertIn(key, plan_json)
+            self.assertIn(key, proposal)
+        self.assertEqual(plan_json['findings'], plan1['findings'])
+        self.assertEqual(plan_json['gain_upper_bound']['value'], 0.8)
+        dev1 = corpus.load(folder1 / 'deviation.json')
+        dev2 = corpus.load(folder2 / 'deviation.json')
+        self.assertEqual(dev1['round'], 1)
+        self.assertEqual(dev1['comparison']['expected'], 0.8)
+        self.assertAlmostEqual(dev1['comparison']['actual'], 0.25)
+        self.assertAlmostEqual(dev1['comparison']['gap'], 0.55)
+        self.assertIs(dev1['comparison']['met'], False)
+        self.assertEqual(corpus.load(self.state / 'reviews/deviation.json')['round'], 2)
+        self.assertEqual(dev2['comparison']['expected'], 0.9)
+        self.assertEqual(corpus.load(folder2 / 'plan.json')['last_round_gap_analysis'],
+                         plan2['last_round_gap_analysis'])
 
 
 if __name__ == '__main__':

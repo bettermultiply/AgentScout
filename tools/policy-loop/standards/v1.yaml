@@ -40,14 +40,24 @@ outer_review:
   consecutive_incomplete_checks: 2
   revise_standard_on: [false_negative, false_positive, repeated_incomplete]
 orchestrator:
+  goals:
+    goal: minimize task completion wall time
+    priority: improve tool masking rate without regressing pass rate or cost
+  policy: coding
   max_fix_attempts: 2
   max_rounds_without_gain: 2
   agent_timeout_seconds: 1800
+  pipeline_live: true
   agents:
     planner:
       command: [agy, --print, --output-format, json]
     implementer:
       command: [pi, --print, --mode, json]
+    analyzer:
+      command: null
+  live_analysis:
+    mode: every
+    max_live_patches: 1
   tests:
     framework: [python3, -m, unittest, discover, -s, tools/policy-loop/tests]
     policy: [python3, -m, unittest, discover, -s, policy_lib/tests]

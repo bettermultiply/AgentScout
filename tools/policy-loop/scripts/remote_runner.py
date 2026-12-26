@@ -241,16 +241,19 @@ def remote_verify(host, args):
     dest = '/var/cache/ascout-verify-bins/' + Path(binary).name
     with tempfile.TemporaryDirectory(prefix='ascout-verify-') as temp:
         local = Path(temp)
+        policy = getattr(args, 'policy', 'coding') or 'coding'
         for side, rev in revisions.items():
-            verify.stage(rev, local/side, MODEL)
+            verify.stage(rev, local/side, MODEL, policy)
         for rel in ('tools/policy-loop/scripts', 'tools/policy-loop/standards'):
             shutil.copytree(corpus.ROOT/rel, local/rel, ignore=shutil.ignore_patterns('__pycache__'))
         offline = local/'src/control_plane/policy/offline.py'
         offline.parent.mkdir(parents=True)
         shutil.copyfile(verify.OFFLINE, offline)
         corpus.dump(local/'state/corpus.json', index)
+        spec_args = {key: getattr(args, key) for key in (*FILTERS, 'quick', 'include_diagnostic', 'jobs')}
+        spec_args['policy'] = policy
         corpus.dump(local/'verify.json', dict(revisions=revisions, binary=f'{dest}/{BINARIES[0]}',
-                    args={key: getattr(args, key) for key in (*FILTERS, 'quick', 'include_diagnostic', 'jobs')}))
+                    args=spec_args))
         try:
             upload(host, session, local, target)
             receive = script(host.guest(session), f'''mkdir -p {dest}
