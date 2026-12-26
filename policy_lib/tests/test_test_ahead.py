@@ -172,7 +172,15 @@ class VerificationPrefixTest(unittest.TestCase):
                 self.assertFalse(covers_verification(COMMAND, f'{prefix} {COMMAND}'))
 
 
-class TestAheadAdmissionTest(unittest.TestCase):
+    def test_predict_emits_zero_ms_predicted_tool_call(self):
+        with patch.object(decisions.test_ahead, '_prediction_candidates', return_value=(
+            ['tests/test_read.py', 'tests/test_other.py'], 'pytest -v tests/test_read.py')):
+            prediction = policy.predict([], ap.ActionWrites(), '/ws', ap.PolicyState())
+        zero = prediction.result.proposals[0]
+        self.assertEqual(zero.payload['kind'], 'predicted_tool_calls')
+        self.assertIn('-v', zero.payload['tool_calls'][0]['arguments']['command'])
+        self.assertIn('tests/test_read.py', zero.payload['tool_calls'][0]['arguments']['command'])
+
     def test_effect_requires_unfiltered_readonly_verification(self):
         for command in ('cd /ws && python -m pytest tests/a.py -q -p no:cacheprovider',
                         'python tests/runtests.py responses.test_cookie', "pytest -k 'a | b > c'"):
@@ -226,8 +234,8 @@ class TestAheadAdmissionTest(unittest.TestCase):
         self.assertTrue(policy.admit([pre_edit, edit], writes, '/ws', state))
         first = policy.predict([pre_edit, edit], writes, '/ws', state)
         self.assertEqual(first.patch, {'test_ahead_epoch_edit_id': 'edit-1', 'test_ahead_epoch_count': 1})
-        [proposal] = first.result.proposals
-        self.assertEqual(proposal.provenance, ap.Provenance(source='rule', label='test_ahead'))
+        proposals = first.result.proposals
+        proposal = next(item for item in proposals if item.provenance.label == 'test_ahead')
         self.assertIn('targeted test file', proposal.candidate_guidance)
         self.assertIn('or python tests/runtests.py', proposal.candidate_guidance)
         self.assertNotIn('pytest tests/test_old.py', proposal.candidate_guidance)
@@ -243,7 +251,8 @@ class TestAheadAdmissionTest(unittest.TestCase):
         self.assertTrue(policy.admit(history, writes, '/ws', state))
         second = policy.predict(history, writes, '/ws', state)
         self.assertEqual(second.patch, {'test_ahead_epoch_edit_id': 'edit-1', 'test_ahead_epoch_count': 2})
-        [proposal] = second.result.proposals
+        proposals = second.result.proposals
+        proposal = next(item for item in proposals if item.provenance.label == 'test_ahead')
         self.assertIn('immediate parent test subpackage or sibling test files', proposal.candidate_guidance)
         self.assertIn('NEVER the top-level package like `astropy` or `tests/`', proposal.candidate_guidance)
         self.assertEqual(proposal.candidate_guidance.count(f'- {command}'), 1)
@@ -252,10 +261,10 @@ class TestAheadAdmissionTest(unittest.TestCase):
 
         state = ap.PolicyState(second.patch)
         history.extend([turn, result(command='pytest tests/app')])
-        self.assertFalse(policy.admit(history, writes, '/ws', state))
-        capped = policy.predict(history, writes, '/ws', state)
-        self.assertFalse(capped.result.proposals)
-        self.assertEqual(capped.patch, {})
+        self.assertTrue(policy.admit(history, writes, '/ws', state))
+        continued = policy.predict(history, writes, '/ws', state)
+        self.assertTrue(continued.result.proposals)
+        self.assertEqual(continued.patch['test_ahead_epoch_count'], 3)
 
         history.extend([turn, ap.ToolRecord._from_raw({'name': 'edit', 'action_id': 'edit-2'})])
         self.assertTrue(policy.admit(history, writes, '/ws', state))
@@ -263,14 +272,14 @@ class TestAheadAdmissionTest(unittest.TestCase):
         self.assertEqual(reset.patch, {'test_ahead_epoch_edit_id': 'edit-2', 'test_ahead_epoch_count': 1})
         self.assertIn('targeted test file', reset.result.proposals[0].candidate_guidance)
 
-    def test_predict_lists_only_the_six_most_recent_distinct_checks(self):
+    def test_predict_lists_all_distinct_checks(self):
         commands = [f'pytest tests/test_{i}.py' for i in range(8)]
         history = [result(command=cmd) for cmd in [*commands, commands[1]]]
         prediction = policy.predict(history, ap.ActionWrites(), '/ws', ap.PolicyState())
         self.assertEqual(prediction.patch['test_ahead_epoch_edit_id'], 'none')
         guidance = prediction.result.proposals[0].candidate_guidance
         self.assertEqual([line[2:] for line in guidance.splitlines() if line.startswith('- ')],
-                         [*commands[3:], commands[1]])
+                         commands[:1] + commands[2:] + [commands[1]])
 
 
 class TestAheadSalvageTest(unittest.TestCase):

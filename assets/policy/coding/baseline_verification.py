@@ -5,6 +5,8 @@ import json
 import re
 from collections.abc import Sequence
 
+from ascout_policy.repo_profile import RepoProfile
+from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import check_workspace_effect, last_turn_authority_tools, record_wrote_workspace
@@ -23,6 +25,20 @@ from ascout_policy.verification import (
 )
 
 _BASELINE_MAX_CHARS = 12000
+def _profile_tests(workspace: str, history: Sequence[ap.ToolRecord]) -> str:
+    try:
+        profile = RepoProfile.load(workspace)
+    except (OSError, ValueError, RuntimeError):
+        return ''
+    changed = [str(path) for entry in history for path in (
+        (getattr(entry, 'arguments', {}) or {}).get('path'),)
+               if isinstance(path, str)]
+    profile.index.update(changed_paths=changed)
+    tests = profile.index.affected_tests(changed)
+    if not tests:
+        return ''
+    return '\nIndexed affected tests:\n' + '\n'.join(f'- {item.path}' for item in tests)
+
 _TEST_FAILURE = re.compile(
     r'^(?:(?:FAILED|ERROR)[ \t]+\S+|(?:FAIL|ERROR):[ \t]+\S+)'
     r'|\b[1-9]\d*\s+(?:failed|errors?)\b', re.M,
@@ -122,6 +138,8 @@ def predict(
             'shown in the output tail. Do not modify repository files.\n\n'
             f'Command: {cmd}\nObserved verification exit code: {code}\nOutput tail:\n{output_tail}'
         )
+        guidance += _profile_tests(workspace, history)
+
     return ap.WithState(ap.PredictBatch([
         ap.Proposal(
             base_chance_id='initial',
@@ -175,10 +193,15 @@ def _baseline_salvage(
             selected.append((item, code))
     if not selected:
         return []
+    source_runs = [CachedRun(item.arguments['command'], strip_ansi(item.output_text), code)
+                   for item, code in selected]
+    replay = DEFAULT_REGISTRY.match(source_runs, selected[0][0].arguments['command'], workspace)
     sections = [
         'Initial baseline verification (ran in an isolated unmodified initial-repository snapshot; '
         'does not reflect your edits):'
     ]
+    if replay is not None:
+        sections.append(f'Replay plan: {replay.command}')
     for item, code in selected:
         cmd = item.arguments['command']
         output = strip_ansi(item.output_text)

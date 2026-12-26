@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
 import ascout_policy as ap
@@ -34,19 +33,18 @@ from ascout_policy.verification import (
 _FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
 
 
-def _test_guidance(history: ap.History, action_writes: ap.ActionWrites, workspace: str) -> str:
+def _prediction_candidates(history: ap.History, action_writes: ap.ActionWrites, workspace: str) -> tuple[list[str], str] | None:
     try:
-        profile = RepoProfile.load(Path.cwd())
+        profile = RepoProfile.load(workspace)
     except (OSError, ValueError, RuntimeError):
-        return ''
+        return None
     changed = []
     for record in action_writes.by_action:
         mounts = getattr(record, 'mounts', {}) or {}
         mount = mounts.get('workspace', {}) if isinstance(mounts, Mapping) else {}
         paths = mount.get('paths', ()) if isinstance(mount, Mapping) else ()
         changed.extend(str(path) for path in paths)
-    if not changed:
-        return ''
+    profile.index.update(changed_paths=changed)
     ranked = profile.index.affected_tests(changed)
     recent = []
     for entry in reversed(history):
@@ -57,10 +55,8 @@ def _test_guidance(history: ap.History, action_writes: ap.ActionWrites, workspac
     tests = [item.path for item in sorted(ranked, key=lambda item: (item.path not in recent, item.path))]
     tests.extend(path for path in sorted(profile.index.test_files) if path not in tests)
     if not tests:
-        return ''
-    return ('\nRepository test index candidates (recent read/grep files are weighted first):\n'
-            + '\n'.join(f'- {path}' for path in tests)
-            + '\nSuggested first command: pytest -v ' + tests[0])
+        return None
+    return tests, 'pytest -v ' + tests[0]
 
 
 def _completed_tool_actions(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.ToolRecord]:
@@ -241,10 +237,21 @@ def predict(
             'Emit one bash call running it directly without piping or redirecting. '
             'Do not edit or repeat any check listed above. Otherwise stop immediately without a tool call.'
         )
-    guidance += _test_guidance(history, action_writes, workspace)
-    return ap.WithState(ap.PredictBatch([
-        ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'), candidate_guidance=guidance),
-    ]), {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1})
+    proposals = [ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'), candidate_guidance=guidance)]
+    candidates = _prediction_candidates(history, action_writes, workspace)
+    if candidates is not None:
+        tests, command = candidates
+        proposals.insert(0, ap.Proposal(
+            payload={'kind': 'predicted_tool_calls', 'tool_calls': [
+                {'name': 'bash', 'arguments': {'command': command}},
+            ]},
+            provenance=ap.Provenance(source='rule', label='test_ahead_0ms'),
+            candidate_guidance=(guidance + '\nFirst layer already started: ' + command
+                                + '\nComplete repository test files:\n'
+                                + '\n'.join(f'- {path}' for path in tests)),
+        ))
+    return ap.WithState(ap.PredictBatch(proposals),
+                        {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1})
 
 
 def effect(effect: ap.EffectAction) -> ap.Effect:
@@ -390,19 +397,36 @@ def match(
                 **details, 'verification_running': True, 'target_action_id': target_id,
             })
         if action is not None and candidate.tool_reuse_eligible:
+            auth_cmd = next((command for action_id, command in matching_calls if action_id == target_id), cand_cmd)
+            available = [*actions, *authority_observations]
+            source_records = [item for item in available
+                              if _verification_command(item) is not None
+                              and verification_entry_outcome(item) is not None]
             source_runs = [CachedRun(
                 command=_verification_command(item) or cand_cmd,
                 output_text=entry_output(item),
                 exit_code=verification_entry_outcome(item) or 0,
-            ) for item in actions if _verification_command(item) is not None
-              and verification_entry_outcome(item) is not None]
-            if len(source_runs) > 1 and DEFAULT_REGISTRY.match(source_runs, cand_cmd, workspace):
-                reuse_sources = tuple(ap.ToolReuseSource(item.action_id) for item in actions
-                                      if _verification_command(item) is not None)
+            ) for item in source_records]
+            plan = (DEFAULT_REGISTRY.match(source_runs, auth_cmd, workspace)
+                    if len(source_runs) > 1 else None)
+            if plan is not None:
+                source_refs = tuple(ap.ToolReuseSource(item.action_id, item.source_branch_id)
+                                    for item in source_records if item.action_id)
+                reuse = (ap.ToolReuse(target_action_id=target_id,
+                                      arguments={'command': plan.command}, output_position='pipe',
+                                      sources=source_refs)
+                         if len(source_refs) > 1 else
+                         ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id,
+                                      arguments={'command': plan.command}, output_position='pipe'))
+                return ap.Match.incompatible(
+                    details, reusable_tools=[reuse],
+                    salvageable_results=[ap.DeliveredResult(
+                        id=action.action_id, notification='Reused fresh verification.', files=())],
+                )
             return ap.Match.incompatible(
                 details,
                 reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id,
-                                             sources=reuse_sources, **remainder)],
+                                             **remainder)],
                 salvageable_results=[
                     ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
                 ],
