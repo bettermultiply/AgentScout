@@ -1722,26 +1722,31 @@ mod delivery_tests {
         tree.isolated_mounts = vec![MountSpec { target: workspace.clone(), publish: true }];
         tree.metrics.extend([PolicyMetric::ActionReads, PolicyMetric::ActionWrites]);
         tree.create_authority("authority", "").unwrap();
-        let donor = candidate(&mut tree, "old-model");
+        let parent = candidate(&mut tree, "old-model");
+        let inner = tree.admit_chance(&parent, "nested-model", "model", None, json!({}), None, Some(110)).unwrap();
+        let AgentCommand::StartCandidate { branch_id: donor, .. } = tree.create_candidate(&inner, None, &json!({"kind":"model_output"})).unwrap() else { unreachable!() };
         let scratch_write = "/var/tmp/ascout-live/work/home/.cache/pylint/check.stats".to_owned();
-        for (branch, id, writes, truncated, retained) in [
-            (donor.as_str(), "test", vec![scratch_write.as_str()], false, vec!["test"]),
-            ("authority", "disjoint", vec!["/tmp/other", &format!("{workspace}/unrelated.py")], false, vec!["test"]),
-            ("authority", "state", vec![&format!("{root}/run/state.json")], false, vec!["test", "state"]),
-            ("authority", "overlap", vec![scratch_write.as_str(), read.as_str()], false, vec![]),
-            ("authority", "unknown", vec![scratch_write.as_str()], true, vec![]),
+        let benchmarks = format!("{workspace}/.benchmarks");
+        let git_index = format!("{workspace}/.git/index");
+        for (branch, id, at, writes, truncated, retained) in [
+            ("authority", "pre-fork-edit", 20, vec![read.as_str()], false, vec![]),
+            (donor.as_str(), "test", 120, vec![scratch_write.as_str(), &benchmarks, &git_index], false, vec!["test"]),
+            ("authority", "disjoint", 140, vec!["/tmp/other", &format!("{workspace}/unrelated.py")], false, vec!["test"]),
+            ("authority", "state", 160, vec![&format!("{root}/run/state.json")], false, vec!["test", "state"]),
+            ("authority", "overlap", 180, vec![scratch_write.as_str(), read.as_str()], false, vec![]),
+            ("authority", "unknown", 200, vec![scratch_write.as_str()], true, vec![]),
         ] {
             let task_id = tree.execution_id.clone();
             tree.handle_message(AgentMessage::ActionStarted {
                 task_id: task_id.clone(), branch_id: branch.into(), action_id: id.into(),
                 action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}),
-                parent_action_id: None, checkpoint: None, timestamp_ms: 10,
+                parent_action_id: None, checkpoint: None, timestamp_ms: at - 5,
             }).unwrap();
             tree.handle_message(AgentMessage::ActionFinished {
                 task_id, branch_id: branch.into(), action_id: id.into(),
                 action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
                 result: json!({"tool_name":"bash", "arguments":{"command":"python -m pytest"}, "exit_code":0}),
-                timestamp_ms: 20, evidence: Some(json!({
+                timestamp_ms: at, evidence: Some(json!({
                     "action_reads":{"paths":[read], "truncated":false},
                     "action_writes":{"paths":writes, "truncated":truncated},
                 })),
@@ -1777,6 +1782,7 @@ mod delivery_tests {
                 result: json!({"tool_name":"bash", "arguments":{"command":"python -m pytest"}}),
                 timestamp_ms: 20, evidence: Some(json!({
                     "action_reads":reads,
+                    "reused_tool_result":id == "edit",
                     "action_writes":{"paths":writes, "truncated":false},
                 })),
             }).unwrap();

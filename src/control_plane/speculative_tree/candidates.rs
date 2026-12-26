@@ -4,11 +4,11 @@ use serde_json::json;
 // The session cache tracks only workspace changes. Mount attribution is stricter:
 // an unmounted write can make that summary incomplete even with complete raw evidence.
 fn workspace_writes(workspace: &std::path::Path, fact: &ActionFinishedFact) -> (BTreeSet<String>, bool) {
-    if fact.evidence.as_ref().is_some_and(|ev| ev["reused_tool_result"] == true) {
-        return (BTreeSet::new(), false);
-    }
     let Some(writes) = fact.evidence.as_ref().and_then(|ev| ev.get("action_writes")) else {
-        return (BTreeSet::new(), true);
+        // A pure replay executes nothing. A reused result with a shell remainder
+        // can still carry real writes, so always prefer the recorded write set.
+        let replayed = fact.evidence.as_ref().is_some_and(|ev| ev["reused_tool_result"] == true);
+        return (BTreeSet::new(), !replayed);
     };
     let Some(entries) = writes["paths"].as_array() else { return (BTreeSet::new(), true) };
     let mut truncated = writes["truncated"].as_bool() != Some(false);
@@ -533,18 +533,28 @@ impl SpeculativeTree {
         if truncated || !paths.is_empty() { return; }
         if branch.role == BranchRole::Candidate {
             let Some(authority) = self.authority_branch_id.as_ref().and_then(|id| self.branches.get(id)) else { return; };
-            let fork_started_at = branch.env_fork_started_at_ms.filter(|_| self.chance_parent(branch) == Some(authority.branch_id.as_str()));
             let conflicts = |other: &ActionFinishedFact| {
                 let (paths, truncated) = workspace_writes(&workspace, other);
                 truncated || (!paths.is_empty() && reads_incomplete)
                     || conflict::paths_overlap(&read_paths, &paths)
                     || conflict::dir_listings_overlap(&read_dirs, &paths)
             };
-            if branch.action_facts.values().any(|other| other.action_kind == ActionKind::ToolExecution
-                && other.action_id != action_id && conflicts(other))
-                || authority.action_facts.values().any(|other| other.action_kind == ActionKind::ToolExecution
-                    && fork_started_at.is_none_or(|fork| other.timestamp_ms >= fork) && conflicts(other))
-            { return; }
+            // Candidate ancestors' writes can differ from Authority. Authority
+            // writes completed before the outer fork are already in the snapshot.
+            let mut child = branch;
+            loop {
+                if child.action_facts.values().any(|other| other.action_kind == ActionKind::ToolExecution
+                    && (child.branch_id != branch_id || other.action_id != action_id) && conflicts(other))
+                { return; }
+                let Some(parent) = self.chance_parent(child).and_then(|id| self.branches.get(id)) else { return; };
+                if parent.branch_id == authority.branch_id {
+                    if authority.action_facts.values().any(|other| other.action_kind == ActionKind::ToolExecution
+                        && child.env_fork_started_at_ms.is_none_or(|fork| other.timestamp_ms >= fork) && conflicts(other))
+                    { return; }
+                    break;
+                }
+                child = parent;
+            }
         }
         let (output_text, truncated) = crate::control_plane::extract_output_text_with_truncated(
             result.get("content").unwrap_or(&result["payload"]));
