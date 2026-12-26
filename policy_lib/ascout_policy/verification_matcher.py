@@ -73,6 +73,7 @@ class AdapterRegistry:
             command = authority[0] + authority[2]
         runs = tuple(replace(run, command=stash[0] + stash[2]) if (stash := _stash(run.command, workspace)) else run
                      for run in sources)
+        fingerprints = tuple(_fingerprint(run) for run in runs)
         source_arg = runs[0] if isinstance(cached, CachedRun) else runs
         plan = next((result for adapter in self.adapters
                      if (result := adapter.match(source_arg, command, workspace))), None)
@@ -84,6 +85,27 @@ class AdapterRegistry:
                 plan = next((result for adapter in self.adapters
                              if (result := adapter.match(run, command, workspace))), None)
                 if plan is not None:
+                    break
+        if plan is None:
+            # Preserve the established command-level matcher as a conservative
+            # compatibility floor. New adapters may add stricter attribution,
+            # but they must not reject a reuse the old matcher already proved.
+            from .verification import match_verification_calls
+            for index, run in reversed(tuple(enumerate(runs))):
+                result = match_verification_calls(
+                    [{'name': 'bash', 'arguments': {'command': run.command}}],
+                    [{'name': 'bash', 'arguments': {'command': command}}],
+                    workspace=workspace,
+                )
+                if result.get('matched'):
+                    shell = _shell(command, workspace)
+                    if shell is None and (legacy := _legacy_command(command, workspace)):
+                        shell = legacy[1]
+                    if shell is None:
+                        continue
+                    plan = ReplayPlan(_script(shell, '_copy_replay',
+                                              (fingerprints, (index,), shell.argv)),
+                                      'legacy exact', (), False)
                     break
         if plan and authority:
             if not plan.command.startswith(authority[0]):
