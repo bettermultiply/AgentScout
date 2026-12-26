@@ -222,7 +222,7 @@ def _copy_replay(config):
 # exponentially backtracks when a long cd prefix precedes an unrecognized segment.
 _WORD = r"(?:[\w./:@%+,=~-]|'[^'\n]*'|\"[^\"$`\\\n]*\")+"
 _TOKEN = re.compile(rf"2>&1|>>?|&&|;|\||\$\?|{_WORD}")
-_READONLY = {'grep', 'tail', 'head', 'sed'}
+_READONLY = {'grep', 'tail', 'head', 'sed', 'awk'}
 _PATH = re.compile(r'[\w./+-]+')
 
 
@@ -312,8 +312,11 @@ def _readonly_segment(segment):
     tokens = [word for word, _ in _words(safe_segment)]
     stages = split_pipeline_stages(safe_segment) if '|' in tokens else ()
     if len(stages) > 1 and is_readonly_action('bash', {'command': stages[0]}):
-        return all((words := _stage_words(stage)) and _readonly_pipe_stage(words[0], words[1:])
-                   for stage in stages[1:])
+        try:
+            return all((words := _stage_words(stage)) and _readonly_pipe_stage(words[0], words[1:])
+                       for stage in stages[1:])
+        except (ValueError, IndexError):
+            return False
     if tokens[:1] == ['echo'] and not any(token in {'>', '>>', '2>&1', '|', '&&', ';'} for token in tokens):
         return True
     return bool(re.fullmatch(r'echo[ \t]+(?:[\w.:-]+\s*)?=?\$\?|echo[ \t]+"[\w .:=/-]*\$\?[\w .:=/-]*"',
@@ -377,9 +380,9 @@ def _shell(command, workspace):
             flags = r'-(?:[EFivnqx]|[ABC][0-9]+)'
             if not args or args[-1].startswith('-') or any(not re.fullmatch(flags, x) for x in args[:-1]):
                 return None
-        elif stage[0] == 'sed':
+        elif stage[0] in {'sed', 'awk'}:
             from .verification import _readonly_pipe_stage
-            if not _readonly_pipe_stage('sed', list(args)):
+            if not _readonly_pipe_stage(stage[0], list(args)):
                 return None
         elif not (not args or re.fullmatch(r'-\d+', ' '.join(args)) or re.fullmatch(r'-n \d+', ' '.join(args))):
             return None

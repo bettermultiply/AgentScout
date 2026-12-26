@@ -398,7 +398,7 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
                         if (len(operands) < pattern_count or operands[pattern_count:] not in ([], ['-'])
                                 or any(flag in ('-r', '-R', '--recursive', '--dereference-recursive') for flag, _ in options)):
                             return []
-                    elif name != 'sed' or not _readonly_pipe_stage(name, args):
+                    elif name not in ('sed', 'awk') or not _readonly_pipe_stage(name, args):
                         return []
                 if not filters:
                     return []
@@ -1434,17 +1434,26 @@ _OUTPUT_TRUNCATION = re.compile(
 _SED_SUBSTITUTION = re.compile(r's/((?:\\[^\r\n]|[^/\\\r\n])*)/((?:\\[^\r\n]|[^/\\\r\n])*)/[gp0-9]*')
 
 
+_AWK_PRINT_ARITHMETIC = re.compile(
+    r'[ \t]*\{[ \t]*print[ \t]+(?:length\([ \t]*\$[0-9]+[ \t]*\)|\$[0-9]+|[0-9]+)'
+    r'(?:[ \t]*[+*-][ \t]*[0-9]+)*[ \t]*;?[ \t]*\}[ \t]*'
+)
+
+
 def _readonly_pipe_stage(name, args):
     if any(type(arg) is not str or arg.startswith(('$PWD/', '${PWD}/', '~')) for arg in args):
         return False
     if name in ('head', 'tail'):
         shell._line_ranges(name, args, '.', stream=True)
         return True
-    if name in ('grep', 'rg'):
+    if name in ('grep', 'egrep', 'fgrep', 'rg'):
         if name == 'rg':
             # A ripgrep config can specify an external preprocessor.
             if args[:1] != ['--no-config']:
                 return False
+            args = args[1:]
+        elif args[:1] == ['-v']:
+            # Stream inversion does not change which files are read.
             args = args[1:]
         options, operands = shell._search_options(name, args)
         if any(flag in ('-r', '-R', '--recursive', '--dereference-recursive') for flag, _ in options):
@@ -1453,6 +1462,10 @@ def _readonly_pipe_stage(name, args):
         return len(operands) >= patterns and operands[patterns:] in ([], ['-'])
     if name == 'sed':
         return _is_sed_stream_filter(args) or (len(args) == 1 and _SED_SUBSTITUTION.fullmatch(args[0]))
+    if name == 'awk':
+        # No flags, input paths, or general program syntax. In particular GNU
+        # awk can load code without using system(), getline, or redirections.
+        return len(args) == 1 and bool(_AWK_PRINT_ARITHMETIC.fullmatch(args[0]))
     if name == 'tr':
         _, operands = shell._options(args, ('-c', '-C', '-d', '-s', '-t'), intermixed=True)
         return 1 <= len(operands) <= 2

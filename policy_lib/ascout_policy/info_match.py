@@ -431,7 +431,8 @@ def _observation(name, args, cwd, locale, workspace):
         before, separator, after = _partition(args, '--')
         split = len(before)
         for index, arg in enumerate(before):
-            if (arg in _GIT_FLAGS[subcommand] or subcommand == 'log' and re.fullmatch(r'-[0-9]+', arg)):
+            if (arg in _GIT_FLAGS[subcommand] or subcommand == 'log' and re.fullmatch(r'-[0-9]+', arg)
+                    or subcommand == 'diff' and re.fullmatch(r'(?:-U|--unified=)[0-9]+', arg)):
                 continue
             if arg.startswith('-'):
                 raise ValueError('unsupported git option: ' + arg)

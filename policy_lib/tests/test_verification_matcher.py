@@ -20,6 +20,22 @@ OUTPUT = "============================== 1 passed in 0.01s =====================
 
 
 class CompoundReplayTests(unittest.TestCase):
+    def test_awk_stream_filter_before_astropy_suite(self):
+        source = CachedRun('python -m pytest astropy/nddata -q -p no:cacheprovider', OUTPUT, 0)
+        observation = "git diff -U0 | grep '^+' | grep -v '^+++' | awk '{ print length($0)-1 }' | sort -n | tail -1"
+        with tempfile.TemporaryDirectory() as directory:
+            tail = f'&& echo "=== final test run ===" && {source.command} 2>&1 | grep -E "passed|failed|error" | tail -1'
+            target = f'cd {directory} && {observation} {tail}'
+            plan = DEFAULT_REGISTRY.match(source, target, directory)
+            self.assertIsNotNone(plan)
+            self.assertEqual(plan.used_indices, (0,))
+            self.assertIn(observation, plan.command)
+            for awk in ("awk '{ system(\"true\") }'", "awk '{ print $0 > \"output\" }'", 'awk -f filters.awk',
+                        "awk '@include \"custom\"'", "awk '{ getline }'", "awk '{ print | \"true\" }'"):
+                with self.subTest(awk=awk):
+                    unsafe = target.replace("awk '{ print length($0)-1 }'", awk)
+                    self.assertIsNone(DEFAULT_REGISTRY.match(source, unsafe, directory))
+
     def test_pytest_replay_keeps_stream_only_sed_failure_filter(self):
         with tempfile.TemporaryDirectory() as directory:
             source = CachedRun(f'{COMMAND} -q', 'FAILED tests/test_sample.py::test_x - mismatch\n1 failed in 0.01s\n', 1)
