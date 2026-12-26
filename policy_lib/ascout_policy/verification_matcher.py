@@ -65,7 +65,9 @@ class AdapterRegistry:
     def match(self, cached: CachedRun | Sequence[CachedRun], command: str, workspace: str) -> ReplayPlan | None:
         if isinstance(cached, CachedRun) and not _usable(cached):
             return None
-        sources = _sources(cached)
+        sources = tuple(run for run in _sources(cached) if _usable(run))
+        if not sources:
+            return None
         authority = _stash(command, workspace)
         if authority:
             command = authority[0] + authority[2]
@@ -411,7 +413,7 @@ class PytestAdapter:
                 continue
             counts, units = report
             exact = _same(a, b)
-            if len(runs) == 1 and exact and a.verbosity == b.verbosity:
+            if exact and a.verbosity == b.verbosity:
                 return ReplayPlan(_script(b, '_copy_replay', (fingerprints, (index,), b.argv)), 'exact', units or (), False)
             if set(counts) - {'passed', 'failed', 'deselected'}:
                 continue
@@ -537,12 +539,9 @@ class _GenericAdapter:
         if result is None:
             return None
         signature, authority = result
-        # Do not override a specialized refusal for streams whose outcomes need
-        # attribution or whose presentation the normalization deliberately omits.
-        if (posixpath.basename(signature[0]) in {'pytest', 'py.test'} or
-                re.fullmatch(r'python(?:[23](?:\.\d+)?)?', posixpath.basename(signature[0]))
-                and signature[1][:2] == ('-m', 'pytest')):
-            return None
+        # PytestAdapter gets first refusal when it can attribute ordinary pytest
+        # output.  If its grammar does not cover a legacy wrapper, retain the
+        # generic exact replay path used by the old matcher.
         from .verification import _OUTPUT_TRUNCATION
 
         runs = _sources(cached)
