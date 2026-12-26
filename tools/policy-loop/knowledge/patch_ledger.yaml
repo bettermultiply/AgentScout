@@ -1,0 +1,5 @@
+version: 1
+# Entries: {id, round, module, kind, status, reason}
+# kind: general_logic | task_patch | model_patch
+# status: open | consolidated
+patches: []
