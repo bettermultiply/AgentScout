@@ -35,6 +35,8 @@ pub(crate) fn prefix_conflict(
 pub(crate) fn whiteout_node() -> Node {
     Node {
         mode: libc::S_IFCHR | 0o600,
+        uid: 0,
+        gid: 0,
         size: 0,
         mtime_sec: 0,
         mtime_nsec: 0,

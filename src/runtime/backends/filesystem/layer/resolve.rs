@@ -41,6 +41,8 @@ pub(crate) fn node_from_metadata(
         .then(|| path.to_path_buf());
     Ok(Node {
         mode,
+        uid: metadata.uid(),
+        gid: metadata.gid(),
         size: metadata.len(),
         mtime_sec: metadata.mtime(),
         mtime_nsec: metadata.mtime_nsec(),
