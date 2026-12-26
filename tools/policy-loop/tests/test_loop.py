@@ -625,20 +625,32 @@ class PolicyLoopTest(unittest.TestCase):
                     self.assertEqual((code, violations), (0, []))
                     self.assertEqual(advisories, ['notification_peak_chars'] if size > cap else [])
 
-            for right, candidate_missing, candidate_errors in (
-                ([['rule_missing', 'sandbox_trial']], True, 0),
-                ([['error/candidate-2', 'candidate failed']], False, 1),
-            ):
-                with self.subTest(left=left, right=right):
-                    row = dict(common, baseline=left, candidate=right, baseline_errors=baseline_errors,
-                               candidate_errors=candidate_errors, rule_missing=missing or candidate_missing)
-                    result = verify.paired(dict(calibrated=[good], diagnostic=[row]))
-                    self.assertEqual(result['warnings']['baseline_missing_new_rule'], 0)
-                    self.assertGreater(verify.verdict(result, limits)[0], 0)
-                    if candidate_missing:
-                        self.assertEqual(result['incomplete'], 1)
-                    else:
-                        self.assertEqual(result['added_errors'], 1)
+            with self.subTest(left=left, candidate='unrelated error'):
+                row = dict(common, baseline=left, baseline_errors=baseline_errors, rule_missing=missing,
+                           candidate=[['error/candidate-2', 'candidate failed']], candidate_errors=1)
+                result = verify.paired(dict(calibrated=[good], diagnostic=[row]))
+                self.assertEqual(result['warnings']['baseline_missing_new_rule'], 0)
+                self.assertGreater(verify.verdict(result, limits)[0], 0)
+                self.assertEqual(result['added_errors'], 1)
+
+    def test_paired_skips_rules_missing_from_both_policies_but_not_dropped_rules(self):
+        common = dict(record_id='historical', decision='dispose', compare_paths_uncovered=False)
+        present = [['outcome', 'Admit']]
+        for missing, errors, flag in (
+            ([['rule_missing', 'sandbox_trial']], 0, True),
+            ([['error/candidate-2', 'missing Policy Decision sandbox_trial/match'],
+              ['error', 'rule.dispose (sandbox_trial): missing Policy Decision sandbox_trial/dispose']], 2, False),
+        ):
+            for baseline, baseline_errors, shared in ((missing, errors, True), (present, 0, False)):
+                with self.subTest(candidate=missing, shared=shared):
+                    row = dict(common, baseline=baseline, candidate=missing, baseline_errors=baseline_errors,
+                               candidate_errors=errors, rule_missing=flag)
+                    result = verify.paired(dict(calibrated=[], diagnostic=[row]))
+                    warning = 'rule_not_in_policy' if shared else 'rule_missing'
+                    self.assertEqual(result['warnings'], {warning: 1})
+                    self.assertEqual(result['examples'][warning]['record_id'], 'historical')
+                    self.assertEqual(result['incomplete'], int(not shared))
+                    self.assertEqual(result['added_errors'], 0 if shared else errors)
 
     def test_recording_truncation_warns_but_other_evidence_errors_block(self):
         common = dict(record_id='record', decision='dispose', compare_paths_uncovered=False, rule_missing=False)
