@@ -197,6 +197,51 @@ class PolicyLoopTest(unittest.TestCase):
                     self.assertEqual(timing['saved_tool_seconds'], 4 - remainder/1000)
                     self.assertEqual(timing['tool_masking_rate'], (4 - remainder/1000)/6)
 
+    def test_cross_branch_reuse_sums_sources_and_subtracts_remainder_once(self):
+        def tool(branch, action, start, end, **fields):
+            common = dict(branch_id=branch, action_id=action, action_kind='tool_execution')
+            return [dict(common, message='action_started', t_ms=start),
+                    dict(common, message='action_finished', t_ms=end, **fields)]
+
+        sources = [dict(action_id='shared'), dict(action_id='shared', branch_id='sibling')]
+        explicit_sources = [dict(sources[0], branch_id='candidate'), sources[1]]
+        reuse = dict(sources=sources, target_action_id='target')
+        for field in ('sent_reuse_tool_result', 'part', 'evidence'):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as temp:
+                run = Path(temp)
+                rows = [*tool('candidate', 'shared', 0, 2000), *tool('sibling', 'shared', 0, 3000),
+                        *tool('unrelated', 'shared', 0, 9000)]
+                if field == 'evidence':
+                    rows += tool('authority', 'target', 9000, 10000, evidence=dict(
+                        reused_tool_result=True, reused_tool_origin=dict(sources=explicit_sources)))
+                else:
+                    delivery = (dict(sent_reuse_tool_result=[reuse]) if field == 'sent_reuse_tool_result'
+                                else dict(part=dict(reuse_tool_result=[reuse])))
+                    rows += [dict(disposition='Salvage', branch_id='candidate', target_branch_id='authority',
+                                  **delivery)] * 2
+                    rows += tool('authority', 'target', 9000, 10000)
+                (run/'events.jsonl').write_text(''.join(json.dumps(row)+'\n' for row in rows))
+                timing = corpus.events(run)['timing']
+                self.assertEqual(timing['authority_tool_seconds'], 1)
+                self.assertEqual(timing['saved_tool_seconds'], 4)
+
+    def test_verify_attributes_each_reuse_to_its_own_branch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            run = Path(temp)
+            evidence = run/'policy_evidence'
+            evidence.mkdir()
+            (run/'events.jsonl').touch()
+            row = dict(branch_id='candidate', intent={'Salvage': {'reuse': [
+                {'source_action_id': 'legacy'},
+                {'sources': [{'action_id': 'local'}, {'action_id': 'remote', 'branch_id': 'sibling'}]},
+            ]}})
+            record = dict(record_id='run/1', at_ms=10, status={'answers': [['final_disposition', [row]]]})
+            (evidence/'records.jsonl').write_text(json.dumps(record)+'\n')
+            with patch.dict(sys.modules, {'replay_policy.guards': SimpleNamespace(is_scratch_write=None)}):
+                _, _, removed, *_ = verify.collect(run, None, None)
+            self.assertEqual(dict(removed), {'candidate': [(10, 'legacy', None, True), (10, 'local', None, True)],
+                                             'sibling': [(10, 'remote', None, True)]})
+
     def test_promoted_actions_split_at_authority_change(self):
         with tempfile.TemporaryDirectory() as temp:
             run = Path(temp)

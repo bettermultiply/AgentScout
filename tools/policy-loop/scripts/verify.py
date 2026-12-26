@@ -17,7 +17,7 @@ import yaml
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from corpus import HERE, ROOT, dump, intent, jsonl, load, settled_metrics
+from corpus import HERE, ROOT, dump, intent, jsonl, load, reuse_sources, settled_metrics
 
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
 OFFLINE = ROOT/'src/control_plane/policy/offline.py'
@@ -48,8 +48,8 @@ def collect(run, p, ap):
                     for result in data.get('results', []) or []:
                         removed[row['branch_id']].append((r['at_ms'], result.get('id'), result.get('notification'), False))
                     for reuse in data.get('reuse', []) or []:
-                        if isinstance(reuse, dict):
-                            removed[row['branch_id']].append((r['at_ms'], reuse.get('source_action_id'), None, True))
+                        for branch, action in reuse_sources(reuse, row['branch_id']):
+                            removed[branch].append((r['at_ms'], action, None, True))
     starts, forks = {}, {}
     tools, rounds, writes, transitions, all_tools = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list), {}
     workspace = None

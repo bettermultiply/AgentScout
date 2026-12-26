@@ -129,6 +129,18 @@ def settled_metrics(answers):
     return counts, batches
 
 
+def reuse_sources(mapping, default_branch):
+    """Yield branch-scoped tool identities from either recorded wire format."""
+    if not isinstance(mapping, dict):
+        return
+    if isinstance(mapping.get('sources'), list):
+        for source in mapping['sources']:
+            if isinstance(source, dict) and source.get('action_id'):
+                yield source.get('branch_id') or default_branch, source['action_id']
+    elif mapping.get('source_action_id'):
+        yield default_branch, mapping['source_action_id']
+
+
 def events(run):
     models, tags, forks = Counter(), {}, {}
     status = startup_failure = workspace = driver = None
@@ -138,7 +150,8 @@ def events(run):
     context_notification_batches = []
     kinds = {'model_inference': 'model', 'tool_execution': 'tool'}
     starts, completed, promoted_at = {}, {}, {}
-    candidates, reuses = set(), set()
+    candidates = set()
+    reuses, delivered_reuses = defaultdict(set), defaultdict(set)
     task_start_ts = None
     overhead_ms = 0
     success = False
@@ -165,16 +178,23 @@ def events(run):
             candidates.add(branch)
         if msg == 'run_metadata':
             workspace, driver = e.get('workspace_path'), e.get('driver')
-        if 'sent_reuse_tool_result' in e or e.get('disposition') == 'Salvage':
+        if 'sent_reuse_tool_result' in e or e.get('disposition') in ('Salvage', 'Yield'):
             applied = (e['sent_reuse_tool_result'] if 'sent_reuse_tool_result' in e
                        else (e.get('part') or {}).get('reuse_tool_result'))
-            reuses.update((r['source_action_id'], r['target_action_id']) for r in applied or [])
+            for mapping in applied or []:
+                if isinstance(mapping, dict) and (target := mapping.get('target_action_id')):
+                    reuses[e.get('target_branch_id') or authority, target].update(reuse_sources(mapping, branch))
         if (msg == 'phase_timing' and e.get('phase') == 'policy_evaluation' and branch in (None, authority)
                 and e.get('decision') in ('admit.check', 'select', 'match', 'dispose', 'extent', 'effect')
                 and e.get('started_at_ms') is not None and e.get('ended_at_ms') is not None):
             overhead_ms += max(0, e['ended_at_ms'] - e['started_at_ms'])
         key = branch, e.get('action_id')
         kind = e.get('action_kind')
+        if msg == 'action_finished' and kind == 'tool_execution':
+            evidence = e.get('evidence') or {}
+            if evidence.get('reused_tool_result') is True:
+                origin = evidence.get('reused_tool_origin') or {}
+                delivered_reuses[key].update(reuse_sources(origin, origin.get('source_branch_id')))
         if msg == 'action_started' and kind in kinds:
             on_authority = branch == authority
             if on_authority and kind == 'model_inference' and (model := (e.get('arguments') or {}).get('model')):
@@ -235,11 +255,12 @@ def events(run):
                 tags.setdefault('admit_timeout', ref)
 
     actions, saved_ms = defaultdict(list), Counter()
-    source_durations, target_durations = {}, {}
+    source_durations, action_identities = {}, defaultdict(list)
     for (branch, aid), (kind, begin, end, on_authority) in completed.items():
         valid = None not in (begin, end) and end >= begin
         if valid and kind == 'tool_execution':
-            source_durations[aid] = end - begin
+            source_durations[branch, aid] = end - begin
+            action_identities[aid].append((branch, aid))
         promoted = promoted_at.get(branch)
         wait_from = begin
         # Split one recorded interval into masked time and authority wait (if any).
@@ -248,10 +269,17 @@ def events(run):
             wait_from = promoted
         if on_authority or (valid and wait_from != begin and end > wait_from):
             actions[kind].append((wait_from, end))
-            if valid and kind == 'tool_execution':
-                target_durations[aid] = end - begin
-    saved_ms['tool_execution'] += sum(max(0, source_durations[src] - target_durations.get(dst, 0))
-                                      for src, dst in reuses if src in source_durations)
+    # Prefer actual delivery evidence (including ResolvePending session reuse).
+    # Subtract the remainder once per target, not once per contributing source.
+    for target, sources in {**reuses, **delivered_reuses}.items():
+        identities = set()
+        for branch, aid in sources:
+            if branch is not None:
+                identities.add((branch, aid))
+            elif len(action_identities[aid]) == 1:
+                identities.add(action_identities[aid][0])
+        source_ms = sum(source_durations.get(source, 0) for source in identities)
+        saved_ms['tool_execution'] += max(0, source_ms - source_durations.get(target, 0))
 
     timing = {}
     for kind, label in kinds.items():
