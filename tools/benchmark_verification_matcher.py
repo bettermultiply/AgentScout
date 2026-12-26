@@ -130,9 +130,9 @@ class Score:
             self.counts['hypothetical_v_authority'] += 1
         if len(candidates) > 1:
             self.counts['multi_source'] += 1
-            cached = tuple(candidate.cache() for candidate in candidates if candidate.cache() is not None)
-            if cached and DEFAULT_REGISTRY.match(cached, target.command, target.workspace) is not None:
-                self.counts['new_multi_authority'] += 1
+        cached = tuple(candidate.cache() for candidate in candidates if candidate.cache() is not None)
+        if cached and DEFAULT_REGISTRY.match(cached, target.command, target.workspace) is not None:
+            self.counts['new_multi_authority'] += 1
         for candidate in candidates:
             self.add((target.branch, target.start, candidate.start), candidate.command, target, candidate.cache())
         return
