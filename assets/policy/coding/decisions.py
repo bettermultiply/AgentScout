@@ -88,8 +88,9 @@ def model_explore_admit(
 def model_explore_extent(
     result_facts: ap.ResultFacts,
     semantic_facts: ap.SemanticFacts,
+    action_writes: ap.ActionWrites,
 ) -> ap.Extent:
-    return model_explore.extent(result_facts, semantic_facts)
+    return model_explore.extent(result_facts, semantic_facts, action_writes)
 
 
 def model_explore_effect(effect: ap.EffectAction) -> ap.Effect:
@@ -105,23 +106,25 @@ def model_explore_match(
     workspace: str,
     policy_config: Mapping[str, Any],
     policy_state: ap.PolicyState,
+    authority_suffix: ap.AuthoritySuffix | None = None,
+    action_writes: ap.ActionWrites | None = None,
+    authority: ap.CandidateFacts | None = None,
 ) -> ap.Match:
+    authority_suffix = authority_suffix or ap.AuthoritySuffix._from_raw({})
+    action_writes = action_writes or ap.ActionWrites()
+    authority = authority or candidate
     return model_explore.match(
-        candidate,
-        candidate_results,
-        history,
-        authority_observations,
-        action_freshness,
-        workspace,
-        policy_config,
-        policy_state,
+        candidate, candidate_results, history, authority_observations,
+        action_freshness, workspace, policy_config, policy_state,
+        authority_suffix, action_writes, authority,
     )
 
 
 def model_explore_dispose(
     candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
-) -> ap.Dispose:
-    return model_explore.dispose(candidates, workspace, policy_config)
+    policy_state: ap.PolicyState | None = None,
+) -> ap.WithState[ap.Dispose]:
+    return model_explore.dispose(candidates, workspace, policy_config, policy_state)
 
 
 def test_ahead_admit(
