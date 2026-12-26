@@ -442,7 +442,8 @@ def _parse(command, workspace):
         shell = replace(shell, suffix=redirect)
     elif '>' in shell.suffix.replace('2>&1', ''):
         return None
-    argv = shell.argv
+    from .verification import _unwrap_timeout
+    argv = tuple(_unwrap_timeout(shell.argv))
     if argv and posixpath.basename(argv[0]) == 'pytest':
         runner = argv[:1]
     elif len(argv) >= 3 and re.fullmatch(r'python(?:[23](?:\.\d+)?)?', posixpath.basename(argv[0])) and argv[1:3] == ('-m', 'pytest'):
@@ -508,7 +509,7 @@ def _parse(command, workspace):
             targets.append(posixpath.normpath(path) + delim + node)
         else:
             return None
-    return _Pytest(argv, shell.cwd, shell.prefix, shell.suffix, runner, tuple(targets), tuple(ignores), keyword,
+    return _Pytest(shell.argv, shell.cwd, shell.prefix, shell.suffix, runner, tuple(targets), tuple(ignores), keyword,
                    markers, first, verbosity, tuple(options))
 
 
@@ -973,6 +974,9 @@ def _target_replay(config):
                 tuple(word for unit in remaining for word in (target_flag, unit)))
         process = subprocess.run((*base, *args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, errors='replace')
+        if posixpath.basename(base[0]) == 'timeout' and process.returncode >= 124:
+            sys.stdout.write(process.stdout)
+            sys.exit(process.returncode)
         fresh = _unit_report(rule, cwd, remaining, process.stdout, process.returncode)
         if fresh is None:
             # A CLI/collection error cannot be safely partitioned. Do not hide
@@ -1029,7 +1033,10 @@ class PylintAdapter:
         return None
 
     def _parse(self, shell):
-        argv = shell.argv
+        from .verification import _unwrap_timeout
+        argv = tuple(_unwrap_timeout(shell.argv))
+        if not argv:
+            return None
         if posixpath.basename(argv[0]) == 'pylint':
             runner = argv[:1]
         elif re.fullmatch(r'python(?:[23](?:\.\d+)?)?', posixpath.basename(argv[0])) and argv[1:3] == ('-m', 'pylint'):
@@ -1089,7 +1096,11 @@ def _target_plan(parse, cached, command, workspace):
     covered = tuple(union[unit] for unit in targets if unit in union)
     if not covered:
         return None
-    config = sources, candidates, shell.argv, (*base, *selection), flag, equals, targets, rule
+    # Normalize only for matching: the actual remainder must retain the
+    # authority command's timeout wrapper and its options.
+    from .verification import _unwrap_timeout
+    wrapper = shell.argv[:len(shell.argv) - len(_unwrap_timeout(shell.argv))] if rule[0] == 'pylint' else ()
+    config = sources, candidates, shell.argv, (*wrapper, *base, *selection), flag, equals, targets, rule
     return ReplayPlan(_script(shell, '_target_replay', config), 'overlap', covered, False)
 
 

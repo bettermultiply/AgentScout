@@ -1,5 +1,6 @@
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -895,6 +896,53 @@ class TestAheadSalvageTest(unittest.TestCase):
 
 
 class TestAheadIntegrationRegression(unittest.TestCase):
+    def test_registry_deduplicates_local_sibling_and_session_source_identities(self):
+        fast = 'python -m pytest tests/test_cache.py -v'
+        other = 'python -m pytest tests/test_other.py -v'
+        local = result(command=fast, action_id='same', output=(
+            'rootdir: /ws\ntests/test_cache.py::test_cache PASSED\n1 passed in 0.01s\n'))
+        local_cached = dict(bash(fast), branch_id='candidate', action_id='same', status='succeeded',
+                            exit_code=0, output_text=local.result['content'])
+        sibling = dict(bash(other), branch_id='sibling', action_id='same', status='succeeded', exit_code=0,
+                       output_text='rootdir: /ws\ntests/test_other.py::test_other PASSED\n1 passed in 0.01s\n')
+        candidate = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'candidate'}, 'tool_reuse_eligible': True,
+            'sibling_reusable_tools': [sibling], 'session_reusable_tools': [local_cached, sibling],
+        })
+        target = 'python -m pytest tests/test_cache.py tests/test_other.py -q'
+        matched = policy._registry_match(candidate, [local], [bash(target)], set(), 'unmodified', '/ws')
+        self.assertIsNotNone(matched)
+        reuse, = matched.reusable_tools
+        self.assertIsNone(reuse.source_action_id)
+        self.assertEqual(reuse.sources, (ap.ToolReuseSource('same'), ap.ToolReuseSource('same', 'sibling')))
+        # Apply the same identity normalization as Rust ToolReuse::valid_sources.
+        identities = [(source.branch_id or candidate.branch.branch_id, source.action_id) for source in reuse.sources]
+        self.assertTrue(all(branch.strip() and action.strip() for branch, action in identities))
+        self.assertEqual(len(identities), len(set(identities)))
+
+    def test_prediction_checks_nearby_test_without_building_repository_index(self):
+        with TemporaryDirectory() as workspace, patch.object(policy.RepoProfile, 'load') as load, \
+                patch.object(policy.RepoTestIndex, 'build') as build:
+            folder = Path(workspace, 'foo', 'tests')
+            folder.mkdir(parents=True)
+            (folder / 'test_bar.py').touch()
+            for source in ('foo/bar.py', str(folder / 'test_bar.py')):
+                self.assertEqual(policy._prediction_candidates([], [source], workspace),
+                                 (['foo/tests/test_bar.py'], ['foo/tests/test_bar.py']))
+            load.assert_not_called()
+            build.assert_not_called()
+
+    def test_prediction_reuses_index_and_updates_changed_files(self):
+        with TemporaryDirectory() as workspace, patch.dict(policy._INDEX_CACHE), \
+                patch.object(policy.RepoProfile, 'load', side_effect=OSError), \
+                patch.object(policy.RepoTestIndex, 'build', wraps=policy.RepoTestIndex.build) as build:
+            Path(workspace, 'module.py').touch()
+            policy._prediction_candidates([], ['module.py'], workspace)
+            Path(workspace, 'test_renamed.py').write_text('import module\n')
+            self.assertEqual(policy._prediction_candidates([], ['test_renamed.py'], workspace),
+                             (['test_renamed.py'], ['test_renamed.py']))
+            build.assert_called_once_with(workspace)
+
     def test_session_cache_replays_only_the_verification_before_stash(self):
         command = 'python -m pytest tests/test_cache.py -v'
         source = dict(bash(command), branch_id='released', action_id='old', status='succeeded',

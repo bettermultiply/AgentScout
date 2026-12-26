@@ -20,6 +20,43 @@ OUTPUT = "============================== 1 passed in 0.01s =====================
 
 
 class CompoundReplayTests(unittest.TestCase):
+    def test_timeout_wrapped_pytest_reuses_subset_and_preserves_remainder_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tests = Path(directory, 'tests')
+            tests.mkdir()
+            (tests / 'test_cached.py').write_text('def test_cached(): raise AssertionError("should not run")\n')
+            (tests / 'test_other.py').write_text('def test_other(): pass\n')
+            pytest = f'{shlex.quote(sys.executable)} -m pytest -p no:cacheprovider'
+            output = (f'rootdir: {directory}\ntests/test_cached.py::test_cached PASSED [100%]\n'
+                      '1 passed in 0.10s\n')
+            source = CachedRun(f'{pytest} tests/test_cached.py -v', output, 0)
+            adapter = verification_matcher.PytestAdapter()
+            for prefix in ('timeout 600', 'timeout -k 10 300', 'timeout --foreground 600'):
+                with self.subTest(prefix=prefix):
+                    command = f'{prefix} {pytest} tests -q 2>&1 | tail -1'
+                    plan = adapter.match(source, command, directory)
+                    self.assertEqual(plan.category, 'dir-minus-file')
+                    run = subprocess.run(['bash', '-o', 'pipefail', '-c', plan.command], cwd=directory,
+                                         input=output, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+                    self.assertIn('2 passed', run.stdout)
+            (tests / 'test_other.py').write_text('import time\ndef test_other(): time.sleep(20)\n')
+            plan = adapter.match(source, f'timeout --foreground 2 {pytest} tests -q', directory)
+            run = subprocess.run(['bash', '-c', plan.command], cwd=directory, input=output,
+                                 capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 124, (run.stdout, run.stderr))
+            self.assertIsNone(adapter.match(source, f'timeout --unknown 2 {pytest} tests -q', directory))
+
+    def test_timeout_wrapped_pylint_uses_inner_runner_for_matching(self):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'app.py').touch()
+            adapter = verification_matcher.PylintAdapter()
+            output = '\n------------------------------------\nYour code has been rated at 10.00/10\n'
+            plan = adapter.match(CachedRun('pylint app.py', output, 0),
+                                 'timeout --foreground 600 pylint app.py', directory)
+            self.assertIsNotNone(plan)
+            self.assertEqual([unit.nodeid for unit in plan.units], ['app.py'])
+
     def test_verbose_pytest_replays_mixed_outcomes_from_warning_heavy_runs(self):
         with tempfile.TemporaryDirectory() as directory:
             tests = Path(directory, 'tests')

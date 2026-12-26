@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 import shlex
 import subprocess
 from typing import Any
@@ -34,31 +35,55 @@ from ascout_policy.verification import (
 )
 
 _PYTEST = PytestAdapter()
+_INDEX_CACHE: dict[str, RepoTestIndex] = {}
 _FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
 
 
 def _prediction_candidates(history: ap.History, changed: Sequence[str], workspace: str) -> tuple[list[str], list[str]]:
     if not workspace or not changed:
         return [], []
-    try:
-        profile = RepoProfile.load(workspace)
-        index = profile.index
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
+    root = Path(workspace).resolve()
+    key = str(root)
+    index = _INDEX_CACHE.get(key)
+    if index is None:
+        nearby = []
+        for change in changed:
+            path = root / change
+            if path.suffix != '.py' or not path.is_relative_to(root) or '..' in path.parts:
+                continue
+            if path.name.startswith('test_') or path.name.endswith('_test.py'):
+                paths = (path,)
+            else:
+                parent = path.parent
+                paths = (directory / name for directory in (parent, parent / 'tests', parent.parent / 'tests')
+                         if directory.is_relative_to(root)
+                         for name in (f'test_{path.stem}.py', f'{path.stem}_test.py'))
+            for test in paths:
+                if test.is_file() and test.resolve() == test:
+                    nearby.append(test.relative_to(root).as_posix())
+        if nearby:
+            matches = list(dict.fromkeys(nearby))
+            return matches, sorted(matches)
         try:
-            index = RepoTestIndex.build(workspace)
-        except (OSError, ValueError, RuntimeError):
-            return [], []
+            index = RepoProfile.load(workspace).index
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
+            try:
+                index = RepoTestIndex.build(workspace)
+            except (OSError, ValueError, RuntimeError):
+                return [], []
+        _INDEX_CACHE[key] = index
     index.update(changed_paths=changed)
     ranked = index.affected_tests(changed)
+    tests = index.test_files
     recent = []
     for entry in reversed(history):
         if entry.tool_name in ('read', 'grep'):
             path = entry.arguments.get('path')
-            if isinstance(path, str) and path in index.test_files and path not in recent:
+            if isinstance(path, str) and path in tests and path not in recent:
                 recent.append(path)
     return [item.path for item in sorted(ranked, key=lambda item: (
         item.reason != 'changed_test', item.path not in recent,
-    ))], sorted(index.test_files)
+    ))], sorted(tests)
 
 
 def _completed_tool_actions(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.ToolRecord]:
@@ -308,9 +333,13 @@ def _registry_match(candidate, actions, calls, claimed, premise, workspace):
         records.extend((ap.ToolRecord._from_raw(item), item['branch_id'])
                        for item in (*candidate.sibling_reusable_tools,
                                     *(getattr(candidate, 'session_reusable_tools', ()) or ()))
-                       if item.get('branch_id'))
+                       if isinstance(item.get('branch_id'), str) and item['branch_id'].strip())
     sources = []
+    seen = set()
     for item, branch in records:
+        identity = (branch or candidate.branch.branch_id, item.action_id)
+        if identity in seen:
+            continue
         source = _verification_command(item)
         if (not item.action_id.strip() or not source or '|' in source
                 or not is_non_mutating_verification(source)
@@ -326,6 +355,7 @@ def _registry_match(candidate, actions, calls, claimed, premise, workspace):
         output = entry_output(result) if 'content' in result else entry_output(item)
         if code:
             output = output.removesuffix(f'\n\nCommand exited with code {code}')
+        seen.add(identity)
         sources.append((CachedRun(source, output, code), ap.ToolReuseSource(item.action_id, branch), item.arguments))
     for call in calls:
         target = call.get('id')
