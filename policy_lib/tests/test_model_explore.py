@@ -262,13 +262,15 @@ class ModelExploreTest(unittest.TestCase):
                       candidate('fits', 61, '7890'), candidate('dup', 91, '7890')]
         for dispose in (model_explore.dispose, decisions.global_dispose):
             with self.subTest(dispose=dispose.__module__):
-                out = dispose(candidates, '/repo', {'max_batch_chars': 10}).by_branch
+                out = getattr(dispose(candidates, '/repo', {'max_batch_chars': 10}), 'result', None)
+                out = (out or dispose(candidates, '/repo', {'max_batch_chars': 10})).by_branch
                 self.assertEqual(out['first'].results[0].notification, '123456')
                 self.assertEqual(out['overlap'], ap.Discard())
                 self.assertIsInstance(out['overflow'], ap.Yield)
                 self.assertFalse(out['overflow'].results)
                 self.assertEqual(out['fits'].results[0].notification, '7890')
                 self.assertEqual(out['dup'], ap.Discard())
-                out = dispose(candidates, '/repo', {'max_batch_chars': 2}).by_branch
+                out = getattr(dispose(candidates, '/repo', {'max_batch_chars': 2}), 'result', None)
+                out = (out or dispose(candidates, '/repo', {'max_batch_chars': 2})).by_branch
                 self.assertEqual(out['first'].results[0].notification, '123456')
                 self.assertEqual(out['fits'], ap.Discard())

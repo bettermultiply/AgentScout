@@ -1,0 +1,83 @@
+import unittest
+import sys
+from types import MappingProxyType
+from pathlib import Path
+from unittest.mock import patch
+
+import ascout_policy as ap
+
+with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[2] / 'assets/policy/coding'), *sys.path]):
+    import model_explore
+
+
+class ModelExploreLifecycleTest(unittest.TestCase):
+    def _candidate(self, model='fast/model'):
+        return ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'candidate', 'is_candidate': True},
+            'model': model,
+        })
+
+    def _read(self, action_id, tool='read', text='source'):
+        return ap.ToolRecord._from_raw({
+            'action_id': action_id, 'name': tool, 'status': 'succeeded',
+            'arguments': {'path': 'src/main.py'} if tool == 'read' else {'command': 'ls src'},
+            'content': text,
+        })
+
+    def test_bidirectional_read_only_delivery_includes_bash(self):
+        authority = [self._read('authority-bash', 'bash')]
+        out = model_explore.match(
+            self._candidate(), [self._read('candidate-read')], [], authority,
+            ap.ActionFreshness._from_raw({}), '/workspace', {}, {},
+        )
+        self.assertTrue(out.details['authority_results'])
+
+    def test_workspace_write_stops_both_directions(self):
+        out = model_explore.match(
+            self._candidate(), [ap.ToolRecord._from_raw({'action_id': 'edit', 'name': 'edit',
+                'status': 'succeeded', 'arguments': {'path': '/workspace/src/main.py'}})], [],
+            [self._read('authority-read')], ap.ActionFreshness._from_raw({}), '/workspace', {}, {},
+        authority_suffix=ap.AuthoritySuffix._from_raw({'action_writes': {'mounts': {'workspace': {'paths': ['src/main.py']}}}}),
+        )
+        self.assertEqual(out.salvageable_results, ())
+        self.assertEqual(out.details.get('authority_results'), [])
+
+    def test_trial_requests_authority_model_for_acceptance(self):
+        cand = ap.DisposeCandidate._from_raw({
+            'branch_id': 'candidate', 'is_finished': True, 'candidate': {'model': 'fast/model'},
+            'match': {'verdict': 'incompatible', 'details': {'verified_pass': True, 'authority_model': 'strong/model'}},
+            'candidate_results': [{'action_id': 'edit', 'name': 'edit'}],
+        })
+        state = {}
+        out = model_explore.dispose([cand], '/workspace', {}, state)
+        self.assertIsInstance(out, ap.WithState)
+        self.assertEqual(out.result.by_branch['candidate'].model, 'strong/model')
+        self.assertEqual(out.patch['model_explore:candidate'], 'acceptance')
+
+    def test_acceptance_pass_promotes(self):
+        cand = ap.DisposeCandidate._from_raw({
+            'branch_id': 'candidate', 'is_finished': True,
+            'candidate': {'model': 'strong/model'},
+            'match': {'verdict': 'compatible'},
+            'candidate_results': [],
+        })
+        out = model_explore.dispose([cand], '/workspace', {}, MappingProxyType({}))
+        self.assertIsInstance(out, ap.WithState)
+        self.assertIsInstance(out.result.by_branch['candidate'], ap.Promote)
+
+    def test_acceptance_fail_salvages_three_facts_without_files(self):
+        failure = ap.DeliveredResult('fail', 'CHANGE: edit\nCHECK: test failed\nRULED_OUT: typo', files=())
+        cand = ap.DisposeCandidate._from_raw({
+            'branch_id': 'candidate', 'is_finished': True,
+            'candidate': {'model': 'strong/model'},
+            'match': {'verdict': 'incompatible', 'details': {'verification_fail': True},
+                      'salvageable_results': [failure.to_dict()]},
+            'candidate_results': [],
+        })
+        out = model_explore.dispose([cand], '/workspace', {}, {})
+        self.assertIsInstance(out.result.by_branch['candidate'], ap.Salvage)
+        self.assertEqual(out.result.by_branch['candidate'].results[0].files, ())
+
+
+if __name__ == '__main__':
+    unittest.main()
