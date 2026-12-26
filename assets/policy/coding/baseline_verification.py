@@ -6,7 +6,6 @@ import re
 from collections.abc import Sequence
 
 from ascout_policy.repo_profile import RepoProfile
-from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import check_workspace_effect, last_turn_authority_tools, record_wrote_workspace
@@ -193,15 +192,10 @@ def _baseline_salvage(
             selected.append((item, code))
     if not selected:
         return []
-    source_runs = [CachedRun(item.arguments['command'], strip_ansi(item.output_text), code)
-                   for item, code in selected]
-    replay = DEFAULT_REGISTRY.match(source_runs, selected[0][0].arguments['command'], workspace)
     sections = [
         'Initial baseline verification (ran in an isolated unmodified initial-repository snapshot; '
         'does not reflect your edits):'
     ]
-    if replay is not None:
-        sections.append(f'Replay plan: {replay.command}')
     for item, code in selected:
         cmd = item.arguments['command']
         output = strip_ansi(item.output_text)

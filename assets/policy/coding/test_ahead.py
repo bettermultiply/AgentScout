@@ -349,7 +349,35 @@ def match(
                       if verification_output_covers(cand_cmd, auth_cmd)
                       and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))), None)
     remainder = {}
-    reuse_sources = None
+    registry_reuse = None
+    if action is not None and candidate.tool_reuse_eligible:
+        available = [*actions, *authority_observations]
+        source_records = [item for item in available
+                          if _verification_command(item) is not None
+                          and verification_entry_outcome(item) is not None]
+        source_runs = [CachedRun(_verification_command(item), entry_output(item),
+                                 verification_entry_outcome(item) or 0)
+                       for item in source_records]
+        if source_runs and (target_id is None or len(source_runs) > 1) and '|' not in cand_cmd:
+            for auth_action_id, auth_cmd in (
+                (call.get('id'), _verification_command(call)) for call in calls
+            ):
+                if (not isinstance(auth_action_id, str) or not auth_cmd
+                        or '|' in auth_cmd or not is_non_mutating_verification(auth_cmd)):
+                    continue
+                plan = DEFAULT_REGISTRY.match(source_runs, auth_cmd, workspace)
+                if plan is None:
+                    continue
+                source_refs = tuple(ap.ToolReuseSource(item.action_id, item.source_branch_id)
+                                    for item in source_records if item.action_id)
+                registry_reuse = (ap.ToolReuse(target_action_id=auth_action_id,
+                                               arguments={'command': plan.command}, output_position='pipe',
+                                               sources=source_refs)
+                                  if len(source_refs) > 1 else
+                                  ap.ToolReuse(source_action_id=action.action_id, target_action_id=auth_action_id,
+                                               arguments={'command': plan.command}, output_position='pipe'))
+                break
+
     if target_id is None and candidate.tool_reuse_eligible and (action is None or action.action_id.strip()):
         exit_code = verification_entry_outcome(action) if action is not None else None
         succeeded = action is None or (tool_succeeded(action) and exit_code == 0)
@@ -382,6 +410,13 @@ def match(
                     target_id = call['id']
                     remainder = {'arguments': {'command': filter_cmd}, 'output_position': 'pipe'}
                     break
+    if registry_reuse is not None:
+        return ap.Match.incompatible(
+            {'premise': premise, 'command_matched': True},
+            reusable_tools=[registry_reuse],
+            salvageable_results=[ap.DeliveredResult(
+                id=action.action_id, notification='Reused fresh verification.', files=())],
+        )
     details = {'premise': premise, 'command_matched': target_id is not None}
     if target_id is not None:
         if (
@@ -397,32 +432,6 @@ def match(
                 **details, 'verification_running': True, 'target_action_id': target_id,
             })
         if action is not None and candidate.tool_reuse_eligible:
-            auth_cmd = next((command for action_id, command in matching_calls if action_id == target_id), cand_cmd)
-            available = [*actions, *authority_observations]
-            source_records = [item for item in available
-                              if _verification_command(item) is not None
-                              and verification_entry_outcome(item) is not None]
-            source_runs = [CachedRun(
-                command=_verification_command(item) or cand_cmd,
-                output_text=entry_output(item),
-                exit_code=verification_entry_outcome(item) or 0,
-            ) for item in source_records]
-            plan = (DEFAULT_REGISTRY.match(source_runs, auth_cmd, workspace)
-                    if len(source_runs) > 1 else None)
-            if plan is not None:
-                source_refs = tuple(ap.ToolReuseSource(item.action_id, item.source_branch_id)
-                                    for item in source_records if item.action_id)
-                reuse = (ap.ToolReuse(target_action_id=target_id,
-                                      arguments={'command': plan.command}, output_position='pipe',
-                                      sources=source_refs)
-                         if len(source_refs) > 1 else
-                         ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id,
-                                      arguments={'command': plan.command}, output_position='pipe'))
-                return ap.Match.incompatible(
-                    details, reusable_tools=[reuse],
-                    salvageable_results=[ap.DeliveredResult(
-                        id=action.action_id, notification='Reused fresh verification.', files=())],
-                )
             return ap.Match.incompatible(
                 details,
                 reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id,
