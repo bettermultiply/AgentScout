@@ -67,6 +67,8 @@ class AdapterRegistry:
         runs = _sources(cached)
         if not any(_usable(run) for run in runs):
             return None
+        if _unsafe_redirect(command, workspace):
+            return None
         authority = _stash(command, workspace)
         if authority:
             command = authority[0] + authority[2]
@@ -226,29 +228,59 @@ def _words(text):
 
 
 def _split_compound(command, workspace):
-    tokens = _words(command)
-    if not tokens or '\n' in command or '\r' in command or '\0' in command:
+    # Split only unquoted shell separators. Newlines inside quotes remain part
+    # of the command passed to the adapter.
+    separators = []
+    quote = None
+    escaped = False
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if escaped:
+            escaped = False
+        elif char == '\\' and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = None
+        elif char in "'\"":
+            quote = char
+        elif char == '\0' or char == '\r':
+            return None
+        elif char == '\n' or char == ';':
+            separators.append((index, index + 1))
+        elif command.startswith('&&', index):
+            separators.append((index, index + 2))
+            index += 1
+        index += 1
+    if quote or not separators:
         return None
     prefix = ''
-    if len(tokens) >= 4 and [tokens[0][0], tokens[2][0]] == ['cd', '&&']:
-        prefix = command[:tokens[3][1]]
-        if not _shell(prefix + 'true', workspace):
+    first_start = 0
+    first = command[:separators[0][0]].strip()
+    if first.startswith('cd '):
+        cd_match = re.fullmatch(r'cd[ \t]+(.+?)[ \t]*', first)
+        if not cd_match or not _shell(f'cd {cd_match.group(1)} && true', workspace):
             return None
-        tokens = tokens[3:]
-    if _shell(command, workspace) is not None:
+        prefix = command[:separators[0][1]]
+        first_start = separators[0][1]
+        separators = separators[1:]
+    if not separators:
         return None
     segments = []
-    start = len(prefix)
-    for index, (raw, pos) in enumerate(tokens):
-        if raw not in {'&&', ';'}:
-            continue
-        end = tokens[index + 1][1] if index + 1 < len(tokens) else len(command)
-        segment = command[start:pos].rstrip()
-        segments.append((segment, command[start + len(segment):end]))
-        start = end
-    if not segments:
+    start = first_start
+    for separator_start, separator_end in separators:
+        segment = command[start:separator_start].rstrip()
+        if not segment:
+            return None
+        segments.append((segment, command[start + len(segment):separator_end]))
+        start = separator_end
+    segment = command[start:]
+    if not segment.strip():
         return None
-    segments.append((command[start:], ''))
+    segments.append((segment, ''))
+    if _shell(command, workspace) is not None:
+        return None
     return prefix, segments
 
 
@@ -257,9 +289,21 @@ def _readonly_segments(segments):
     from .verification import is_non_mutating_verification
 
     for segment, _ in segments:
-        tokens = [word for word, _ in _words(segment)]
-        if not tokens or tokens[0] == 'cd' or any(word in {'>', '>>', '$?'} for word in tokens):
+        segment = segment.strip()
+        safe_segment, _ = _temporary_redirect(segment)
+        tokens = [word for word, _ in _words(safe_segment.strip())]
+        if not tokens:
+            stripped = safe_segment.strip()
+            if (stripped.startswith('echo ') or stripped.startswith('python -c ')
+                    or is_non_mutating_verification(segment)):
+                continue
             return False
+        if tokens and ('pytest' in tokens or tokens[0] == 'pytest'):
+            continue
+        if tokens[0] in {'cat', 'tail', 'head'} and all(
+                token.startswith('-') or token.startswith('/tmp/') or token.startswith('/var/tmp/')
+                for token in tokens[1:]):
+            continue
         if (tokens[0] == 'echo' and not any(word == '|' for word in tokens)
                 or is_non_mutating_verification(segment)
                 or is_readonly_action('bash', {'command': segment})):
@@ -335,7 +379,27 @@ def _shell(command, workspace):
     return _Shell(argv, cwd, prefix, suffix)
 
 
+def _unsafe_redirect(command, workspace):
+    for match in re.finditer(r'(?:>{1,2})[ \t]+([^\s;]+)', command):
+        path = match.group(1).strip('"\'')
+        if path.startswith('/tmp/') or path.startswith('/var/tmp/'):
+            if path.startswith(workspace.rstrip('/') + '/'):
+                return True
+            continue
+        return True
+    return False
+
+
+def _temporary_redirect(command):
+    match = re.search(r'[ \t]+(?:2>&1[ \t]+)?(?:>{1,2})[ \t]+(?:/tmp|/var/tmp)/[^\s;]+(?:[ \t]+2>&1)?[ \t]*$', command)
+    if not match:
+        return command, ''
+    return command[:match.start()].rstrip(), command[match.start():]
+
+
 def _parse(command, workspace):
+    clean, redirect = _temporary_redirect(command)
+    command = clean
     if (shell := _shell(command, workspace)) is None:
         if 'pytest' not in command:
             return None
@@ -348,6 +412,10 @@ def _parse(command, workspace):
         if parsed is None or parsed.suffix:
             return None
         shell = replace(shell, argv=parsed.argv)
+    if redirect:
+        shell = replace(shell, suffix=redirect)
+    elif '>' in shell.suffix.replace('2>&1', ''):
+        return None
     argv = shell.argv
     if argv and posixpath.basename(argv[0]) == 'pytest':
         runner = argv[:1]

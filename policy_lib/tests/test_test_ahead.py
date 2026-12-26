@@ -832,7 +832,23 @@ class TestAheadSalvageTest(unittest.TestCase):
                                                    'cd tests && pytest file.py::test_fn | tail -5'))
         self.assertFalse(verification_output_covers(filtered, COMMAND + ' 2>&1 | tail -5'))
 
-    def test_losing_same_reuse_target_does_not_deliver_text(self):
+    def test_dispose_delivers_multisource_reuse_results(self):
+        reuse = ap.ToolReuse(
+            target_action_id='target',
+            sources=(ap.ToolReuseSource('source-a', 'branch'), ap.ToolReuseSource('source-b', 'branch')),
+        )
+        match = ap.Match.incompatible(
+            reusable_tools=[reuse],
+            salvageable_results=[ap.DeliveredResult('source-a', 'reused output')],
+        )
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
+        disposition = policy.dispose([ap.DisposeCandidate._from_raw({
+            'branch_id': 'branch', 'is_finished': True, 'candidate': {'tool_reuse_eligible': True},
+            'match': match.to_dict(),
+        })]).by_branch['branch']
+        self.assertEqual(disposition.results, list(match.salvageable_results))
+        self.assertEqual(disposition.reuse_tool_result, [reuse])
+
         candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
         match = policy.match(
             ap.CandidateFacts._from_raw({'tool_calls': [bash(COMMAND)]}),

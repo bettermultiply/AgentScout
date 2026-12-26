@@ -551,7 +551,15 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
         ]
         if not reuses:
             continue
-        source_ids = {reuse.source_action_id for reuse in reuses}
+        source_ids = {
+            source_id
+            for reuse in reuses
+            for source_id in (
+                ([reuse.source_action_id] if reuse.source_action_id is not None else [])
+                + [src.action_id for src in (reuse.sources or ())
+                   if src.branch_id in (None, cand.branch_id)]
+            )
+        }
         results = [res for res in cand.match.salvageable_results if res.id in source_ids]
         claimed_targets.update(reuse.target_action_id for reuse in reuses)
         dispositions[cand.branch_id] = ap.Salvage(results=results, reuse_tool_result=reuses)

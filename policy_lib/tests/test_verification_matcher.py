@@ -58,7 +58,25 @@ class CompoundReplayTests(unittest.TestCase):
                                      text=True, capture_output=True, cwd=directory)
                 self.assertEqual((run.returncode, run.stdout, run.stderr), (status, expected, ''))
 
-    def test_never_splits_across_a_write_or_snapshot_boundary(self):
+    def test_compound_newlines_quotes_and_tmp_logs(self):
+        source = CachedRun('python -m pytest tests/test_sample.py', OUTPUT, 0)
+        commands = (
+            'cd /tmp/project\npython -m pytest tests/test_sample.py -q 2>&1 | tail -2',
+            'python -c "print(\'a\\n b\')" && python -m pytest tests/test_sample.py -q 2>&1 | tail -2',
+            'python -m pytest tests/test_sample.py -q 2>&1 > /tmp/pt.log; echo "exit=$?" > /tmp/pt.status; cat /tmp/pt.status; tail -3 /tmp/pt.log',
+            'python -m pytest tests/test_sample.py -q 2>&1 | tail -1 > /tmp/broad.txt; cat /tmp/broad.txt',
+        )
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIsNotNone(DEFAULT_REGISTRY.match(source, command, '/tmp/project'))
+
+    def test_compound_workspace_redirect_remains_rejected(self):
+        source = CachedRun(COMMAND, OUTPUT, 0)
+        for command in ('pytest tests/test_sample.py > report.txt',
+                        'pytest tests/test_sample.py > /tmp/project/report.txt'):
+            with self.subTest(command=command):
+                self.assertIsNone(DEFAULT_REGISTRY.match(source, command, WORKSPACE))
+
         source = CachedRun(COMMAND, OUTPUT, 0)
         check = f'{COMMAND} 2>&1 | tail -1'
         for suffix in ('git stash && git stash pop', 'git checkout main', 'cd other && git diff',
