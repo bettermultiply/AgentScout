@@ -172,7 +172,15 @@ class VerificationPrefixTest(unittest.TestCase):
                 self.assertFalse(covers_verification(COMMAND, f'{prefix} {COMMAND}'))
 
 
-class TestAheadAdmissionTest(unittest.TestCase):
+    def test_predict_emits_zero_ms_predicted_tool_call(self):
+        with patch.object(decisions.test_ahead, '_prediction_candidates', return_value=(
+            ['tests/test_read.py', 'tests/test_other.py'], 'pytest -v tests/test_read.py')):
+            prediction = policy.predict([], ap.ActionWrites(), '/ws', ap.PolicyState())
+        zero = prediction.result.proposals[0]
+        self.assertEqual(zero.payload['kind'], 'predicted_tool_calls')
+        self.assertIn('-v', zero.payload['tool_calls'][0]['arguments']['command'])
+        self.assertIn('tests/test_read.py', zero.payload['tool_calls'][0]['arguments']['command'])
+
     def test_effect_requires_unfiltered_readonly_verification(self):
         for command in ('cd /ws && python -m pytest tests/a.py -q -p no:cacheprovider',
                         'python tests/runtests.py responses.test_cookie', "pytest -k 'a | b > c'"):
@@ -226,8 +234,8 @@ class TestAheadAdmissionTest(unittest.TestCase):
         self.assertTrue(policy.admit([pre_edit, edit], writes, '/ws', state))
         first = policy.predict([pre_edit, edit], writes, '/ws', state)
         self.assertEqual(first.patch, {'test_ahead_epoch_edit_id': 'edit-1', 'test_ahead_epoch_count': 1})
-        [proposal] = first.result.proposals
-        self.assertEqual(proposal.provenance, ap.Provenance(source='rule', label='test_ahead'))
+        proposals = first.result.proposals
+        proposal = next(item for item in proposals if item.provenance.label == 'test_ahead')
         self.assertIn('targeted test file', proposal.candidate_guidance)
         self.assertIn('or python tests/runtests.py', proposal.candidate_guidance)
         self.assertNotIn('pytest tests/test_old.py', proposal.candidate_guidance)
@@ -243,7 +251,8 @@ class TestAheadAdmissionTest(unittest.TestCase):
         self.assertTrue(policy.admit(history, writes, '/ws', state))
         second = policy.predict(history, writes, '/ws', state)
         self.assertEqual(second.patch, {'test_ahead_epoch_edit_id': 'edit-1', 'test_ahead_epoch_count': 2})
-        [proposal] = second.result.proposals
+        proposals = second.result.proposals
+        proposal = next(item for item in proposals if item.provenance.label == 'test_ahead')
         self.assertIn('immediate parent test subpackage or sibling test files', proposal.candidate_guidance)
         self.assertIn('NEVER the top-level package like `astropy` or `tests/`', proposal.candidate_guidance)
         self.assertEqual(proposal.candidate_guidance.count(f'- {command}'), 1)
@@ -252,10 +261,10 @@ class TestAheadAdmissionTest(unittest.TestCase):
 
         state = ap.PolicyState(second.patch)
         history.extend([turn, result(command='pytest tests/app')])
-        self.assertFalse(policy.admit(history, writes, '/ws', state))
-        capped = policy.predict(history, writes, '/ws', state)
-        self.assertFalse(capped.result.proposals)
-        self.assertEqual(capped.patch, {})
+        self.assertTrue(policy.admit(history, writes, '/ws', state))
+        continued = policy.predict(history, writes, '/ws', state)
+        self.assertTrue(continued.result.proposals)
+        self.assertEqual(continued.patch['test_ahead_epoch_count'], 3)
 
         history.extend([turn, ap.ToolRecord._from_raw({'name': 'edit', 'action_id': 'edit-2'})])
         self.assertTrue(policy.admit(history, writes, '/ws', state))
@@ -263,14 +272,14 @@ class TestAheadAdmissionTest(unittest.TestCase):
         self.assertEqual(reset.patch, {'test_ahead_epoch_edit_id': 'edit-2', 'test_ahead_epoch_count': 1})
         self.assertIn('targeted test file', reset.result.proposals[0].candidate_guidance)
 
-    def test_predict_lists_only_the_six_most_recent_distinct_checks(self):
+    def test_predict_lists_all_distinct_checks(self):
         commands = [f'pytest tests/test_{i}.py' for i in range(8)]
         history = [result(command=cmd) for cmd in [*commands, commands[1]]]
         prediction = policy.predict(history, ap.ActionWrites(), '/ws', ap.PolicyState())
         self.assertEqual(prediction.patch['test_ahead_epoch_edit_id'], 'none')
         guidance = prediction.result.proposals[0].candidate_guidance
         self.assertEqual([line[2:] for line in guidance.splitlines() if line.startswith('- ')],
-                         [*commands[3:], commands[1]])
+                         commands[:1] + commands[2:] + [commands[1]])
 
 
 class TestAheadSalvageTest(unittest.TestCase):
@@ -789,7 +798,9 @@ class TestAheadSalvageTest(unittest.TestCase):
                 self.assertEqual(self.disposition([call], action=None, finished=False, eligible=True,
                                                   active_tools=running, candidate_calls=running), ap.Wait())
 
-        for call in (bash(command + ' && ls tests'),
+        self.assertEqual(self.disposition([bash(command + ' && ls tests')], action=None, finished=False,
+                                          active_tools=running, candidate_calls=running), ap.Wait())
+        for call in (bash(command + ' && touch report'),
                      bash('python -m pytest tests/test_other.py -q 2>&1 | tail -3')):
             with self.subTest(call=call):
                 self.assertEqual(self.disposition([call], action=None, finished=False,
@@ -821,7 +832,23 @@ class TestAheadSalvageTest(unittest.TestCase):
                                                    'cd tests && pytest file.py::test_fn | tail -5'))
         self.assertFalse(verification_output_covers(filtered, COMMAND + ' 2>&1 | tail -5'))
 
-    def test_losing_same_reuse_target_does_not_deliver_text(self):
+    def test_dispose_delivers_multisource_reuse_results(self):
+        reuse = ap.ToolReuse(
+            target_action_id='target',
+            sources=(ap.ToolReuseSource('source-a', 'branch'), ap.ToolReuseSource('source-b', 'branch')),
+        )
+        match = ap.Match.incompatible(
+            reusable_tools=[reuse],
+            salvageable_results=[ap.DeliveredResult('source-a', 'reused output')],
+        )
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
+        disposition = policy.dispose([ap.DisposeCandidate._from_raw({
+            'branch_id': 'branch', 'is_finished': True, 'candidate': {'tool_reuse_eligible': True},
+            'match': match.to_dict(),
+        })]).by_branch['branch']
+        self.assertEqual(disposition.results, list(match.salvageable_results))
+        self.assertEqual(disposition.reuse_tool_result, [reuse])
+
         candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
         match = policy.match(
             ap.CandidateFacts._from_raw({'tool_calls': [bash(COMMAND)]}),
@@ -865,3 +892,84 @@ class TestAheadSalvageTest(unittest.TestCase):
         self.assertIsInstance(self.disposition(calls, reuse_eligible=False, yielded_ids=['source']), ap.Discard)
         edit = ap.ToolRecord._from_raw({'tool_name': 'edit', 'status': 'succeeded', 'timestamp_ms': 8})
         self.assertIsInstance(self.disposition(calls, reuse_eligible=False, observations=[edit, previous]), ap.Salvage)
+
+
+class TestAheadIntegrationRegression(unittest.TestCase):
+    def test_running_prediction_waits_for_pytest_with_keyword_and_pipe(self):
+        command = 'python -m pytest -v -p no:cacheprovider xarray/tests/test_merge.py'
+        authority = ('cd /ws && python -m pytest xarray/tests/test_merge.py '
+                     '-q -k attrs 2>&1 | tail -3 && git diff --stat')
+        active = [bash(command)]
+        match = policy.match(ap.CandidateFacts._from_raw({'tool_calls': [bash(authority)]}),
+                             ap.AuthoritySuffix._from_raw({}),
+                             ap.CandidateFacts._from_raw({'tool_reuse_eligible': True, 'active_tools': active}),
+                             [], ap.ActionFreshness._from_raw({}), '/ws', [], [])
+        self.assertIs(match.details.get('verification_running'), True)
+        self.assertEqual(match.details.get('target_action_id'), 'target')
+
+    def test_quiet_sibling_subset_reuses_with_exitfirst_and_tail(self):
+        paths = [f'xarray/tests/test_{name}.py' for name in ('dataset', 'variable', 'concat', 'combine', 'dataarray')]
+        authority = ap.CandidateFacts._from_raw({'tool_calls': [bash(
+            f'python -m pytest {" ".join(paths)} -q -x 2>&1 | tail -3')]})
+        sibling = dict(bash(f'python -m pytest {" ".join(paths[2:4])} -q -p no:cacheprovider'),
+                       branch_id='sibling', action_id='subset', status='succeeded',
+                       exit_code=0, output_text='2 passed in 0.10s\n')
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True, 'sibling_reusable_tools': [sibling]})
+        match = policy.match(authority, ap.AuthoritySuffix._from_raw({}), candidate, [],
+                             ap.ActionFreshness._from_raw({}), '/ws', [], [])
+        reuse, = match.reusable_tools
+        self.assertEqual(reuse.sources, (ap.ToolReuseSource('subset', 'sibling'),))
+        self.assertEqual(reuse.target_action_id, 'target')
+        self.assertEqual(reuse.output_position, 'pipe')
+        self.assertTrue(reuse.arguments['command'].endswith(' 2>&1 | tail -3'))
+        self.assertIn('_pytest_replay(', reuse.arguments['command'].splitlines()[-1])
+
+    def test_astropy_keyword_filter_pipe_reuses_predicted_pytest(self):
+        source = result(
+            command='python -m pytest -v astropy/nddata/mixins/tests/test_ndarithmetic.py',
+            output=('============================= test session starts =============================\n'
+                    'rootdir: /ws\n'
+                    'collecting ...\n'
+                    'astropy/nddata/mixins/tests/test_ndarithmetic.py::test_one_mask_missing PASSED\n'
+                    '\n1 passed in 0.12s\n'),
+        )
+        command = ('python -m pytest astropy/nddata/mixins/tests/test_ndarithmetic.py '
+                   '-q -k "one_mask_missing" 2>&1 | tail -3')
+        authority = ap.CandidateFacts._from_raw({'tool_calls': [bash(command)], 'status': 'succeeded'})
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
+        match = policy.match(authority, ap.AuthoritySuffix._from_raw({}), candidate, [source],
+                             ap.ActionFreshness._from_raw({}), '/ws', [], [])
+        self.assertTrue(match.reusable_tools)
+        reuse = match.reusable_tools[0]
+        self.assertEqual(reuse.target_action_id, 'target')
+        self.assertEqual(reuse.output_position, 'pipe')
+        self.assertIn('| tail -3', reuse.arguments['command'])
+
+        writes = ap.ActionWrites._from_raw({'by_action': [
+            {'action_id': 'edit-1', 'mounts': {'workspace': {'paths': ['src/app.py']}}},
+        ]})
+        history = [ap.ToolRecord._from_raw({'name': 'edit', 'action_id': 'edit-1'})]
+        with patch('test_ahead.RepoProfile.load', side_effect=OSError('cache unavailable')):
+            with patch('test_ahead.RepoTestIndex.build') as build:
+                index = build.return_value
+                index.test_files = frozenset({'tests/test_app.py'})
+                index.affected_tests.return_value = [
+                    type('Affected', (), {'path': 'tests/test_app.py', 'reason': 'direct_import'})()
+                ]
+                prediction = policy.predict(history, writes, '/ws', ap.PolicyState())
+        zero = next(p for p in prediction.result.proposals if p.payload)
+        self.assertEqual(zero.payload['kind'], 'predicted_tool_calls')
+        self.assertEqual(zero.payload['tool_calls'][0]['arguments']['command'],
+                         'python -m pytest -v -p no:cacheprovider tests/test_app.py')
+
+    def test_prediction_deduplicates_epoch_target_and_stops_extra_inference(self):
+        writes = ap.ActionWrites._from_raw({'by_action': [
+            {'action_id': 'edit-1', 'mounts': {'workspace': {'paths': ['src/app.py']}}},
+        ]})
+        history = [ap.ToolRecord._from_raw({'name': 'edit', 'action_id': 'edit-1'})]
+        state = ap.PolicyState({'test_ahead_epoch_edit_id': 'edit-1', 'test_ahead_epoch_count': 2,
+                                'test_ahead_epoch_targets': ['tests/test_app.py']})
+        with patch('test_ahead._prediction_candidates', return_value=(['tests/test_app.py'],
+                                                                       ['tests/test_app.py'])):
+            prediction = policy.predict(history, writes, '/ws', state)
+        self.assertFalse(prediction.result.proposals)

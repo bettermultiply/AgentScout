@@ -1,0 +1,37 @@
+version: 1
+language: python
+files: [decisions.py, test_ahead.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
+requires:
+  models: [deepseek/deepseek-flash]
+
+select: {function: select, max_active_candidates: 4}
+rebalance: false
+dispose: {function: global_dispose}
+rules:
+  - name: test_ahead
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      history: {mode: transcript_tail, max_entries: 32}
+      action_io_scope: full
+      function: test_ahead_admit
+    launch: eager
+    predict:
+      function: test_ahead_predict
+      history: {mode: transcript_tail, max_entries: 32}
+      action_io_scope: full
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+    extent: test_ahead_extent
+    effect: test_ahead_effect
+    match:
+      function: test_ahead_match
+      history: {mode: transcript_tail, max_entries: 16}
+    dispose: test_ahead_dispose

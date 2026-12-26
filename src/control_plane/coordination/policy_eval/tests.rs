@@ -788,6 +788,9 @@ fn reuse_claims_across_candidates_are_unique_and_duplicates_within_a_proposal_ar
             timestamp_ms: 120,
         })
         .unwrap();
+    }
+    // The sibling cache pool is part of the Match snapshot.
+    for id in &entries {
         let mut matched = MatchOutcome::failed("fixture".into());
         matched.policy_error = None;
         matched.reusable_tools =

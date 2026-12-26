@@ -1,11 +1,16 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
 
 from assets.policy.coding import specagent, verification
 from assets.policy.verification import decisions
-from ascout_policy import Admit, ForkTrigger, MatchVerdict, PolicyState
+from ascout_policy import Admit, ForkTrigger, MatchVerdict, PolicyState, ToolRecord
 from ascout_policy.info_match import is_readonly_action
-from ascout_policy.verification import admit_verification, is_verification_command, verification_outcome, verification_ran_all_commands
+from ascout_policy.verification import (
+    admit_verification, is_verification_command, verification_category, verification_entry_outcome,
+    verification_outcome, verification_ran_all_commands,
+)
 
 
 class VerificationAdmissionTest(unittest.TestCase):
@@ -205,7 +210,7 @@ class VerificationAdmissionTest(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 self.assert_admission(prefix + target, Admit.deferred(ForkTrigger(len(prefix.encode('utf-8')))))
         for command in ('cache_dir=$(mktemp -d) && pytest -q',
-                        'cache_dir="$(mktemp -d)" && pytest -q', '(cd repo && pytest -q)'):
+                        'cache_dir="$(mktemp -d)" && pytest -q'):
             self.assert_admission(command, False)
 
     def test_subshell_prefix_is_opaque_to_verification(self):
@@ -222,6 +227,84 @@ class VerificationAdmissionTest(unittest.TestCase):
                         '(echo "$(true)") && pytest', '(echo $(true)) && pytest'):
             self.assertIsNone(top_level_statements(command))
             self.assert_admission(command, False)
+
+    def test_static_checks_with_banner_and_tee(self):
+        for runner in ('pylint foo.py', 'flake8 foo.py', 'mypy foo.py', 'python -m py_compile foo.py'):
+            for pipeline in ((runner,), (runner, 'tee /tmp/check.log')):
+                command = 'echo "=== static check ==="; ' + ' | '.join(pipeline)
+                with self.subTest(command=command):
+                    self.assertTrue(is_verification_command(command))
+                    self.assertEqual(verification_category(command), 'static')
+                    self.assert_admission(command, True)
+                    for code in (0, 1):
+                        self.assert_wrapper_outcome(command, 0 if len(pipeline) > 1 else code, code, [
+                            dict(command=runner, pipeline_commands=list(pipeline),
+                                 pipestatus=[code] + [0] * (len(pipeline) - 1)),
+                        ])
+
+    def test_temporary_log_wrappers_keep_verification_status(self):
+        for path in ('/tmp/check.log', '/var/tmp/check'):
+            stage = f'pytest tests/a.py > {path} 2>&1'
+            tail = f'tail -n 20 {path}'
+            for suffix in (f'; {tail}', f'\n{tail}', f'; echo "exit code: $?"; {tail}',
+                           f'; rc=$?; {tail}; exit "$rc"'):
+                command = stage + suffix
+                with self.subTest(command=command):
+                    self.assertTrue(is_verification_command(command))
+                    self.assert_admission(command, True)
+                    for code in (0, 1):
+                        overall = code if 'exit "$rc"' in suffix else 0
+                        self.assert_wrapper_outcome(command, overall, code, [dict(command=stage, pipestatus=[code])])
+
+    def test_groups_keep_the_verification_exit_status(self):
+        for command in ('(cd subdir && pytest tests/a.py)', '{ pylint foo.py; }',
+                        '{\n  pylint foo.py\n}', '{ (pytest tests/a.py); }'):
+            with self.subTest(command=command):
+                self.assertTrue(is_verification_command(command))
+                self.assert_admission(command, True)
+                for code in (0, 1):
+                    self.assert_wrapper_outcome(command, code, code)
+        for command in ('((pytest))', '{ pytest; } > report.log', '(pytest) > report.log',
+                        '{ pytest \\; }'):
+            self.assertFalse(is_verification_command(command), command)
+            self.assert_admission(command, False)
+        masked = '(pytest tests/a.py | tail -20)'
+        self.assert_admission(masked, False)
+        self.assertIsNone(verification_outcome(masked, {'exit_code': 0}, compound=True))
+
+    def test_workspace_log_wrapper_is_not_admitted(self):
+        for path in ('report.log', './report.log', '/workspace/report.log', '/tmp/../workspace/report.log',
+                     '"$TMPDIR/report.log"'):
+            for command in (f'pylint foo.py > {path} 2>&1; tail {path}', f'pylint foo.py | tee {path}'):
+                with self.subTest(command=command):
+                    self.assertFalse(is_verification_command(command))
+                    self.assertIsNone(verification_category(command))
+                    self.assert_admission(command, False)
+        self.assert_admission('pylint foo.py > /tmp/check.log; tail /tmp/check.log > report.log', False)
+        for command in ('pylint foo.py > /tmp/workspace/check.log; tail /tmp/workspace/check.log',
+                        'pylint foo.py | tee /tmp/workspace/check.log'):
+            op = SimpleNamespace(arguments={'command': command})
+            self.assertFalse(verification.admit(op, workspace='/tmp/workspace'))
+
+        with TemporaryDirectory(dir='/tmp') as directory:
+            workspace = Path(directory) / 'workspace'
+            workspace.mkdir()
+            link = Path(directory) / 'report.log'
+            link.symlink_to(workspace / 'report.log')
+            for command in (f'pytest > {link}; tail {link}', f'pytest | tee {link}'):
+                op = SimpleNamespace(arguments={'command': command})
+                self.assertFalse(verification.admit(op, workspace=str(workspace)))
+
+    def assert_wrapper_outcome(self, command, overall, code, records=None):
+        outcome = {'exit_code': overall}
+        if records is not None:
+            outcome['subcommands'] = records
+        entry = ToolRecord._from_raw({'name': 'bash', 'arguments': {'command': command},
+                                      'status': 'failed' if overall else 'succeeded', 'result': outcome})
+        self.assertEqual(verification_outcome(command, outcome), code)
+        self.assertEqual(verification_outcome(command, outcome, compound=True), code)
+        self.assertEqual(verification_entry_outcome(entry, compound=True), code)
+        self.assert_match(command, outcome, compatible=code == 0)
 
     def test_cargo_fmt_without_check_is_not_verification(self):
         self.assert_admission('cargo fmt', False)

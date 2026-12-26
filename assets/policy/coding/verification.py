@@ -23,8 +23,8 @@ from ascout_policy.verification import (
 from ascout_policy.verification_predict import predict_outcomes_by_model
 
 
-def admit(op: ap.AdmitOp) -> bool | dict[str, Any]:
-    return admit_verification(op.arguments.get('command'))
+def admit(op: ap.AdmitOp, workspace: str = '') -> bool | dict[str, Any]:
+    return admit_verification(op.arguments.get('command'), workspace=workspace)
 
 
 def predict(

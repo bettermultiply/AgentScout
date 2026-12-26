@@ -308,6 +308,15 @@ def paired(report):
             and all(missing_policy_decision(answer) or wrapped_missing_dispose(answer) for answer in baseline_errors)
         )
         candidate_missing = any(answer[0] == 'rule_missing' or missing_policy_decision(answer) for answer in right)
+        candidate_only_missing = candidate_missing and all(
+            missing_policy_decision(answer) or wrapped_missing_dispose(answer)
+            for answer in right if answer[0].startswith('error')
+        )
+        if (baseline_missing and candidate_only_missing
+                and not row['compare_paths_uncovered'] and 'evidence_error' not in flags):
+            warnings['rule_not_in_policy'] += 1
+            examples.setdefault('rule_not_in_policy', example)
+            continue
         if candidate_missing and 'rule_missing' not in flags:
             flags.append('rule_missing')
         if (baseline_missing and not candidate_missing and row['candidate_errors'] == 0
@@ -340,7 +349,8 @@ def paired(report):
             metrics[side]['notification_peak_chars'] = peak
     return dict(metrics=metrics, added_errors=added,
                 incomplete=max(incomplete, int(not (samples or warnings['truncated_evidence']
-                                                    or warnings['baseline_missing_new_rule']))),
+                                                    or warnings['baseline_missing_new_rule']
+                                                    or warnings['rule_not_in_policy']))),
                 samples=samples, changes=changes, transitions=transitions, warnings=warnings, examples=examples)
 
 

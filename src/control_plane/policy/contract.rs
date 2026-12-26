@@ -167,24 +167,7 @@ pub(super) struct DeliveredResultOutput {
     pub notification: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ToolReuseOutput {
-    pub source_action_id: String,
-    pub target_action_id: String,
-    #[serde(default)]
-    pub arguments: Option<serde_json::Map<String, Value>>,
-    #[serde(default)]
-    pub output_position: Option<OutputPosition>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum OutputPosition {
-    Before,
-    After,
-    Pipe,
-}
+use crate::control_plane::speculative_tree::ToolReuse as ToolReuseOutput;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -378,7 +361,8 @@ fn pipe_tool_reuse_requires_arguments_and_round_trips() {
 fn validate_tool_reuses(mappings: &[ToolReuseOutput]) -> bool {
     let mut targets = BTreeSet::new();
     for mapping in mappings {
-        if !nonblank_str(&mapping.source_action_id)
+        if !mapping.valid_sources("")
+            || mapping.model_action_id.is_some()
             || !nonblank_str(&mapping.target_action_id)
             || !targets.insert(mapping.target_action_id.as_str())
         {
@@ -476,6 +460,7 @@ fn reuses_within_ceiling(
         mappings.iter().all(|m| {
             sup.iter().any(|sm| {
                 sm.source_action_id == m.source_action_id
+                    && sm.sources == m.sources
                     && sm.target_action_id == m.target_action_id
             })
         })
@@ -580,7 +565,10 @@ fn validate_partial_against_ceiling(
             .map(|arr| arr.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         if results.iter().any(|r| (!empty && !r.files.as_ref().is_some_and(Vec::is_empty)) || unsalvageable.contains(r.id.as_str()))
-            || reuse.is_some_and(|ms| ms.iter().any(|m| unsalvageable.contains(m.source_action_id.as_str())))
+            || reuse.is_some_and(|ms| ms.iter().any(|m| {
+                let candidate = entry["branch_id"].as_str().unwrap_or_default();
+                m.source_ids(candidate).any(|(branch, action)| branch == candidate && unsalvageable.contains(action))
+            }))
         {
             return Err(());
         }

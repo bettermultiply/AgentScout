@@ -2,9 +2,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import shlex
+import subprocess
 from typing import Any
 
 import ascout_policy as ap
+from ascout_policy.repo_profile import RepoProfile
+from ascout_policy.repo_test_index import RepoTestIndex
+from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY, PytestAdapter
+
 from ascout_policy.guards import check_workspace_effect, is_workspace_write, last_turn_authority_tools, record_wrote_workspace
 from ascout_policy.info_match import is_readonly_action
 from ascout_policy.readonly_salvage import truncate_text
@@ -27,7 +33,32 @@ from ascout_policy.verification import (
     verification_tail,
 )
 
+_PYTEST = PytestAdapter()
 _FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
+
+
+def _prediction_candidates(history: ap.History, changed: Sequence[str], workspace: str) -> tuple[list[str], list[str]]:
+    if not workspace or not changed:
+        return [], []
+    try:
+        profile = RepoProfile.load(workspace)
+        index = profile.index
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
+        try:
+            index = RepoTestIndex.build(workspace)
+        except (OSError, ValueError, RuntimeError):
+            return [], []
+    index.update(changed_paths=changed)
+    ranked = index.affected_tests(changed)
+    recent = []
+    for entry in reversed(history):
+        if entry.tool_name in ('read', 'grep'):
+            path = entry.arguments.get('path')
+            if isinstance(path, str) and path in index.test_files and path not in recent:
+                recent.append(path)
+    return [item.path for item in sorted(ranked, key=lambda item: (
+        item.reason != 'changed_test', item.path not in recent,
+    ))], sorted(index.test_files)
 
 
 def _completed_tool_actions(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.ToolRecord]:
@@ -159,7 +190,7 @@ def _edit_epoch(history: ap.History, action_writes: ap.ActionWrites, workspace: 
         if record_wrote_workspace(writes_by_action.get(entry.action_id), workspace):
             epoch_id = entry.action_id or 'none'
             break
-        if cmd and len(checks) < 6 and (is_verification_entry(entry) or contains_verification(cmd)):
+        if cmd and (is_verification_entry(entry) or contains_verification(cmd)):
             checks[verification_tail(cmd) or cmd] = None
     return epoch_id, list(reversed(checks))
 
@@ -179,9 +210,7 @@ def admit(
         for entry in last_turn
     ):
         return False
-    epoch_id, _ = _edit_epoch(history, action_writes, workspace)
-    return not (policy_state is not None and policy_state.get('test_ahead_epoch_edit_id') == epoch_id
-                and (policy_state.get('test_ahead_epoch_count') or 0) >= 2)
+    return True
 
 
 def predict(
@@ -190,8 +219,6 @@ def predict(
     epoch_id, already_ran = _edit_epoch(history, action_writes, workspace)
     prior_count = ((policy_state.get('test_ahead_epoch_count') or 0)
                    if policy_state.get('test_ahead_epoch_edit_id') == epoch_id else 0)
-    if prior_count >= 2:
-        return ap.WithState(ap.PredictBatch([]), {})
     if not already_ran:
         guidance = (
             'If verification is next, emit one bash call with no extra text. Run the targeted '
@@ -211,9 +238,49 @@ def predict(
             'Emit one bash call running it directly without piping or redirecting. '
             'Do not edit or repeat any check listed above. Otherwise stop immediately without a tool call.'
         )
-    return ap.WithState(ap.PredictBatch([
-        ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'), candidate_guidance=guidance),
-    ]), {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1})
+    prior_targets = list(policy_state.get('test_ahead_epoch_targets', ())) if prior_count else []
+    changed = [path for record in action_writes.by_action if record_wrote_workspace(record, workspace)
+               for path in record.published_paths]
+    ranked, tests = _prediction_candidates(history, changed, workspace)
+    targets = [path for path in ranked if path not in prior_targets and not any(
+        covers_verification(cmd, 'python -m pytest ' + shlex.quote(path), workspace) for cmd in already_ran
+    )][:1]
+    proposals = [ap.Proposal(
+        payload={'kind': 'predicted_tool_calls', 'tool_calls': [{'name': 'bash', 'arguments': {
+            'command': 'python -m pytest -v -p no:cacheprovider ' + shlex.quote(path),
+        }}]},
+        provenance=ap.Provenance(source='rule', label='test_ahead'),
+    ) for path in targets]
+    if not prior_count:
+        if tests:
+            guidance += ('\nOnly supplement dynamic or integration checks. Do not repeat dispatched tests: '
+                         + ', '.join(targets) + '\nRepository test files:\n' + '\n'.join(tests))
+        if not targets:
+            proposals.append(ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'),
+                                         candidate_guidance=guidance))
+            return ap.WithState(
+                ap.PredictBatch(proposals),
+                {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1},
+            )
+        proposals.append(ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'),
+                                     candidate_guidance=guidance))
+    if prior_count and (not prior_targets or targets) and not any(
+        proposal.provenance.label == 'test_ahead' for proposal in proposals
+    ):
+        proposals.append(ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'),
+                                     candidate_guidance=guidance))
+    if not proposals:
+        if not prior_targets:
+            proposals.append(ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'),
+                                         candidate_guidance=guidance))
+        patch = {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1}
+        if prior_targets:
+            patch['test_ahead_epoch_targets'] = prior_targets
+        return ap.WithState(ap.PredictBatch([]), patch)
+    patch = {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1}
+    if prior_targets or targets:
+        patch['test_ahead_epoch_targets'] = [*prior_targets, *targets]
+    return ap.WithState(ap.PredictBatch(proposals), patch)
 
 
 def effect(effect: ap.EffectAction) -> ap.Effect:
@@ -246,6 +313,55 @@ def extent(
         if not is_verification_call(semantic_facts.next_action_name, semantic_facts.arguments):
             return ap.Extent.STOP
     return ap.Extent.CONTINUE
+
+
+def _registry_match(candidate, actions, calls, claimed, premise, workspace):
+    if not candidate.tool_reuse_eligible:
+        return None
+    records = [(item, None) for item in actions] if all(
+        _no_write_intent(item.tool_name, item.arguments) for item in actions
+    ) else []
+    # Authority observations can inform summaries but are not live tool-reuse sources.
+    if premise == 'unmodified':
+        records.extend((ap.ToolRecord._from_raw(item), item['branch_id'])
+                       for item in candidate.sibling_reusable_tools if item.get('branch_id'))
+    sources = []
+    for item, branch in records:
+        source = _verification_command(item)
+        if (not item.action_id.strip() or not source or '|' in source
+                or not is_non_mutating_verification(source)
+                or (code := verification_entry_outcome(item)) is None):
+            continue
+        result = item.result if isinstance(item.result, Mapping) else {}
+        is_error = result.get('is_error', item.is_error)
+        if ((type(is_error) is bool and is_error != (code != 0))
+                or any(isinstance(fields, Mapping) and fields.get('truncated')
+                       for fields in (result, result.get('details'), result.get('payload')))):
+            continue
+        # Local records expose both a capped summary and the original content.
+        output = entry_output(result) if 'content' in result else entry_output(item)
+        if code:
+            output = output.removesuffix(f'\n\nCommand exited with code {code}')
+        sources.append((CachedRun(source, output, code), ap.ToolReuseSource(item.action_id, branch), item.arguments))
+    for call in calls:
+        target = call.get('id')
+        command = _verification_command(call)
+        if (not isinstance(target, str) or not target.strip() or target in claimed
+                or not command or not is_non_mutating_verification(command)
+                or ('|' in command and '2>&1 |' not in command and 'pytest' not in command)):
+            continue
+        selected = [(run, ref) for run, ref, args in sources if _same_shell_context(args, call.get('arguments') or {})]
+        if not selected:
+            continue
+        runs, refs = zip(*selected)
+        plan = DEFAULT_REGISTRY.match(runs, command, workspace)
+        if plan is None or plan.category == 'legacy exact':
+            continue
+        args = {'target_action_id': target, 'arguments': {'command': plan.command}, 'output_position': 'pipe'}
+        reuse = (ap.ToolReuse(source_action_id=refs[0].action_id, **args)
+                 if len(refs) == 1 and refs[0].branch_id is None else ap.ToolReuse(sources=refs, **args))
+        return ap.Match.incompatible({'premise': premise, 'command_matched': True}, reusable_tools=[reuse])
+    return None
 
 
 def match(
@@ -282,7 +398,10 @@ def match(
     if not calls and not pending_authority:
         return ap.Match.incompatible({'premise': premise})
 
+    claimed = set(authority.claimed_targets)
     if cand is None:
+        if registry_match := _registry_match(candidate, actions, calls, claimed, premise, workspace):
+            return registry_match
         details = {'has_candidate_verification': False}
         if (
             premise == 'unmodified'
@@ -298,7 +417,6 @@ def match(
         return ap.Match.incompatible(details)
     action, cand_cmd, source_args = cand
 
-    claimed = set(authority.claimed_targets)
     source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
     matching_calls = [
         (call['id'], auth_cmd)
@@ -311,6 +429,7 @@ def match(
                       if verification_output_covers(cand_cmd, auth_cmd)
                       and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))), None)
     remainder = {}
+
     if target_id is None and candidate.tool_reuse_eligible and (action is None or action.action_id.strip()):
         exit_code = verification_entry_outcome(action) if action is not None else None
         succeeded = action is None or (tool_succeeded(action) and exit_code == 0)
@@ -343,6 +462,19 @@ def match(
                     target_id = call['id']
                     remainder = {'arguments': {'command': filter_cmd}, 'output_position': 'pipe'}
                     break
+    if target_id is None and action is None and candidate.tool_reuse_eligible:
+        for call in bash_calls:
+            args = call.get('arguments') or {}
+            command = args.get('command')
+            if (isinstance(command, str) and _same_shell_context(source_args, args)
+                    and _PYTEST.overlaps(cand_cmd, command, workspace)):
+                return ap.Match.incompatible({
+                    'premise': premise, 'command_matched': True,
+                    'verification_running': True, 'target_action_id': call['id'],
+                })
+    if target_id is None:
+        if registry_match := _registry_match(candidate, actions, calls, claimed, premise, workspace):
+            return registry_match
     details = {'premise': premise, 'command_matched': target_id is not None}
     if target_id is not None:
         if (
@@ -419,7 +551,15 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
         ]
         if not reuses:
             continue
-        source_ids = {reuse.source_action_id for reuse in reuses}
+        source_ids = {
+            source_id
+            for reuse in reuses
+            for source_id in (
+                ([reuse.source_action_id] if reuse.source_action_id is not None else [])
+                + [src.action_id for src in (reuse.sources or ())
+                   if src.branch_id in (None, cand.branch_id)]
+            )
+        }
         results = [res for res in cand.match.salvageable_results if res.id in source_ids]
         claimed_targets.update(reuse.target_action_id for reuse in reuses)
         dispositions[cand.branch_id] = ap.Salvage(results=results, reuse_tool_result=reuses)

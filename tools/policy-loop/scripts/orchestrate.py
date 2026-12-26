@@ -18,6 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 from statistics import mean, median
+from tempfile import NamedTemporaryFile
 
 import yaml
 
@@ -27,6 +28,9 @@ import corpus
 import formal_verify
 import loop as loop_mod
 import remote_runner
+
+
+MAX_INLINE_PROMPT_BYTES = 96_000
 
 
 ENV_ERROR_PATTERNS = (
@@ -312,12 +316,25 @@ def _agent_object(raw):
 
 def _invoke_agent(role, prompt, cfg, cwd):
     command = _agent_command(cfg, role)
-    if any('{prompt}' in part for part in command):
-        command = [part.replace('{prompt}', prompt) for part in command]
-    else:
-        command = [*command, prompt]
     timeout = float(cfg.get('agent_timeout_seconds', 1800))
     try:
+        prompt_bytes = len(prompt.encode('utf-8'))
+        if prompt_bytes > MAX_INLINE_PROMPT_BYTES or any(
+            len(part.replace('{prompt}', '').encode('utf-8')) + part.count('{prompt}') * prompt_bytes
+            > MAX_INLINE_PROMPT_BYTES for part in command if '{prompt}' in part
+        ):
+            directory = (corpus.STATE / 'prompts').resolve()
+            directory.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(mode='w', encoding='utf-8', prefix=f'{role}-', suffix='.txt',
+                                    dir=directory, delete=False) as handle:
+                handle.write(prompt)
+                prompt_path = handle.name
+            prompt = (f'Read and follow the complete prompt and JSON context in {prompt_path}. '
+                      'Return only the required JSON object.')
+        if any('{prompt}' in part for part in command):
+            command = [part.replace('{prompt}', prompt) for part in command]
+        else:
+            command = [*command, prompt]
         proc = subprocess.run(command, cwd=str(cwd), env=dict(os.environ), capture_output=True,
                               text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -336,7 +353,29 @@ def _load_boards(state):
     boards = {}
     for name in ('01-time', '02-deviation', '03-efficiency', '04-debt', '05-agents'):
         path = state / 'reviews' / f'{name}.json'
-        boards[name] = corpus.load(path) if path.is_file() else None
+        data = corpus.load(path)
+        if name == '01-time' and data is not None:
+            data = dict(
+                matrix=data.get('matrix'), baseline_policy=data.get('baseline_policy'),
+                main_policy_version=data.get('main_policy_version'),
+                excluded_startup_failures=(data.get('excluded_startup_failures') or {}).get('count'),
+                cohorts=[dict(
+                    model=c.get('model'), environment=c.get('environment'), driver=c.get('driver'),
+                    thinking=c.get('thinking'),
+                    baseline={instance: {key: stats[key] for key in
+                                         ('runs', 'median_seconds', 'pass_rate', 'mean_cost')}
+                              for instance, stats in c['baseline'].items()},
+                    comparisons={version: {k: result[k] for k in ('tier_b', 'metrics', 'failed', 'incomplete')}
+                                 for version, result in c['comparisons'].items()},
+                ) for c in data.get('cohorts', [])],
+            )
+        elif name == '02-deviation' and data is not None:
+            rounds = data.get('rounds', [])
+            data = dict(data, rounds=rounds[-3:], total_rounds=len(rounds))
+        elif name == '05-agents' and data is not None:
+            # The planner already receives all three lesson lists separately.
+            data.pop('lessons', None)
+        boards[name] = dict(path=str(path.resolve()), summary=data) if data is not None else None
     return boards
 
 
@@ -442,7 +481,7 @@ def _planner_prompt(state, standards, diagnosis, args, cursor, goals_data, previ
     )
     if debt.get('verdict') == 'CONSOLIDATION_REQUIRED':
         text += ('Patch debt requires consolidation: set kind to general_logic and consolidate temporary patches.\n')
-    text += f'Mandatory inputs:\n{json.dumps(context, ensure_ascii=False, indent=2)}\n'
+    text += f'Mandatory inputs:\n{json.dumps(context, ensure_ascii=False)}\n'
     return text
 
 
@@ -583,10 +622,12 @@ def _live_metrics(state):
     for path in sorted((state / 'live').glob('*/metrics.json')):
         try:
             metrics = corpus.load(path)
+            mtime_ms = path.stat().st_mtime_ns // 1_000_000
         except (OSError, ValueError):
             continue
         if isinstance(metrics, dict) and metrics.get('run_id'):
-            results[metrics['run_id']] = dict(metrics, output_dir=str(path.parent))
+            results[metrics['run_id']] = dict(metrics, output_dir=str(path.parent),
+                                              metrics_mtime_ms=mtime_ms)
     return results
 
 
@@ -761,13 +802,24 @@ def _counterexample_brief(counterexamples):
 def _selected_rows(state, index, cursor, live):
     folder = board.round_dir(state, cursor)
     ids = set()
+    has_round_record = False
     for name in ('actual.json', 'first-pass.json'):
         doc = corpus.load(folder / name)
         if isinstance(doc, dict):
+            has_round_record = True
             ids.update(doc.get('run_ids') or [])
-    if not ids:
-        ids.update(live)
-    rows_by_id = {r.get('run_id'): r for r in (index or {}).get('runs', []) if r.get('run_id')}
+    rows_by_id = {r['run_id']: r for r in (index or {}).get('runs', []) if r.get('run_id')}
+    if not has_round_record:
+        latest = {}
+        for run_id in live.keys() | {rid for rid, row in rows_by_id.items() if row.get('live_benchmark')}:
+            indexed = rows_by_id.get(run_id) or {}
+            local = live.get(run_id) or {}
+            instance = indexed.get('instance') or local.get('instance')
+            key = (indexed.get('recorded_at_ms') or local.get('recorded_at_ms')
+                   or local.get('metrics_mtime_ms') or 0, run_id)
+            if instance not in latest or key > latest[instance]:
+                latest[instance] = key
+        ids.update(run_id for _, run_id in latest.values())
     selected = []
     for run_id in sorted(ids):
         row = dict(rows_by_id.get(run_id) or live.get(run_id) or {'run_id': run_id})
@@ -779,15 +831,6 @@ def _selected_rows(state, index, cursor, live):
                 if row.get(key) is None and local.get(key) is not None:
                     row[key] = local[key]
         selected.append(row)
-    if not selected and index:
-        candidates = [r for r in index.get('runs', []) if r.get('live_benchmark')] or index.get('runs', [])
-        latest = {}
-        for row in candidates:
-            key = (row.get('recorded_at_ms') or 0, row.get('run_id') or '')
-            instance = row.get('instance')
-            if instance not in latest or key > latest[instance][0]:
-                latest[instance] = (key, row)
-        selected = [row for _, row in sorted(latest.values(), key=lambda item: item[1].get('instance') or '')]
     return selected
 
 

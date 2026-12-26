@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Sequence
 
+from ascout_policy.repo_profile import RepoProfile
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import check_workspace_effect, last_turn_authority_tools, record_wrote_workspace
@@ -23,6 +24,20 @@ from ascout_policy.verification import (
 )
 
 _BASELINE_MAX_CHARS = 12000
+def _profile_tests(workspace: str, history: Sequence[ap.ToolRecord]) -> str:
+    try:
+        profile = RepoProfile.load(workspace)
+    except (OSError, ValueError, RuntimeError):
+        return ''
+    changed = [str(path) for entry in history for path in (
+        (getattr(entry, 'arguments', {}) or {}).get('path'),)
+               if isinstance(path, str)]
+    profile.index.update(changed_paths=changed)
+    tests = profile.index.affected_tests(changed)
+    if not tests:
+        return ''
+    return '\nIndexed affected tests:\n' + '\n'.join(f'- {item.path}' for item in tests)
+
 _TEST_FAILURE = re.compile(
     r'^(?:(?:FAILED|ERROR)[ \t]+\S+|(?:FAIL|ERROR):[ \t]+\S+)'
     r'|\b[1-9]\d*\s+(?:failed|errors?)\b', re.M,
@@ -62,7 +77,7 @@ def _baseline_trigger(
     prompt_count = len(user_task.prompts)
     checked = (policy_state.get('baseline_checked_keys', [])
                if policy_state.get('baseline_checked_prompt_count') == prompt_count else [])
-    if len(checked) < 2:
+    if checked is not None:
         last_turn = [entry for entry in last_turn_authority_tools(history) if entry.tool_name == 'bash']
         if not any(_mutating_git_command(entry.arguments.get('command')) for entry in last_turn):
             for entry in last_turn:
@@ -122,6 +137,8 @@ def predict(
             'shown in the output tail. Do not modify repository files.\n\n'
             f'Command: {cmd}\nObserved verification exit code: {code}\nOutput tail:\n{output_tail}'
         )
+        guidance += _profile_tests(workspace, history)
+
     return ap.WithState(ap.PredictBatch([
         ap.Proposal(
             base_chance_id='initial',

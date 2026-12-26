@@ -2,8 +2,12 @@ use super::*;
 use crate::protocol::contract::{Acceptance, PartResult, PartSelection};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolReuse {
-    pub source_action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<ToolReuseSource>>,
     pub target_action_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_action_id: Option<String>,
@@ -14,6 +18,36 @@ pub struct ToolReuse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolReuseSource {
+    pub action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+}
+
+impl ToolReuse {
+    pub(crate) fn source_ids<'a>(&'a self, candidate: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.source_action_id.iter().map(move |id| (candidate, id.as_str())).chain(
+            self.sources.iter().flatten().map(move |source| {
+                (source.branch_id.as_deref().unwrap_or(candidate), source.action_id.as_str())
+            }),
+        )
+    }
+
+    pub(crate) fn valid_sources(&self, candidate: &str) -> bool {
+        if self.source_action_id.is_some() == self.sources.is_some()
+            || self.sources.iter().flatten().any(|source| source.branch_id.as_deref().is_some_and(|id| id.trim().is_empty()))
+        {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        self.source_ids(candidate).all(|(branch, action)| {
+            !action.trim().is_empty() && seen.insert((branch, action))
+        }) && !seen.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputPosition {
     Before,
@@ -178,6 +212,8 @@ pub struct AcceptanceRequest {
 pub(super) struct PendingAcceptance {
     pub(super) branch_id: String,
     pub(super) interrupted: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) reuse_source_branches: BTreeSet<String>,
     pub(super) stage: AcceptanceStage,
 }
 
