@@ -31,13 +31,18 @@ class VerificationOutcomeTest(unittest.TestCase):
                 self.assertIs(verification.extent(ap.Progress(0, ap.Phase.TOOL_EXECUTION),
                                                    ap.ResultFacts._from_raw({}), facts), expected)
 
-    def test_pass_continues_to_follow_up_verification_but_expected_failure_stops(self):
-        for label, expected in (('verification_pass', ap.Extent.CONTINUE),
-                                ('expected_test_failure', ap.Extent.STOP)):
-            with self.subTest(label=label):
+    def test_failure_stops_duplicate_verification_but_allows_other_checks_and_edits(self):
+        original = 'python -m pytest tests -q'
+        for label, name, arguments, expected in (
+            ('verification_pass', 'bash', {'command': original}, ap.Extent.CONTINUE),
+            ('expected_test_failure', 'bash', {'command': original + ' | tail -3'}, ap.Extent.STOP),
+            ('expected_test_failure', 'bash', {'command': 'pytest other_tests -q'}, ap.Extent.CONTINUE),
+            ('expected_test_failure', 'edit', {'path': 'module.py'}, ap.Extent.CONTINUE),
+        ):
+            with self.subTest(label=label, name=name, arguments=arguments):
                 facts = ap.SemanticFacts._from_raw({
-                    'proposal_provenance': {'label': label},
-                    'next_action': {'name': 'bash', 'arguments': {'command': 'python -m pytest tests -q'}},
+                    'proposal_provenance': {'label': label, 'extra': {'authority_command': original}},
+                    'next_action': {'name': name, 'arguments': arguments},
                 })
                 self.assertIs(verification.extent(ap.Progress(0, ap.Phase.TOOL_EXECUTION),
                                                    ap.ResultFacts._from_raw({}), facts), expected)

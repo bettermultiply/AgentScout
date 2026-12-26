@@ -11,9 +11,12 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import is_scratch_write, is_workspace_write, path_overlaps, workspace_shell_boundary
+from ascout_policy.guards import (
+    is_scratch_write, is_workspace_write, path_overlaps, record_wrote_workspace, workspace_shell_boundary,
+)
 from ascout_policy.info_match import _coverage, extract_info_set, is_readonly_action
 from ascout_policy.readonly_salvage import ReadonlySalvageBatch, collect_readonly_salvage
+from ascout_policy.verification import _OUTPUT_TRUNCATION, tool_succeeded
 
 
 def _normalize_path(path: str, workspace: str) -> str:
@@ -87,7 +90,7 @@ def _latest_read_shift(
             turn_start = idx + 1
 
     if not has_authority_tools:
-        return last_write_idx is None
+        return False
 
     # Keep reads from before the last write as coverage, not as a reason to wake.
     latest_start = turn_start if last_write_idx is None else max(turn_start, last_write_idx + 1)
@@ -206,9 +209,22 @@ def match(
     workspace: str,
     policy_config: Mapping[str, Any],
     policy_state: ap.PolicyState,
+    authority_suffix: ap.AuthoritySuffix | None = None,
 ) -> ap.Match:
+    if authority_suffix is not None and (
+        record_wrote_workspace(authority_suffix.action_writes, workspace)
+        or any(_entry_write_paths(entry, {}, workspace)[0] for entry in authority_suffix.completed_actions)
+    ):
+        return ap.Match.incompatible({'authority_already_edited': True})
+
+    complete = {
+        entry.action_id: entry for entry in candidate_results
+        if tool_succeeded(entry) and _readonly_action(entry.tool_name, entry.arguments)
+        and entry.output_text.strip() and not _OUTPUT_TRUNCATION.search(entry.output_text)
+        and len(entry.output_text) < policy_config.get('max_notification_chars', 12000)
+    }
     safe = collect_readonly_salvage(
-        candidate_results=candidate_results,
+        candidate_results=list(complete.values()),
         history=history,
         candidate=candidate,
         authority_observations=authority_observations,
@@ -217,6 +233,8 @@ def match(
         config=policy_config,
         policy_state=policy_state,
     )
+    safe = [result for result in safe if result.notification.endswith('\n' + complete[result.id].output_text)
+            and '\n... [truncated ' not in result.notification]
     return ap.Match.incompatible({'salvage_count': len(safe)}, salvageable_results=safe)
 
 
@@ -226,6 +244,9 @@ def dispose(
     batch = ReadonlySalvageBatch(workspace, policy_config.get('max_batch_chars', 16000))
     dispositions: dict[str, ap.Disposition] = {}
     for cand in candidates:
+        if (cand.match.details or {}).get('authority_already_edited'):
+            dispositions[cand.branch_id] = ap.Discard()
+            continue
         safe = batch.select(cand, cand.match.salvageable_results)
         if not cand.is_finished:
             dispositions[cand.branch_id] = ap.Yield(results=safe)
