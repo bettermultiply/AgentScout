@@ -147,6 +147,22 @@ class SandboxTrialTest(unittest.TestCase):
                     self.assertIn(DIFF, result.notification)
                     self.assertIn(f'Verification: {command} -> exit 0', result.notification)
 
+    def test_cache_truncation_or_failure_do_not_verify_a_trial(self):
+        for check in (
+            bash('cached', PYTEST, output='ok   package   (cached)'),
+            bash('selection', f'{PYTEST} --last-failed', output='1 passed'),
+            bash('empty', PYTEST, output='Ran 0 tests'),
+            bash('truncated', PYTEST, output='23 passed\n[truncated output]'),
+            bash('failed', PYTEST, exit_code=1),
+            bash('failed-cleanup', f'{PYTEST}; false', exit_code=1, details={'subcommands': [
+                dict(command=PYTEST, pipestatus=[0]), dict(command='false', pipestatus=[1]),
+            ]}),
+        ):
+            with self.subTest(check=check.action_id):
+                self.assertFalse(match(EDIT, check).salvageable_results)
+        failed_edit = bash('edit', 'python apply_change.py', exit_code=1)
+        self.assertFalse(match(failed_edit, bash('pass', PYTEST)).salvageable_results)
+
     def test_inline_repro_requires_pre_edit_failure_and_no_later_failure(self):
         command = 'python -c "assert fixed()"'
         before = bash('before', command, exit_code=1)
@@ -155,6 +171,7 @@ class SandboxTrialTest(unittest.TestCase):
         for entries in ((EDIT, after, diff), (before, EDIT, after, bash('failed', PYTEST, exit_code=1), diff),
                         (EDIT, before, after, diff),
                         (before, EDIT, bash('masked', f'{command}; true'), diff),
+                        (before, EDIT, bash('different', 'python -c "assert True"'), diff),
                         (before, EDIT, bash('skipped', f'true || {command}'), diff),
                         (before, EDIT, bash('pass', PYTEST), bash('failed', command, exit_code=1), after, diff)):
             with self.subTest(actions=[entry.action_id for entry in entries]):

@@ -2,7 +2,7 @@
 
 Admits verification bash executions (including mid-action deferred forks on
 compound commands), always speculates the authority continuation on pass, adds
-fast-model read-only fault inspection when failure is predicted or uncertain,
+fast-model fault inspection and isolated trials when failure is predicted or uncertain,
 and settles with single-winner Promote or deduplicated read-only Salvage.
 """
 from __future__ import annotations
@@ -14,12 +14,7 @@ import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import check_workspace_effect
 from ascout_policy.readonly_salvage import collect_readonly_salvage
-from ascout_policy.verification import (
-    admit_verification,
-    has_verification_stage,
-    is_workspace_shell_mutation,
-    verification_outcome,
-)
+from ascout_policy.verification import _command, _mutating_git_command, admit_verification, verification_outcome
 from ascout_policy.verification_predict import predict_outcomes_by_model
 
 
@@ -49,7 +44,9 @@ def predict(
         on_failure = policy_config['on_failure']
         proposals.append(ap.Proposal(
             payload=ap.ToolOutput('The command failed.', is_error=True),
-            provenance=ap.Provenance(source='fast_model', label='expected_test_failure'),
+            provenance=ap.Provenance(
+                source='fast_model', label='expected_test_failure', extra={'authority_command': command},
+            ),
             model=on_failure['model'],
             thinking=on_failure['thinking'],
             candidate_guidance=on_failure['guidance'],
@@ -63,15 +60,19 @@ def extent(
     semantic_facts: ap.SemanticFacts,
 ) -> ap.Extent:
     completed = list(result_facts.completed_tools)
-    label = (semantic_facts.proposal_provenance or {}).get('label')
-    next_tool = semantic_facts.next_action_name
-    next_args = semantic_facts.arguments
-
-    if progress.phase is ap.Phase.TOOL_EXECUTION and label == 'expected_test_failure':
-        if next_tool in ('edit', 'write') or (next_tool == 'bash' and (
-            has_verification_stage(next_args.get('command')) or is_workspace_shell_mutation(next_args.get('command'))
-        )):
+    provenance = semantic_facts.proposal_provenance or {}
+    if (progress.phase is ap.Phase.TOOL_EXECUTION and provenance.get('label') == 'expected_test_failure'
+            and semantic_facts.next_action_name == 'bash'):
+        original = (provenance.get('extra') or {}).get('authority_command')
+        command = semantic_facts.arguments.get('command')
+        if _mutating_git_command(command):
             return ap.Extent.STOP
+        if isinstance(original, str) and isinstance(command, str):
+            if original.strip() == command.strip():
+                return ap.Extent.STOP
+            pending, proposed = _command(original), _command(command)
+            if pending and proposed and any(check in pending.checks for check in proposed.checks):
+                return ap.Extent.STOP
 
     if completed and should_stop_degraded(completed, semantic_facts.next_action)[0]:
         return ap.Extent.STOP

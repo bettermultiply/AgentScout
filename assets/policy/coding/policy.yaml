@@ -66,13 +66,11 @@ rules:
         model: deepseek/deepseek-flash
         thinking: "low"
         candidate_guidance: >-
-          Find the root cause and apply a minimal fix in this isolated sandbox. Run the relevant
-          existing test file directly with the project's test runner first, never the full suite or
-          an external scratch project. If unrelated failures interfere, narrow with -k or use a
-          tiny inline python -c check using assert (so it exits non-zero before the edit and 0
-          after). Use the inline check also when no existing test covers the bug; do not polish
-          new tests. Never run git stash. If the diff was not already printed, run git diff alone.
-          Stop immediately after verifying the fix and capturing the diff, without a prose summary.
+          Find the root cause and try a minimal fix in this isolated sandbox. Run a focused,
+          fresh check after the edit: avoid cache-based test selection and cached results. Use
+          the relevant existing test file, or run the same small failing repro before and after
+          the edit. Keep the test exit status observable; do not hide errors behind filters or
+          a later command. If needed, run git diff separately. Stop without a prose summary.
     extent: {function: sandbox_trial_extent, max_steps: 22, action_io_scope: since_chance}
     effect: sandbox_trial_effect
     match:
@@ -95,14 +93,17 @@ rules:
         thinking: "low"
         provenance: {label: model_explore}
         candidate_guidance: >-
-          Focus on targeted read-only inspection of the most relevant unread source and test files.
-          Do not edit files; gather concise, high-signal context for the main agent.
+          Choose the smallest coherent set of unread definitions, nearby callers or tests needed
+          to clarify the task. Read contiguous sections with enough context to understand them;
+          avoid tiny fragments and whole large files. Do not edit or write a summary; stop once
+          the completed tool results give enough context.
     extent:
       function: model_explore_extent
       max_steps: 4
     effect: model_explore_effect
     match:
       function: model_explore_match
+      action_io_scope: since_chance
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         max_batch_chars: 8000
@@ -145,8 +146,10 @@ rules:
           model: deepseek/deepseek-flash
           thinking: "low"
           guidance: >-
-            The command failed. Do not rerun it.
-            Inspect the source code you think may have caused the test failure.
+            The command may have failed; its actual result is not yet known. Do not repeat the
+            verification already running on the main branch. Inspect the likely cause. If useful,
+            try a minimal change in this isolated copy and use a different focused check or small
+            reproduction. Only pre-edit tool observations can be shared; do not write a summary.
     extent:
       function: verification_extent
       max_steps: 12
