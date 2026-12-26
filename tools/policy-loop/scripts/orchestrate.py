@@ -107,34 +107,141 @@ def _parse_json(text):
     raise ValueError('no JSON object in agent output')
 
 
-def _agent_object(raw):
-    """Unwrap the JSON envelope used by agy/pi while preserving structured fields."""
-    try:
-        obj = _parse_json(raw)
-    except ValueError:
-        return {'text': raw.strip()}
-    for _ in range(4):
-        if isinstance(obj, dict):
-            if any(key in obj for key in ('decision', 'direction', 'status')):
-                return obj
-            text = next((obj[key] for key in ('result', 'response', 'text', 'content', 'message')
-                         if isinstance(obj.get(key), str)), None)
-            if text is not None:
-                try:
-                    obj = _parse_json(text)
-                    continue
-                except ValueError:
-                    return {'text': text}
-            return obj
-        if isinstance(obj, list):
-            candidates = [item for item in obj if isinstance(item, dict)
-                          and any(key in item for key in ('decision', 'direction', 'status'))]
-            if candidates:
-                return candidates[-1]
-            obj = obj[-1] if obj else {}
+def _content_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                if isinstance(block.get('text'), str):
+                    parts.append(block['text'])
+                elif block.get('content') is not None:
+                    nested = _content_text(block['content'])
+                    if nested:
+                        parts.append(nested)
+        return ''.join(parts) if parts else None
+    if isinstance(content, dict):
+        if isinstance(content.get('text'), str):
+            return content['text']
+        if content.get('content') is not None:
+            return _content_text(content['content'])
+    return None
+
+
+def _assistant_text(obj):
+    messages = obj.get('messages') if isinstance(obj, dict) else None
+    if not isinstance(messages, list):
+        return None
+    for message in reversed(messages):
+        if not isinstance(message, dict):
             continue
+        role = message.get('role')
+        if role is not None and role != 'assistant':
+            continue
+        text = _content_text(message.get('content'))
+        if text is None and isinstance(message.get('text'), str):
+            text = message['text']
+        if text is not None:
+            return text
+    return None
+
+
+def _extract_agent_payload(obj, depth=0):
+    if depth > 8:
         return {'text': str(obj)}
-    return obj if isinstance(obj, dict) else {'text': str(obj)}
+    if isinstance(obj, str):
+        try:
+            parsed = _parse_json(obj)
+        except ValueError:
+            return {'text': obj.strip()}
+        return _extract_agent_payload(parsed, depth + 1)
+    if isinstance(obj, list):
+        results = [_extract_agent_payload(item, depth + 1) for item in reversed(obj)]
+        for result in results:
+            if isinstance(result, dict) and ('decision' in result or 'direction' in result):
+                return result
+        for result in results:
+            if isinstance(result, dict) and (result.get('text') or result.get('status')
+                                              or result.get('summary')):
+                return result
+        return results[0] if results and isinstance(results[0], dict) else {}
+    if not isinstance(obj, dict):
+        return {'text': str(obj)}
+    if 'decision' in obj or 'direction' in obj:
+        return obj
+    assistant = _assistant_text(obj)
+    if assistant is not None:
+        try:
+            parsed = _parse_json(assistant)
+        except ValueError:
+            return {'text': assistant.strip()}
+        result = _extract_agent_payload(parsed, depth + 1)
+        if result:
+            return result
+    for key in ('result', 'response', 'text', 'content', 'message'):
+        if key not in obj:
+            continue
+        value = obj[key]
+        if isinstance(value, str):
+            try:
+                parsed = _parse_json(value)
+            except ValueError:
+                return {'text': value.strip()}
+            result = _extract_agent_payload(parsed, depth + 1)
+            if result:
+                return result
+        elif isinstance(value, (dict, list)):
+            if key == 'content':
+                text = _content_text(value)
+                if text is not None:
+                    try:
+                        parsed = _parse_json(text)
+                    except ValueError:
+                        return {'text': text.strip()}
+                    result = _extract_agent_payload(parsed, depth + 1)
+                    if result:
+                        return result
+            result = _extract_agent_payload(value, depth + 1)
+            if result:
+                return result
+    return obj
+
+
+def _agent_object(raw):
+    """Unwrap agy JSON envelopes and pi NDJSON event streams."""
+    stripped = raw.strip()
+    objects = []
+    try:
+        whole = json.loads(stripped)
+        objects = whole if isinstance(whole, list) else [whole]
+    except ValueError:
+        for line in stripped.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                objects.append(json.loads(line))
+            except ValueError:
+                continue
+    if not objects:
+        try:
+            objects = [_parse_json(stripped)]
+        except ValueError:
+            return {'text': stripped}
+    extracted = []
+    for obj in reversed(objects):
+        result = _extract_agent_payload(obj)
+        if isinstance(result, dict) and ('decision' in result or 'direction' in result):
+            return result
+        extracted.append(result)
+    for result in extracted:
+        if isinstance(result, dict) and (result.get('text') or result.get('status')
+                                          or result.get('summary')):
+            return result
+    return extracted[0] if extracted and isinstance(extracted[0], dict) else {'text': stripped}
 
 
 def _invoke_agent(role, prompt, cfg, cwd):
@@ -183,6 +290,7 @@ def _planner_prompt(state, standards, diagnosis, args, cursor):
 def _implementer_prompt(direction, proposal, diagnosis, args, retry=0, failure=None):
     text = (
         'You are the policy-loop implementer. Modify the repository directly to implement this round.\n'
+        'Do NOT invoke any subagents or delegated tasks.\n'
         'Stay inside the allowed boundary: you may edit tools/policy-loop/, assets/policy/ and policy_lib/; '
         'do not edit src/ or instrumentation/ unless mechanism edits were explicitly allowed.\n'
         'If you change tools/policy-loop/, its unit tests must pass. '
@@ -633,21 +741,52 @@ def _live_run(info, instance):
     return result
 
 
-def _budget_stop(cursor, spent, max_spend):
+def _budget_stop(cursor, round_spent, total_spent, max_spend):
     remaining = cursor.get('budget_remaining')
-    if remaining is not None and remaining <= 0:
+    if remaining is not None and remaining - round_spent <= 0:
         return 'budget_exhausted'
-    if max_spend is not None and spent >= max_spend:
+    if max_spend is not None and total_spent >= max_spend:
         return 'max_spend_exceeded'
     return None
 
 
-def _breaker_trip(tracker, run, focus, cfg):
+def _live_log_text(run):
+    parts = []
+    paths = []
+    for key in ('output', 'output_dir'):
+        base = run.get(key)
+        if base:
+            base = Path(base)
+            paths.extend(base / name for name in (
+                'events.jsonl', 'live-stderr.log', 'acceptance.log', 'control.log', 'ascout.log', 'agent.log'))
+    run_dir = run.get('run_dir')
+    if run_dir:
+        base = Path(run_dir)
+        paths.extend(base / name for name in ('events.jsonl', 'live-stderr.log', 'acceptance.log'))
+    seen = set()
+    for path in paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        if path.is_file():
+            try:
+                parts.append(path.read_text(errors='replace'))
+            except OSError:
+                pass
+    return '\n'.join(parts)
+
+
+def _breaker_trip(tracker, run, focus, cfg, timeout_limit=None):
     error = ' '.join(str(value) for value in (run.get('error'),) if value)
-    env_error = any(pattern in error.lower() for pattern in ENV_ERROR_PATTERNS)
+    status = str(run.get('status') or '').lower()
+    haystack = (error + '\n' + _live_log_text(run)).lower()
+    env_error = any(pattern in haystack for pattern in ENV_ERROR_PATTERNS)
     startup = bool(re.search(r'startup|HTTP (?:402|503)|failed before readiness|control plane exited',
                              error, re.I))
-    timeout = bool(re.search(r'timeout|timed out', error, re.I))
+    wall = run.get('wall_seconds')
+    timeout = (bool(re.search(r'timeout|timed out', error, re.I))
+               or 'timeout' in status or 'timed_out' in status or 'timed out' in status
+               or (timeout_limit is not None and isinstance(wall, (int, float)) and wall >= timeout_limit))
     tracker['completed'] += 1
     tracker['passed'] += int(bool(run.get('passed')))
     if env_error or startup:
@@ -672,13 +811,56 @@ def _breaker_trip(tracker, run, focus, cfg):
     return None
 
 
-def _expected_gain(runs, focus):
+def _baseline_context(state, standards, runs):
+    index = corpus.load(state / 'corpus.json') or {}
+    baseline_policy = standards['live']['baseline_policy']
+    baseline_rows = [r for r in index.get('runs', [])
+                     if r.get('live_benchmark') and r.get('policy') == baseline_policy]
+    speedups = []
+    base_passed = base_total = 0
     for run in runs:
-        timing = run.get('timing') or {}
-        saved = (timing.get('saved_tool_seconds') or 0.0) + (timing.get('saved_model_seconds') or 0.0)
-        if saved > 0 or (run.get('tool_mask') or 0.0) > 0:
-            return True
-    return False
+        instance = run.get('instance')
+        wall = run.get('wall_seconds')
+        cohort = board.cohort_key(run)
+        refs = [r for r in baseline_rows if r.get('instance') == instance and board.cohort_key(r) == cohort]
+        if not refs:
+            refs = [r for r in baseline_rows if r.get('instance') == instance
+                    and (r.get('model'), r.get('driver'), r.get('thinking'))
+                    == (cohort[0], cohort[2], cohort[3])]
+        ref_walls = [r['wall_seconds'] for r in refs
+                     if isinstance(r.get('wall_seconds'), (int, float)) and r['wall_seconds'] > 0]
+        if ref_walls and isinstance(wall, (int, float)) and wall > 0:
+            speedups.append(median(ref_walls) / wall)
+        base_total += len(refs)
+        base_passed += sum(r.get('acceptance_exit') == 0 and r.get('status') == 'succeeded' for r in refs)
+    return speedups, (base_passed / base_total if base_total else None)
+
+
+def _expected_gain(runs, focus, state=None, standards=None):
+    tool_gain = any(((run.get('timing') or {}).get('saved_tool_seconds') or 0) > 0
+                    or (run.get('tool_mask') or 0) > 0 for run in runs)
+    if focus == 'tool':
+        return tool_gain
+    saved_model = any(((run.get('timing') or {}).get('saved_model_seconds') or 0) > 0 for run in runs)
+    speedups, baseline_pass = ([], None)
+    if state is not None and standards is not None:
+        speedups, baseline_pass = _baseline_context(state, standards, runs)
+    end_to_end = bool(speedups) and median(speedups) > 1.0
+    passed = [bool(run.get('passed')) for run in runs if 'passed' in run]
+    candidate_pass = sum(passed) / len(passed) if passed else None
+    pass_ok = True
+    if candidate_pass is not None:
+        pass_ok = candidate_pass >= baseline_pass if baseline_pass is not None else all(passed)
+    model_gain = (end_to_end or saved_model) and pass_ok
+    return model_gain if focus == 'model' else (tool_gain or model_gain)
+
+
+def _recover_verify_stage(state, outer):
+    if board.cursor(state)['stage'] == 'verify':
+        try:
+            board.advance(state, 'fail', outer=outer)
+        except ValueError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -721,10 +903,12 @@ def orchestrate(args, state, standards):
 
     for _ in range(args.max_rounds):
         c = board.cursor(state)
-        if args.max_spend is not None and spent >= args.max_spend:
+        round_spent = 0.0
+        guard = _budget_stop(c, round_spent, spent, args.max_spend)
+        if guard == 'max_spend_exceeded':
             return _handoff(state, 'stopped', 'max_spend_exceeded', rounds,
                             f"max spend {args.max_spend} reached before round {c['round'] + 1}")
-        if c.get('budget_remaining') is not None and c['budget_remaining'] <= 0:
+        if guard == 'budget_exhausted':
             return _handoff(state, 'stopped', 'budget_exhausted', rounds,
                             f"remaining budget is {c['budget_remaining']}; stopping before live")
         if c.get('consecutive_live_without_gain', 0) >= cfg['max_rounds_without_gain']:
@@ -762,6 +946,7 @@ def orchestrate(args, state, standards):
         try:
             implementation = _invoke_agent('implementer', prompt, cfg, corpus.ROOT)
         except (OSError, RuntimeError, ValueError) as exc:
+            _recover_verify_stage(state, outer)
             return _handoff(state, 'stopped', 'implementer_failed', rounds, str(exc),
                             folder=folder, diagnosis=diagnosis)
 
@@ -772,6 +957,7 @@ def orchestrate(args, state, standards):
             boundary = _boundary(args.allow_mechanism)
             if not boundary['allowed']:
                 detail = f"forbidden mechanism edits: {', '.join(boundary['forbidden'])}"
+                _recover_verify_stage(state, outer)
                 return _handoff(state, 'stopped', 'boundary_violation', rounds, detail,
                                 folder=folder, boundary=boundary)
             tests = _run_tests(corpus.ROOT, cfg)
@@ -779,6 +965,7 @@ def orchestrate(args, state, standards):
                 break
             if attempt >= cfg['max_fix_attempts']:
                 detail = f"local tests failed after {attempt} fix attempts: {tests['concise']}"
+                _recover_verify_stage(state, outer)
                 return _handoff(state, 'stopped', 'tests_failed', rounds, detail,
                                 folder=folder, tests=tests, boundary=boundary)
             attempt += 1
@@ -787,6 +974,7 @@ def orchestrate(args, state, standards):
             try:
                 implementation = _invoke_agent('implementer', retry_prompt, cfg, corpus.ROOT)
             except (OSError, RuntimeError, ValueError) as exc:
+                _recover_verify_stage(state, outer)
                 return _handoff(state, 'stopped', 'implementer_failed', rounds, str(exc),
                                 folder=folder, tests=tests)
 
@@ -796,13 +984,11 @@ def orchestrate(args, state, standards):
             qcode, qreport = loop_mod.do_verify(state, _verify_namespace(args, quick=True),
                                                 standards, c, folder, outer)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            _recover_verify_stage(state, outer)
             return _handoff(state, 'stopped', 'quick_verify_error', rounds, str(exc),
                             folder=folder, diagnosis=diagnosis)
         if qcode != 0:
-            try:
-                board.advance(state, 'fail', outer=outer)
-            except ValueError:
-                pass
+            _recover_verify_stage(state, outer)
             return _handoff(state, 'stopped', 'quick_verify_failed', rounds,
                             f"quick offline replay exited {qcode}", folder=folder,
                             verify=qreport, diagnosis=diagnosis)
@@ -813,6 +999,7 @@ def orchestrate(args, state, standards):
             rcode, rreport = loop_mod.do_verify(state, _verify_namespace(args, round_=True),
                                                 standards, c, folder, outer)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            _recover_verify_stage(state, outer)
             return _handoff(state, 'stopped', 'verify_error', rounds, str(exc),
                             folder=folder, diagnosis=diagnosis)
         if rcode != 0:
@@ -828,7 +1015,7 @@ def orchestrate(args, state, standards):
                             folder=folder, diagnosis=diagnosis,
                             round_result=_round_summary(c, dry_run=True, tests=tests['passed'],
                                                         attempts=attempt))
-        guard = _budget_stop(c, spent, args.max_spend)
+        guard = _budget_stop(c, round_spent, spent, args.max_spend)
         if guard:
             return _handoff(state, 'stopped', guard, rounds,
                             f"refusing to start live runs: {guard}", folder=folder,
@@ -840,7 +1027,7 @@ def orchestrate(args, state, standards):
         trip = None
         trip_run = None
         for instance in standards['matrix']:
-            guard = _budget_stop(board.cursor(state), spent, args.max_spend)
+            guard = _budget_stop(board.cursor(state), round_spent, spent, args.max_spend)
             if guard:
                 trip, trip_run = guard, None
                 break
@@ -849,8 +1036,11 @@ def orchestrate(args, state, standards):
             results.append(run)
             if run.get('run_id'):
                 run_ids.append(run['run_id'])
-            spent += float(run.get('cost') or 0.0)
-            reason = _breaker_trip(tracker, run, args.focus, cfg['circuit_breaker'])
+            cost = float(run.get('cost') or 0.0)
+            spent += cost
+            round_spent += cost
+            reason = _breaker_trip(tracker, run, args.focus, cfg['circuit_breaker'],
+                                   timeout_limit=args.timeout)
             if reason:
                 trip, trip_run = reason, run
                 break
@@ -879,7 +1069,7 @@ def orchestrate(args, state, standards):
                             'live stage produced no run IDs to record', folder=folder,
                             diagnosis=diagnosis, live_runs=results)
 
-        gain = _expected_gain(results, args.focus)
+        gain = _expected_gain(results, args.focus, state=state, standards=standards)
         from argparse import Namespace
         loop_mod.do_record_stop(state, Namespace(
             decision='continue', reason=f'orchestrated {args.focus} round',

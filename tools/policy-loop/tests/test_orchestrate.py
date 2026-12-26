@@ -172,6 +172,9 @@ class OrchestrateTest(unittest.TestCase):
                 path = pathlib.Path('assets/policy/coding/note.txt')
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(f'still broken {count}')
+            elif mode == 'fail':
+                print('mock implementer failed', file=sys.stderr)
+                sys.exit(3)
             print(json.dumps({'status': 'done', 'summary': f'mock implementation {count}'}))
         ''')
         self.test_cmd = write_script(self.root, 'tests.py', '''
@@ -249,6 +252,93 @@ class OrchestrateTest(unittest.TestCase):
         for name in ('01-time.json', '02-deviation.json', '03-efficiency.json', '04-debt.json',
                      '05-agents.json'):
             self.assertTrue((self.state / 'reviews' / name).is_file(), name)
+
+    def test_agent_object_unwraps_pi_ndjson_and_status_envelopes(self):
+        pi_stream = '\n'.join([
+            json.dumps({'type': 'message_update', 'delta': 'ignored'}),
+            json.dumps({'type': 'agent_end', 'messages': [
+                {'role': 'user', 'content': [{'type': 'text', 'text': 'ignore me'}]},
+                {'role': 'assistant', 'content': [
+                    {'type': 'text', 'text': '{"decision":"need_human",'},
+                    {'type': 'text', 'text': '"reason":"pi envelope"}'},
+                ]},
+            ]}),
+        ])
+        parsed = orchestrate._agent_object(pi_stream)
+        self.assertEqual((parsed['decision'], parsed['reason']), ('need_human', 'pi envelope'))
+        cases = [
+            {'status': 'ok', 'result': json.dumps({'decision': 'stop', 'reason': 'wrapped string'})},
+            {'status': 'ok', 'response': {'decision': 'stop', 'reason': 'nested object'}},
+            {'status': 'ok', 'content': [{'type': 'text',
+                                         'text': json.dumps({'decision': 'need_human', 'reason': 'blocks'})}]},
+        ]
+        for envelope in cases:
+            with self.subTest(envelope=envelope):
+                parsed = orchestrate._agent_object(json.dumps(envelope))
+                self.assertIn(parsed['decision'], ('stop', 'need_human'))
+                self.assertNotEqual(parsed['decision'], 'continue')
+
+    def test_budget_guard_stops_mid_round_before_next_workload(self):
+        live_calls = []
+        fake_live = fake_live_factory(self.root, self.bench, self.experiments, live_calls, cost=0.6)
+        cursor = board.cursor(self.state)
+        cursor['budget_remaining'] = 1.0
+        corpus.dump(self.state / 'cursor.json', cursor)
+        with patch.object(verify, 'verify', side_effect=[
+                (0, dict(exit_code=0, duration_seconds=0.01)),
+                (0, dict(exit_code=0, duration_seconds=0.02)),
+            ]), patch.object(orchestrate, 'run_live_instance', side_effect=fake_live):
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all')
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']), ('stopped', 'budget_exhausted'))
+        self.assertEqual(live_calls, STANDARDS['matrix'][:2])
+        cursor = corpus.load(self.state / 'cursor.json')
+        actual = corpus.load(board.round_dir(self.state, cursor) / 'actual.json')
+        self.assertEqual((actual['decision'], actual['expected_gain']), ('early_stop', False))
+        self.assertEqual(len(actual['run_ids']), 2)
+
+    def test_breaker_checks_local_logs_status_and_wall_timeout(self):
+        cb = orchestrate._cfg(STANDARDS)['circuit_breaker']
+        for filename in ('events.jsonl', 'live-stderr.log', 'acceptance.log'):
+            with self.subTest(filename=filename):
+                with tempfile.TemporaryDirectory() as temp:
+                    output = Path(temp)
+                    (output / filename).write_text('fatal: repository is not owned by the current user\n')
+                    run = dict(output=str(output), error='', status='succeeded', passed=True,
+                               wall_seconds=1, timing={})
+                    tracker = dict(completed=0, passed=0, timeouts=0, consecutive_unmasked=0,
+                                   unmasked_cost=0.0)
+                    self.assertEqual(
+                        orchestrate._breaker_trip(tracker, run, 'all', cb, timeout_limit=900),
+                        'startup_or_environment_error')
+        for run, timeout_limit in (
+            (dict(status='timed_out', passed=False, error='', wall_seconds=1, timing={}), 900),
+            (dict(status='succeeded', passed=True, error='', wall_seconds=900, timing={}), 900),
+        ):
+            with self.subTest(run=run):
+                tracker = dict(completed=0, passed=0, timeouts=0, consecutive_unmasked=0,
+                               unmasked_cost=0.0)
+                self.assertEqual(orchestrate._breaker_trip(tracker, run, 'all', cb, timeout_limit=timeout_limit),
+                                 'timeout_redline')
+
+    def test_expected_gain_differentiates_tool_and_model_focus(self):
+        instance = STANDARDS['matrix'][0]
+        base = dict(instance=instance, model='mock', environment='mock', driver='mock', thinking='high',
+                    wall_seconds=100, status='succeeded', acceptance_exit=0, live_benchmark=True,
+                    policy='serial-baseline')
+        corpus.dump(self.state / 'corpus.json', dict(version=2, runs=[base], overview=dict(errors=[])))
+        tool_only = dict(instance=instance, model='mock', environment='mock', driver='mock', thinking='high',
+                         wall_seconds=100, passed=True, timing=dict(saved_tool_seconds=0.4,
+                                                                    saved_model_seconds=0.0), tool_mask=0.3)
+        self.assertTrue(orchestrate._expected_gain([tool_only], 'tool', self.state, STANDARDS))
+        self.assertFalse(orchestrate._expected_gain([tool_only], 'model', self.state, STANDARDS))
+        model_saved = dict(tool_only, timing=dict(saved_tool_seconds=0.0, saved_model_seconds=0.2), tool_mask=0)
+        self.assertTrue(orchestrate._expected_gain([model_saved], 'model', self.state, STANDARDS))
+        failed_model = dict(model_saved, passed=False)
+        self.assertFalse(orchestrate._expected_gain([failed_model], 'model', self.state, STANDARDS))
+        faster = dict(model_saved, wall_seconds=50, timing=dict(saved_tool_seconds=0.0, saved_model_seconds=0.0),
+                      tool_mask=0, passed=True)
+        self.assertTrue(orchestrate._expected_gain([faster], 'model', self.state, STANDARDS))
 
     def test_diagnose_splits_lossless_tool_and_lossy_model_accounts(self):
         run_dir = self.root / 'candidate-events'
@@ -379,6 +469,7 @@ class OrchestrateTest(unittest.TestCase):
         live.assert_not_called()
         self.assertIn('mock failure detail', result['summary'])
         self.assertEqual(corpus.load(self.state / 'orchestrator.json')['reason'], 'tests_failed')
+        self.assertEqual(board.cursor(self.state)['stage'], 'propose')
         folder = board.round_dir(self.state, board.cursor(self.state))
         self.assertTrue((folder / 'orchestration.json').is_file())
 
@@ -389,6 +480,7 @@ class OrchestrateTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual((result['status'], result['reason']), ('stopped', 'boundary_violation'))
         self.assertIn('src/bad.py', result['summary'])
+        self.assertEqual(board.cursor(self.state)['stage'], 'propose')
         self.assertFalse(self.test_log.exists())
         replay.assert_not_called()
         live.assert_not_called()
@@ -447,12 +539,41 @@ class OrchestrateTest(unittest.TestCase):
         self.assertEqual({row['run_id'] for row in index['runs']},
                          {f'run-{instance}' for instance in STANDARDS['matrix'][:2]})
 
+    def test_pre_verify_failure_cursor_resumes_and_prompt_forbids_subagents(self):
+        with patch.object(verify, 'verify') as replay, patch.object(orchestrate, 'run_live_instance') as live:
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1',
+                                        env=self.base_env(MOCK_IMPL_MODE='fail'))
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']), ('stopped', 'implementer_failed'))
+        self.assertEqual(board.cursor(self.state)['stage'], 'propose')
+        replay.assert_not_called()
+        live.assert_not_called()
+        live_calls = []
+        fake_live = fake_live_factory(self.root, self.bench, self.experiments, live_calls)
+        with patch.object(verify, 'verify', side_effect=[
+                (0, dict(exit_code=0, duration_seconds=0.01)),
+                (0, dict(exit_code=0, duration_seconds=0.02)),
+            ]), patch.object(orchestrate, 'run_live_instance', side_effect=fake_live):
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all',
+                                        env=self.base_env(MOCK_IMPL_MODE='policy'))
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(result['rounds'][0]['round'], 2)
+        implementers = [call for call in self.calls() if call['role'] == 'implementer']
+        self.assertTrue(any('Do NOT invoke any subagents or delegated tasks.' in call['prompt']
+                            for call in implementers))
+
     def test_planner_stop_or_need_human_hands_off_cleanly(self):
-        for decision in ('stop', 'need_human'):
-            with self.subTest(decision=decision):
+        cases = [
+            ('stop', json.dumps({'decision': 'stop', 'reason': 'human review requested'})),
+            ('need_human', json.dumps({'decision': 'need_human', 'reason': 'human review requested'})),
+            ('stop', json.dumps({'status': 'ok', 'result': json.dumps(
+                {'decision': 'stop', 'reason': 'human review requested'})})),
+        ]
+        for decision, response in cases:
+            with self.subTest(decision=decision, response=response):
                 self.reset()
-                env = self.base_env(MOCK_PLANNER_RESPONSE=json.dumps(
-                    {'decision': decision, 'reason': 'human review requested'}))
+                env = self.base_env(MOCK_PLANNER_RESPONSE=response)
                 with patch.object(verify, 'verify') as replay, patch.object(orchestrate, 'run_live_instance') as live:
                     code, result = self.run_cli('orchestrate', '--max-rounds', '1', env=env)
                 self.assertEqual(code, 0)
