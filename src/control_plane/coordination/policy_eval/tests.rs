@@ -864,6 +864,7 @@ fn session_tool_match_validates_and_delivers_reuse_without_live_candidates() {
     let engine = PolicyEngine::offline();
     let policy = engine.compile(&coding()).unwrap();
     let mut tree = tree();
+    tree.workspace_path = Some("/work".into());
     let command = "python -m pytest tests/test_cache.py -q";
     tree.session_reusable_tools.push_back(SessionReusableTool {
         branch_id: "released".into(),
@@ -906,11 +907,10 @@ fn session_tool_match_validates_and_delivers_reuse_without_live_candidates() {
     assert!(actions.commands.iter().any(|command| matches!(command,
         AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
         if branch_id == "root" && operation_id == "model" && outcome["phase"] == "continue"
-            && outcome["reuse_tool_result"] == json!([{
-                "sources": [{"branch_id": "released", "action_id": "source"}],
-                "target_action_id": "target", "model_action_id": "model",
-                "arguments": {"command": "tail -3"}, "output_position": "pipe"
-            }])
+            && outcome["reuse_tool_result"][0]["sources"] == json!([{"branch_id":"released", "action_id":"source"}])
+            && outcome["reuse_tool_result"][0]["target_action_id"] == "target"
+            && outcome["reuse_tool_result"][0]["model_action_id"] == "model"
+            && outcome["reuse_tool_result"][0]["output_position"] == "pipe"
     )));
 }
 

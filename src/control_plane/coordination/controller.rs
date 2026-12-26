@@ -2355,6 +2355,7 @@ fn session_tool_facts(tree: &SpeculativeTree) -> Value {
     Value::Array(tree.session_reusable_tools.iter().map(|tool| {
         json!({"branch_id": tool.branch_id, "action_id": tool.action_id,
             "tool_name": tool.tool_name, "arguments": tool.arguments,
+            "status": if tool.is_error { ActionStatus::Failed } else { ActionStatus::Succeeded },
             "exit_code": tool.exit_code, "is_error": tool.is_error,
             "output_text": tool.output_text,
             "result": {"exit_code": tool.exit_code, "truncated": tool.truncated},
