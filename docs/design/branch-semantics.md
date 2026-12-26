@@ -104,7 +104,7 @@ $$U = (W_1@C_2 \setminus W_1^{\text{yield}}) \cup (W_1^{\text{post-}C_2} \cap W_
 - 后续新鲜度与部分接受校验（`match` / `dispose`）统一将 $W_A[t_0, t_2] \cup U_{\text{pub}} \cup U_{\text{eph}}$ 作为有效写集，要求动作读集与其不相交（$R_k \cap (W_A[t_0, t_2] \cup U_{\text{pub}} \cup U_{\text{eph}}) = \varnothing$，或经 `ComparePaths` 确认内容一致），防止后代复用曾读取退休父分支未移交临时产物的动作，且无需在过继时刻要求差集为空；
 - 全量接受（`Promote`）：当 $U_{\text{pub}} \neq \varnothing$（或祖先写追踪截断）时，因持久化挂载底层与权威存在未物化差异，控制面禁止 `Promote`，仅允许部分接受（`Yield` / `Salvage`）；当 $U_{\text{pub}} = \varnothing$ 且 $U_{\text{eph}} \neq \varnothing$ 时，当且仅当候选累计读集未截断且与 $U_{\text{eph}}$ 不相交（$R_{B_2} \cap U_{\text{eph}} = \varnothing$）才允许 `Promote`。若前提被证伪，则拒绝过继并按子树清理。
 
-无需创建新 Chance：若原父级仍是权威，后台候选没有未决祖先假设，权威模型产出工具调用且尚未执行时，Policy 可通过 `Yield` 或 `Salvage` 复用候选已完成的工具结果。`Yield` 保留候选，后续轮次仍可选择尚未交付的结果；同一源动作不能再次复用，同一目标调用只能接受一次结果。
+无需创建新 Chance：若原父级仍是权威，后台候选没有未决祖先假设，权威模型产出工具调用且尚未执行时，Policy 可通过 `Yield` 或 `Salvage` 复用候选已完成的工具结果。`Yield` 保留候选，后续轮次仍可选择尚未交付的结果；同一目标调用只能接受一条复用映射，但这条映射可聚合当前候选和同父级就绪候选的多个工具结果。跨分支只移交缓存，不从来源分支物化文件；控制面保留来源缓存至 Pi 确认已把数据移交给权威会话，之后按正常生命周期回收。
 
 当父 Proposal 被确认而其后代仍携带其他未决 Proposal 时，父分支结束投机身份成为权威路径；后代保持原有 identity、执行承载与进展，仅在 Speculative Tree 中重挂到该权威延续之下继续运行，无需迁移或重放执行状态。父 Proposal 被否定时，后代无法重挂，直接进入取消与清理；后代部分成果仅在父分支进入 `Salvage` 时随父分支移交。
 

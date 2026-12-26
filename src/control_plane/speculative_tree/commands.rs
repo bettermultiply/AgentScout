@@ -216,7 +216,7 @@ impl SpeculativeTree {
 
     pub(crate) fn retry_cleanup(&mut self) -> io::Result<Vec<AgentCommand>> {
         let failed: Vec<_> = self.branches.values()
-            .filter(|branch| branch.cleanup_state == CleanupState::Failed)
+            .filter(|branch| branch.cleanup_state == CleanupState::Failed && !self.tool_source_pinned(&branch.branch_id))
             .map(|branch| (branch.branch_id.clone(), branch.execution_state.agent))
             .collect();
         let mut commands = Vec::new();
@@ -333,6 +333,9 @@ impl SpeculativeTree {
 
     pub fn begin_cleanup(&mut self, branch_id: &str) -> io::Result<AgentCommand> {
         self.branch(branch_id)?;
+        if self.tool_source_pinned(branch_id) {
+            return Err(invalid_input("tool reuse source is still reserved for Authority handoff"));
+        }
         let command = self.make_cleanup_command(branch_id)?;
         self.change_status(
             branch_id,

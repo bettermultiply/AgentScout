@@ -1004,6 +1004,7 @@ impl SpeculativeTree {
                 self.pending_acceptance = Some(PendingAcceptance {
                     branch_id: branch.into(),
                     interrupted: false,
+                    reuse_source_branches: BTreeSet::new(),
                     stage: AcceptanceStage::ResumingTarget { parent_branch_id: authority_branch_id },
                 });
             } else {
@@ -1125,8 +1126,13 @@ impl SpeculativeTree {
                     pending.claimed_targets.extend(reuse.iter().filter(|mapping| mapping.model_action_id.as_deref() == Some(&pending.model_action_id))
                         .map(|mapping| mapping.target_action_id.clone()));
                 }
+                // Pi has copied the results into the Authority cache before acknowledging Promote.
+                for (source, action) in reuse.iter().flat_map(|mapping| mapping.source_ids(branch_id)) {
+                    if source != branch_id || yielded.is_some() {
+                        self.branch_mut(source)?.reused_source_actions.insert(action.to_owned());
+                    }
+                }
                 if let Some(delivered) = yielded {
-                    self.branch_mut(branch_id)?.reused_source_actions.extend(reuse.into_iter().map(|mapping| mapping.source_action_id));
                     self.change_status(branch_id, previous_status, "Candidate continues after Yield")?;
                     let chance_id = self.branch(branch_id)?.chance_id.clone().unwrap();
                     let mut actions = ControlActions::default();
@@ -1572,6 +1578,84 @@ mod delivery_tests {
         assert_eq!(record["validation_id"], 17);
     }
 
+    fn reuse_tree() -> (SpeculativeTree, String, String) {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        let selected = candidate(&mut tree, "old-model");
+        let donor = candidate(&mut tree, "older-model");
+        for (branch, actions) in [(&selected, &["a", "b"][..]), (&donor, &["a"][..])] {
+            let record = tree.branch_mut(branch).unwrap();
+            record.status = BranchStatus::Finished;
+            record.execution_state.agent = AgentExecutionState::Stopped;
+            record.yielded = true;
+            for &id in actions {
+                record.action_facts.insert(id.into(), ActionFinishedFact {
+                    action_id: id.into(), action_kind: ActionKind::ToolExecution,
+                    status: ActionStatus::Succeeded, timestamp_ms: 1, started_at_ms: None,
+                    result: Some(json!({"tool_name":"bash"})), evidence: None, tool_calls: None,
+                });
+            }
+        }
+        tree.pending_tool_reuse = Some(PendingToolReuse {
+            parent_branch_id: "authority".into(), model_action_id: "current".into(),
+            tool_calls: vec![json!({"id":"target", "name":"bash"})],
+            claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(), release_needed: false,
+        });
+        (tree, selected, donor)
+    }
+
+    #[test]
+    fn validates_legacy_local_and_cross_branch_reuse() {
+        let (mut tree, selected, donor) = reuse_tree();
+        let legacy = json!({"source_action_id":"a", "target_action_id":"target"});
+        let local = json!({"sources":[{"action_id":"a"},{"action_id":"b"}], "target_action_id":"target"});
+        let cross = json!({"sources":[{"action_id":"a"},{"branch_id":donor,"action_id":"a"}], "target_action_id":"target"});
+        let valid = |tree: &SpeculativeTree, raw: Value| {
+            let reuse = serde_json::from_value(raw).unwrap();
+            tree.valid_tool_reuse(tree.branch(&selected).unwrap(), &[reuse])
+        };
+        assert!(valid(&tree, legacy));
+        assert!(valid(&tree, local));
+        assert!(valid(&tree, cross.clone()));
+        assert_eq!(tree.sibling_tool_sources(tree.branch(&selected).unwrap()).next().unwrap().0, donor);
+        for sources in [json!([]), json!([{"action_id":"missing"}]),
+            json!([{"action_id":"a"},{"branch_id":selected,"action_id":"a"}]),
+            json!([{"branch_id":"other","action_id":"a"}])]
+        {
+            assert!(!valid(&tree, json!({"sources": sources, "target_action_id":"target"})));
+        }
+        let reuse: ToolReuse = serde_json::from_value(cross.clone()).unwrap();
+        assert!(!tree.valid_tool_reuse(tree.branch(&selected).unwrap(), &[reuse.clone(), reuse]));
+        tree.branch_mut(&donor).unwrap().action_facts.get_mut("a").unwrap().result = None;
+        assert!(!valid(&tree, cross));
+    }
+
+    #[test]
+    fn donor_cleanup_waits_for_authority_cache_handoff() {
+        let (mut tree, selected, donor) = reuse_tree();
+        let reuse: ToolReuse = serde_json::from_value(json!({
+            "sources":[{"branch_id":donor,"action_id":"a"}],
+            "model_action_id":"current", "target_action_id":"target"
+        })).unwrap();
+        tree.pending_acceptance = Some(PendingAcceptance {
+            branch_id: selected.clone(), interrupted: false, reuse_source_branches: BTreeSet::from([donor.clone()]),
+            stage: AcceptanceStage::Committing {
+                outcome: Acceptance::PartResults { results: vec![] }, kept_source_environment: false,
+                previous_status: BranchStatus::Finished, accepted: false, yielded: None, reuse: vec![reuse.clone()],
+                model_output: None, validation_id: 19,
+            },
+        });
+        let commands = tree.discard_candidate(&donor, DiscardedReason::NotSelected, "donor discarded").unwrap();
+        assert!(commands.is_empty());
+        assert!(tree.valid_tool_reuse(tree.branch(&selected).unwrap(), &[reuse]));
+        let caps = crate::protocol::contract::RuntimeCapabilities::default();
+        assert!(!tree.progress(&caps).unwrap().commands.iter().any(|cmd| cmd.branch_id() == donor));
+        tree.apply_command_result(&selected, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
+        assert!(tree.branch(&donor).unwrap().reused_source_actions.contains("a"));
+        assert!(tree.progress(&caps).unwrap().commands.iter().any(|cmd| matches!(cmd, AgentCommand::Cleanup { branch_id, .. } if branch_id == &donor)));
+    }
+
     #[test]
     fn mixed_salvage_records_model_command_after_agent_promote() {
         let mut tree = SpeculativeTree::new("agent".into());
@@ -1579,7 +1663,7 @@ mod delivery_tests {
         tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
         let source = candidate(&mut tree, "held-model-action");
         let output = json!({"kind":"text", "text":"answer"});
-        tree.pending_acceptance = Some(PendingAcceptance { branch_id: source.clone(), interrupted: false,
+        tree.pending_acceptance = Some(PendingAcceptance { branch_id: source.clone(), interrupted: false, reuse_source_branches: BTreeSet::new(),
             stage: AcceptanceStage::Committing {
                 outcome: Acceptance::PartResults { results: vec!["file-action".into()] }, kept_source_environment: false,
                 previous_status: BranchStatus::Finished, accepted: true, yielded: None, reuse: vec![],

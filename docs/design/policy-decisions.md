@@ -63,7 +63,7 @@ Policy Decision 是策略针对投机执行作出的九类可替换选择，定�
 3. **阶段三（控制面物理安全机械裁剪）**：按固定优先级（`Promote` > `Salvage(model_output)` > 带文件写或工具复用的 `Salvage`/`Yield` > 纯通知 `Salvage`/`Yield` > `Wait` > `Discard`，同级按规则声明序与分支代次决胜）兜底物理一致性：
    - **Single-Winner**：存在 `Promote` 赢家时，其余候选的 `Promote`/`Wait`/`model_output`/文件写/工具复用全部裁剪，仅保留与赢家写集无 WAW/RAW 冲突的显式 `files: []` 纯通知（于 `Promote` 生效后投递给新权威）。
    - **Single-Writer 与 WAW/RAW 剥离**：无 `Promote` 时至多一个分支写回文件，其余分支与该写集发生路径或目录列举 WAW/RAW 冲突的动作被精确剥离，无冲突纯通知保留。
-   - **`target_action_id` 唯一性**：同一父分支目标工具调用至多被一个源动作认领复用。
+   - **`target_action_id` 唯一性**：同一父分支目标工具调用至多接受一条复用映射；映射可引用一个或多个已完成的工具结果。
 
 五类处置意图：
 - **`Promote`**：全量合入增量环境并接管后续执行（可选附非空白 `notification`）；
