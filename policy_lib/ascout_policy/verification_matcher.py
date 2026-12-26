@@ -80,11 +80,15 @@ class AdapterRegistry:
         # Combining sources can reject evidence because repeated executions
         # differ in terminal timing or formatting. Preserve any plan available
         # from an individual usable source.
-        if plan is None and len(runs) > 1:
+        if len(runs) > 1:
+            # Select a single-source plan whenever one exists. This makes the
+            # multi-source path monotone: adding a source cannot invalidate a
+            # plan already available from an individual source.
             for run in runs:
-                plan = next((result for adapter in self.adapters
-                             if (result := adapter.match(run, command, workspace))), None)
-                if plan is not None:
+                single_plan = next((result for adapter in self.adapters
+                                    if (result := adapter.match(run, command, workspace))), None)
+                if single_plan is not None:
+                    plan = single_plan
                     break
         if plan is None:
             # Preserve the established command-level matcher as a conservative
