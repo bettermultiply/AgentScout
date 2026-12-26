@@ -31,3 +31,24 @@ def test_truncated_source_is_filtered_before_matching():
     plan = DEFAULT_REGISTRY.match((CachedRun(COMMAND, OUTPUT, 0, truncated=True), source), COMMAND, WORKSPACE)
     assert plan is not None
     assert plan.category == "exact"
+
+
+def test_multi_source_keeps_latest_when_output_timing_differs():
+    first = CachedRun(COMMAND, OUTPUT.replace("0.01s", "0.02s"), 0)
+    second = CachedRun(COMMAND, OUTPUT, 0)
+    assert DEFAULT_REGISTRY.match((first, second), COMMAND, WORKSPACE) is not None
+
+
+def test_harmless_pytest_options_are_ignored_for_matching():
+    source = CachedRun(
+        "pytest tests/test_sample.py -q -p no:warnings --capture=sys --tb=short -W ignore -ra",
+        OUTPUT,
+        0,
+    )
+    authority = "pytest tests/test_sample.py -q -p no:cacheprovider -s --capture=fd --tb=long --disable-warnings"
+    assert DEFAULT_REGISTRY.match(source, authority, WORKSPACE) is not None
+
+
+def test_unknown_pytest_option_remains_rejected():
+    source = CachedRun("pytest tests/test_sample.py --do-not-reuse", OUTPUT, 0)
+    assert DEFAULT_REGISTRY.match(source, COMMAND, WORKSPACE) is None

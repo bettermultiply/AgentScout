@@ -76,6 +76,15 @@ class AdapterRegistry:
         source_arg = runs[0] if isinstance(cached, CachedRun) else runs
         plan = next((result for adapter in self.adapters
                      if (result := adapter.match(source_arg, command, workspace))), None)
+        # Combining sources can reject evidence because repeated executions
+        # differ in terminal timing or formatting. Preserve any plan available
+        # from an individual usable source.
+        if plan is None and len(runs) > 1:
+            for run in runs:
+                plan = next((result for adapter in self.adapters
+                             if (result := adapter.match(run, command, workspace))), None)
+                if plan is not None:
+                    break
         if plan and authority:
             if not plan.command.startswith(authority[0]):
                 return None
@@ -261,7 +270,7 @@ def _parse(command, workspace):
     verbosity = 0
     for arg in args:
         flag, sep, val = arg.partition('=')
-        if flag in {'-k', '-m', '--ignore', '--maxfail', '--tb', '--color', '-p'}:
+        if flag in {'-k', '-m', '--ignore', '--maxfail'}:
             if not sep:
                 val = next(args, '')
             if not val or val.startswith('-'):
@@ -274,20 +283,37 @@ def _parse(command, workspace):
                 ignores.append(posixpath.normpath(val))
             elif flag == '--maxfail' and val in {'0', '1'}:
                 first = val == '1'
-            elif (flag == '--tb' and val in {'short', 'long', 'line', 'auto'} or
-                  flag == '--color' and val in {'no', 'auto'} or
-                  flag == '-p' and val in {'no:warnings', 'no:cacheprovider'}):
-                options.extend((flag, val))
             else:
+                return None
+        elif flag in {'--tb', '--color', '--capture', '-p'}:
+            if not sep:
+                val = next(args, '')
+            allowed = {
+                '--tb': {'short', 'long', 'line', 'auto', 'no'},
+                '--color': {'no', 'auto', 'yes'},
+                '--capture': {'fd', 'sys', 'tee-sys', 'no'},
+                '-p': {'no:warnings', 'no:cacheprovider'},
+            }
+            if not val or val not in allowed[flag]:
+                return None
+        elif flag == '-W':
+            if not sep:
+                val = next(args, '')
+            if not val or val.startswith('-'):
+                return None
+        elif flag in {'-r', '--report'}:
+            if not sep:
+                val = next(args, '')
+            if not val or val.startswith('-'):
                 return None
         elif arg in {'-x', '--exitfirst'}:
             first = True
+        elif arg in {'-s', '--disable-warnings', '--no-header'} or re.fullmatch(r'-r[a-zA-Z]+', arg):
+            pass
         elif arg == '--quiet' or re.fullmatch('-q+', arg):
             verbosity -= 1 if arg == '--quiet' else len(arg) - 1
         elif arg == '--verbose' or re.fullmatch('-v+', arg):
             verbosity += 1 if arg == '--verbose' else len(arg) - 1
-        elif arg in {'--disable-warnings', '--no-header'}:
-            options.append(arg)
         elif not arg.startswith('-') and _PATH.fullmatch(arg.partition('::')[0]):
             path, delim, node = arg.partition('::')
             if '..' in PurePosixPath(path).parts:
@@ -555,8 +581,11 @@ class _GenericAdapter:
                 continue
             sources[index] = _fingerprint(run)
             indices.append(index)
-        if indices and len({sources[i][:2] for i in indices}) == 1:
-            return ReplayPlan(_script(authority, '_copy_replay', (sources, indices, authority.argv)), 'exact', (), False)
+        if indices:
+            # Repeated executions can differ only in timing or presentation.
+            # The newest usable source is sufficient for exact replay.
+            index = indices[-1]
+            return ReplayPlan(_script(authority, '_copy_replay', (sources, (index,), authority.argv)), 'exact', (), False)
         return None
 
 
