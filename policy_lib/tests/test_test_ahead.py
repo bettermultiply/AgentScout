@@ -895,6 +895,26 @@ class TestAheadSalvageTest(unittest.TestCase):
 
 
 class TestAheadIntegrationRegression(unittest.TestCase):
+    def test_session_cache_matches_and_disposes_without_candidate_results(self):
+        for suffix in ('tail -3', 'grep -B2 -A12 passed'):
+            with self.subTest(suffix=suffix):
+                command = 'python -m pytest tests/test_cache.py -q'
+                source = dict(bash(command), branch_id='released', action_id='old',
+                              status='succeeded', exit_code=0, output_text='1 passed in 0.10s\n')
+                raw = {'tool_reuse_eligible': True, 'session_reusable_tools': [source]}
+                matched = policy.match(
+                    ap.CandidateFacts._from_raw({'tool_calls': [bash(f'{command} 2>&1 | {suffix}')]}),
+                    ap.AuthoritySuffix._from_raw({}), ap.CandidateFacts._from_raw(raw), [],
+                    ap.ActionFreshness._from_raw({}), '/ws', [], [])
+                disposition = policy.dispose([ap.DisposeCandidate._from_raw({
+                    'branch_id': 'current', 'is_finished': True, 'candidate': raw,
+                    'match': matched.to_dict(),
+                })]).by_branch['current']
+                reuse, = disposition.reuse_tool_result
+                self.assertEqual(reuse.sources, (ap.ToolReuseSource('old', 'released'),))
+                self.assertEqual(reuse.target_action_id, 'target')
+                self.assertTrue(reuse.arguments['command'].endswith(suffix))
+
     def test_running_prediction_waits_for_pytest_with_keyword_and_pipe(self):
         command = 'python -m pytest -v -p no:cacheprovider xarray/tests/test_merge.py'
         authority = ('cd /ws && python -m pytest xarray/tests/test_merge.py '

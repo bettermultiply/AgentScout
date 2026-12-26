@@ -491,8 +491,10 @@ impl SpeculativeTree {
             .then(|| fact.task_end_summary(branch.active_actions.get(&action_id)));
         branch.action_facts.insert(action_id.clone(), fact);
         let active = branch.active_actions.contains_key(&action_id);
-        self.update_session_tool_cache(&branch_id, &action_id);
-        self.invalidate_session_tool_cache(&branch_id, &action_id);
+        if active && action_kind == ActionKind::ToolExecution {
+            self.invalidate_session_tool_cache(&branch_id, &action_id);
+            self.update_session_tool_cache(&branch_id, &action_id);
+        }
         let arbitration_waiting = evidence.as_ref().and_then(|value| value["arbitration_waiting"].as_bool()) == Some(true);
         if let Some(summary) = authority_summary {
             let trace = self.task_end_trace.as_mut().unwrap();
@@ -1131,7 +1133,9 @@ impl SpeculativeTree {
                 // Pi has copied the results into the Authority cache before acknowledging Promote.
                 for (source, action) in reuse.iter().flat_map(|mapping| mapping.source_ids(branch_id)) {
                     if source != branch_id || yielded.is_some() {
-                        self.branch_mut(source)?.reused_source_actions.insert(action.to_owned());
+                        if let Some(source) = self.branches.get_mut(source) {
+                            source.reused_source_actions.insert(action.to_owned());
+                        }
                     }
                 }
                 if let Some(delivered) = yielded {
@@ -1656,6 +1660,76 @@ mod delivery_tests {
         tree.apply_command_result(&selected, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
         assert!(tree.branch(&donor).unwrap().reused_source_actions.contains("a"));
         assert!(tree.progress(&caps).unwrap().commands.iter().any(|cmd| matches!(cmd, AgentCommand::Cleanup { branch_id, .. } if branch_id == &donor)));
+    }
+
+    #[test]
+    fn no_live_candidate_releases_arbitration_immediately() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.pending_tool_reuse = Some(PendingToolReuse {
+            parent_branch_id: "authority".into(), model_action_id: "model".into(),
+            tool_calls: vec![json!({"id":"target","name":"bash"})],
+            claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(), release_needed: true,
+        });
+        let mut actions = ControlActions::default();
+        tree.flush_tool_reuse(&mut actions).unwrap();
+        assert!(actions.commands.iter().any(|command| matches!(command,
+            AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
+            if branch_id == "authority" && operation_id == "model" && outcome["phase"] == "continue")));
+    }
+
+    #[test]
+    fn session_cache_matches_after_source_release_and_releases_on_miss() {
+        let (mut tree, selected, donor) = reuse_tree();
+        tree.discard_candidate(&donor, DiscardedReason::NotSelected, "old turn").unwrap();
+        tree.apply_cleanup(&donor).unwrap();
+        tree.discard_candidate(&selected, DiscardedReason::NotSelected, "old turn").unwrap();
+        tree.apply_cleanup(&selected).unwrap();
+        assert!(tree.pending_candidates().is_empty());
+        tree.session_reusable_tools.push_back(SessionReusableTool {
+            branch_id: donor.clone(), action_id: "a".into(), tool_name: "bash".into(),
+            arguments: json!({"command":"grep"}), exit_code: Some(0), is_error: false,
+            output_text: "ok".into(), truncated: false,
+            action_reads: json!({"paths":["/work/a"],"truncated":false}),
+            read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(),
+        });
+        let pending = tree.pending_tool_reuse.as_mut().unwrap();
+        pending.release_needed = true;
+        for hit in [true, false] {
+            let mut tree = tree.clone();
+            let mut actions = ControlActions::default();
+            tree.flush_tool_reuse(&mut actions).unwrap();
+            let [(work, ControlOperation::SessionToolMatch(_, _))] = actions.operations.as_slice() else { panic!("expected session match") };
+            assert!(actions.commands.is_empty());
+            let mappings = if hit { json!([{"sources":[{"branch_id":donor,"action_id":"a"}], "target_action_id":"target"}]) } else { json!([]) };
+            let outcome = serde_json::from_value(json!({"verdict":"incompatible", "reusable_tools":mappings})).unwrap();
+            let actions = tree.complete_work(*work, Ok(ControlResult::Match(outcome))).unwrap();
+            assert!(tree.pending_tool_reuse.is_none());
+            assert!(actions.commands.iter().any(|command| matches!(command,
+                AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
+                if branch_id == "authority" && operation_id == "current" && outcome["phase"] == "continue"
+                    && outcome["reuse_tool_result"].as_array().unwrap().len() == usize::from(hit))));
+        }
+    }
+
+    #[test]
+    fn session_cache_evicts_intersecting_writes_but_keeps_disjoint_writes() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.session_reusable_tools.push_back(SessionReusableTool {
+            branch_id: "old".into(), action_id: "a".into(), tool_name: "bash".into(),
+            arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: "".into(),
+            truncated: false, action_reads: json!({}),
+            read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(),
+        });
+        tree.create_authority("authority", "").unwrap();
+        let mounts = [MountSpec { target: "/".into(), publish: true }];
+        let resolver = metrics::MountResolver::new(&mounts);
+        for (path, retained) in [("/work/b", true), ("/work/a", false)] {
+            tree.branch_mut("authority").unwrap().progress.action_writes.get_or_insert_with(Default::default)
+                .record(path, Some(&json!({"action_writes":{"paths":[path],"truncated":false}})), &resolver);
+            tree.invalidate_session_tool_cache("authority", path);
+            assert_eq!(!tree.session_reusable_tools.is_empty(), retained);
+        }
     }
 
     #[test]

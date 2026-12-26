@@ -22,6 +22,7 @@ import { realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {environmentTools} from './tools.ts';
 import { Interaction } from './interaction.ts';
+import { RetainedToolResults } from './retained-tool-results.ts';
 import { packReuseSources, reuseSourceIds, type ToolReuse } from './tool-reuse.ts';
 
 const root = process.env.ASCOUT_PI_ROOT;
@@ -226,10 +227,7 @@ function clearToolBranches(branch: string) {
     }
 }
 const reusedToolResults = new Map<string, {source?: ToolResultMessage; packed?: string; remainder?: ToolReuse; origin: object}>();
-const retainedToolResults = new Map<string, ToolResultMessage>();
-let retainedToolBytes = 0;
-const RETAINED_TOOL_LIMIT = 64;
-const RETAINED_TOOL_BYTES = 64 * 1024 * 1024;
+const retainedToolResults = new RetainedToolResults();
 let nextAction = 1;
 if (!socketPath) throw Error('usage: main.ts <socket> <agent> [--model provider/model] [--thinking level]');
 let modelPattern, modelsPath;
@@ -359,21 +357,7 @@ async function stopSession(branch) {
 function publishToolResult(resultKey: string, result: ToolResultMessage) {
     const checkpoint = checkpoints.get(resultKey);
     if (checkpoint) checkpoint.result = result;
-    const encoded = JSON.stringify(result);
-    const bytes = Buffer.byteLength(encoded);
-    if (bytes <= RETAINED_TOOL_BYTES) {
-        const previous = retainedToolResults.get(resultKey);
-        if (previous) retainedToolBytes -= Buffer.byteLength(JSON.stringify(previous));
-        retainedToolResults.set(resultKey, result);
-        retainedToolBytes += bytes;
-        while (retainedToolResults.size > RETAINED_TOOL_LIMIT || retainedToolBytes > RETAINED_TOOL_BYTES) {
-            const first = retainedToolResults.keys().next().value;
-            if (first === undefined) break;
-            const old = retainedToolResults.get(first);
-            retainedToolResults.delete(first);
-            if (old) retainedToolBytes -= Buffer.byteLength(JSON.stringify(old));
-        }
-    }
+    retainedToolResults.set(resultKey, result);
     return checkpoint;
 }
 function abortContinuation(branch?: string) {
@@ -877,7 +861,8 @@ function install(session,branch) {
         unregisterToolBranch(context.toolCall.id, branch, signal);
         simulatedTools.delete(resultKey);
         pendingForkTriggers.delete(resultKey);
-        const previous=reusedToolResults.get(resultKey)?.source ? undefined : await after?.(context,signal);
+        const reuse = reusedToolResults.get(resultKey);
+        const previous=reuse?.source ? undefined : await after?.(context,signal);
         const content=previous?.content??context.result.content,isError=previous?.isError??context.isError;
         const details=previous?.details??context.result.details;
         const result={role:'toolResult',toolCallId:context.toolCall.id,toolName:context.toolCall.name,content:structuredClone(content),details:structuredClone(details),isError,timestamp:Date.now()};
@@ -897,7 +882,7 @@ function install(session,branch) {
                 if (status !== 'cancelled' && checkpoint.toolAdmitted && !checkpoint.speculationSkipped) {
                     gate.block(branch, 'result_arbitration', context.toolCall.id, 'model');
                 }
-                await report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',status,result:actionResult,evidence:execution?.evidence,timestamp_ms:Date.now()});
+                await report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',status,result:actionResult,evidence:reuse ? {...execution?.evidence, reused_tool_result:true} : execution?.evidence,timestamp_ms:Date.now()});
             }
         }
         return previous;
@@ -939,7 +924,7 @@ function install(session,branch) {
                         && [...sessions.keys()].some(id => id !== authority && !cancelled.has(id));
                     const arbitration_waiting = Boolean((checkpoint?.model && !checkpoint.speculationSkipped)
                         || hasLiveCandidate
-                        || (retainedToolResults.size > 0 && tool_calls.some(call => call.name === 'bash')));
+                        || (branch === authority && retainedToolResults.size > 0 && tool_calls.some(call => call.name === 'bash')));
                     if (arbitration_waiting) gate.block(branch, 'result_arbitration', action.action_id);
                     const evidence = {tool_calls, arbitration_waiting, ...(action.reusedModelOutput ? {reused_model_output: true} : {})};
                     void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status,result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence,timestamp_ms:Date.now()});
@@ -1490,7 +1475,23 @@ async function handle(command) {
                     }
                 }
                 if (command.outcome?.phase === 'continue') {
-                    gate.release(branch, 'result_arbitration', command.operation_id);
+                    try {
+                        const runner = sessions.get(branch)?.extensionRunner;
+                        if (!runner?.hasHandlers('tool_call') && !runner?.hasHandlers('tool_result')) {
+                            for (const mapping of command.outcome.reuse_tool_result ?? []) {
+                                try {
+                                    const reuse = prepareReusedToolResult(branch, branch, mapping, command.command_id);
+                                    if (reuse.source || reuse.packed !== undefined) {
+                                        reusedToolResults.set(key(branch, mapping.target_action_id), reuse);
+                                    }
+                                } catch {
+                                    // Pi may have evicted the source independently. Run the original call.
+                                }
+                            }
+                        }
+                    } finally {
+                        gate.release(branch, 'result_arbitration', command.operation_id);
+                    }
                 }
             }
             return;

@@ -268,6 +268,9 @@ impl SpeculativeTree {
         self.transcripts.materialize(id);
         advance_version(&mut self.authority_version);
         let previous = self.authority_branch_id.replace(id.into());
+        if previous.is_some() && let Some((paths, truncated)) = self.branches[id].progress.write_summary() {
+            self.session_reusable_tools.retain(|tool| !tool.conflicts_with(&paths, truncated));
+        }
         let inherited_progress = previous
             .as_deref()
             .and_then(|old| self.branches.get(old))

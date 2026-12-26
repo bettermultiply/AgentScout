@@ -379,7 +379,8 @@ def _shell(command, workspace):
         # grep pattern and line-count options only, never file operands.
         args = tuple(shlex.split(' '.join(stage[1:])))
         if stage[0] == 'grep':
-            if not args or args[-1].startswith('-') or any(x not in {'-E', '-F', '-i', '-v', '-n', '-q', '-x'} for x in args[:-1]):
+            flags = r'-(?:[EFivnqx]|[ABC][0-9]+)'
+            if not args or args[-1].startswith('-') or any(not re.fullmatch(flags, x) for x in args[:-1]):
                 return None
         elif not (not args or re.fullmatch(r'-\d+', ' '.join(args)) or re.fullmatch(r'-n \d+', ' '.join(args))):
             return None

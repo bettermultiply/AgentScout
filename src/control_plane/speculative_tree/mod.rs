@@ -186,7 +186,7 @@ pub(crate) struct SessionReusableTool {
     pub action_id: String,
     pub tool_name: String,
     pub arguments: Value,
-    pub exit_code: i32,
+    pub exit_code: Option<i64>,
     pub is_error: bool,
     pub output_text: String,
     pub truncated: bool,
@@ -206,7 +206,7 @@ impl SessionReusableTool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct PendingToolReuse {
+pub(crate) struct PendingToolReuse {
     pub parent_branch_id: String,
     pub model_action_id: String,
     pub tool_calls: Vec<Value>,
@@ -740,8 +740,8 @@ pub struct SpeculativeTree {
     #[serde(default)]
     pending_model_admission: Option<(String, String, BeforeActionRequest)>,
     #[serde(default)]
-    pending_tool_reuse: Option<PendingToolReuse>,
-    #[serde(default)]
+    pub(crate) pending_tool_reuse: Option<PendingToolReuse>,
+    #[serde(skip)]
     pub(crate) session_reusable_tools: VecDeque<SessionReusableTool>,
     #[serde(default)]
     capability_revision: u64,

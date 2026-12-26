@@ -79,6 +79,7 @@ pub enum ControlOperation {
     Mark(ToolPending),
     ReleaseMark(String, String),
     Establish(Box<AgentCommand>),
+    SessionToolMatch(String, String),
     Match(String),
     Dispose(String, Vec<String>),
     SuspendAcceptance(String),
@@ -110,7 +111,7 @@ impl ControlOperation {
             Self::ReleaseMark(branch, _) => Some(branch),
             Self::Establish(command) => Some(command.branch_id()),
             Self::Dispose(_, entries) => (entries.len() == 1).then(|| entries[0].as_str()),
-            Self::Match(id) | Self::SuspendAcceptance(id) | Self::ResumeAcceptance(id)
+            Self::SessionToolMatch(id, _) | Self::Match(id) | Self::SuspendAcceptance(id) | Self::ResumeAcceptance(id)
             | Self::Promote(id, _) | Self::Cleanup(id) => {
                 Some(id)
             }
@@ -402,12 +403,24 @@ impl SpeculativeTree {
         }
     }
 
-    fn flush_tool_reuse(&mut self, actions: &mut ControlActions) -> io::Result<()> {
+    pub(crate) fn flush_tool_reuse(&mut self, actions: &mut ControlActions) -> io::Result<()> {
         let Some(pending) = &self.pending_tool_reuse else { return Ok(()) };
         let parent = &pending.parent_branch_id;
         let live = !self.is_stopping() && self.authority_branch_id.as_ref() == Some(parent)
             && self.branches.get(parent).is_some_and(|branch| branch.status.is_live_authority());
-        if live && !self.task_finishing()
+        let has_live_candidate = self.branches.values().any(BranchRecord::is_pending_candidate);
+        if live && !self.task_finishing() && !has_live_candidate
+            && !self.session_reusable_tools.is_empty()
+            && pending.tool_calls.iter().any(|call| call["name"] == "bash"
+                && call["id"].as_str().is_some_and(|id| !pending.claimed_targets.contains(id)))
+        {
+            let work = ControlOperation::SessionToolMatch(parent.clone(), pending.model_action_id.clone());
+            if !self.work_operations().any(|operation| operation == &work) {
+                self.schedule(work, actions);
+            }
+            return Ok(());
+        }
+        if live && has_live_candidate && !self.task_finishing()
             && (self.acceptance_busy()
                 || self.chances.values().any(|chance| pending.owns(chance) && self.chance_waiting_live(chance))
                 || self.branches.values().any(|branch| self.cross_boundary_tool_reuse_due(branch)))
@@ -937,6 +950,35 @@ impl SpeculativeTree {
                 };
                 let branch = branch_id.clone();
                 self.complete_establish(*command, result, &mut actions, &branch)?;
+            }
+            ControlOperation::SessionToolMatch(parent, model) => {
+                let Some(pending) = self.pending_tool_reuse.as_ref().filter(|pending| {
+                    pending.parent_branch_id == parent && pending.model_action_id == model
+                }) else { return Ok(actions); };
+                let mut targets = BTreeSet::new();
+                let mut reuse = Vec::new();
+                if let Ok(ControlResult::Match(outcome)) = result {
+                    for mut mapping in outcome.reusable_tools.into_iter().filter_map(|raw| serde_json::from_value::<ToolReuse>(raw).ok()) {
+                        if mapping.valid_sources(&parent)
+                            && mapping.arguments.is_some() == mapping.output_position.is_some()
+                            && mapping.model_action_id.as_deref().is_none_or(|id| id == model)
+                            && !pending.claimed_targets.contains(&mapping.target_action_id)
+                            && pending.tool_calls.iter().filter(|call| call["id"] == mapping.target_action_id && call["name"] == "bash").count() == 1
+                            && mapping.source_ids(&parent).all(|(branch, action)| self.session_reusable_tools.iter().any(|tool| tool.branch_id == branch && tool.action_id == action))
+                            && targets.insert(mapping.target_action_id.clone())
+                        {
+                            mapping.model_action_id = Some(model.clone());
+                            reuse.push(mapping);
+                        }
+                    }
+                }
+                let pending = self.pending_tool_reuse.take().unwrap();
+                if !self.is_stopping() && self.authority_branch_id.as_deref() == Some(&parent)
+                    && self.branches.get(&parent).is_some_and(|branch| branch.status.is_live_authority())
+                    && pending.release_needed
+                {
+                    actions.commands.push(self.resolve_pending(&parent, &model, json!({"phase":"continue", "reuse_tool_result":reuse}))?);
+                }
             }
             ControlOperation::Match(candidate) => {
                 self.complete_match(candidate, result, &mut actions)?;

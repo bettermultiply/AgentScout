@@ -489,6 +489,7 @@ impl SpeculativeTree {
         let Some(fact) = branch.action_facts.get(action_id) else { return };
         if fact.action_kind != ActionKind::ToolExecution
             || !matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            || fact.evidence.as_ref().is_some_and(|evidence| evidence["reused_tool_result"] == true)
             || !matches!(branch.role, BranchRole::Authority | BranchRole::Candidate)
         { return; }
         let Some(result) = fact.result.as_ref() else { return };
@@ -496,17 +497,26 @@ impl SpeculativeTree {
         if read.truncated { return; }
         let writes = branch.progress.action_write_entries().into_iter()
             .find(|entry| entry.action_id == action_id);
-        if writes.as_ref().is_some_and(|write| write.truncated || !write.paths.is_empty()) { return; }
+        if !writes.as_ref().is_some_and(|write| !write.truncated && write.paths.is_empty()) { return; }
+        if branch.role == BranchRole::Candidate {
+            let Some(authority) = self.authority_branch_id.as_ref().and_then(|id| self.branches.get(id)) else { return; };
+            let overlaps = |paths: &BTreeSet<String>| conflict::paths_overlap(&read.paths, paths)
+                || conflict::dir_listings_overlap(&read.dir_listings, paths);
+            if branch.progress.write_summary().is_some_and(|(paths, truncated)| truncated || overlaps(&paths))
+                || authority.progress.write_summary().is_some_and(|(paths, truncated)| truncated || overlaps(&paths))
+            { return; }
+        }
         let (output_text, truncated) = crate::control_plane::extract_output_text_with_truncated(
             result.get("content").unwrap_or(&result["payload"]));
-        if truncated { return; }
+        let truncated = truncated || [result, &result["details"], &result["payload"]].iter()
+            .any(|fields| fields["truncated"] == true);
         let read_paths = read.paths;
         let read_dirs = read.dir_listings;
         let entry = SessionReusableTool {
             branch_id: branch_id.to_owned(), action_id: action_id.to_owned(),
             tool_name: result["tool_name"].as_str().unwrap_or_default().to_owned(),
             arguments: result["arguments"].clone(),
-            exit_code: crate::control_plane::action_exit_code(result).unwrap_or_default() as i32,
+            exit_code: crate::control_plane::action_exit_code(result),
             is_error: result["is_error"].as_bool().unwrap_or(fact.status == ActionStatus::Failed),
             output_text, truncated, action_reads: fact.evidence.as_ref()
                 .and_then(|e| e.get("action_reads")).cloned().unwrap_or(Value::Null),
@@ -520,17 +530,15 @@ impl SpeculativeTree {
     pub(crate) fn invalidate_session_tool_cache(&mut self, branch_id: &str, action_id: &str) {
         let Some(branch) = self.branches.get(branch_id) else { return };
         if self.authority_branch_id.as_deref() != Some(branch_id) { return; }
-        let Some(writes) = branch.progress.action_write_entries().into_iter()
-            .find(|entry| entry.action_id == action_id) else { return };
-        let write_paths = writes.paths;
-        let truncated = writes.truncated;
+        let (write_paths, truncated) = branch.progress.action_write_entries().into_iter()
+            .find(|entry| entry.action_id == action_id)
+            .map_or_else(|| (BTreeSet::new(), true), |entry| (entry.paths, entry.truncated));
         self.session_reusable_tools.retain(|tool| !tool.conflicts_with(&write_paths, truncated));
     }
 
     pub(super) fn tool_source_pinned(&self, branch: &str) -> bool {
         self.pending_acceptance.as_ref().is_some_and(|pending| pending.reuse_source_branches.contains(branch))
     }
-
 
     pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &[ToolReuse]) -> bool {
         let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };

@@ -233,6 +233,29 @@ impl SpeculationCoordinator {
                 },
             ),
             ControlOperation::Rebalance => Ok(Self::prepare_rebalance(tree, policy)),
+            ControlOperation::SessionToolMatch(parent, model) => {
+                let rule = policy.rule_names().find(|name| *name == "test_ahead")
+                    .ok_or("No test_ahead rule for session tool reuse")?;
+                let pending = tree.pending_tool_reuse.as_ref().filter(|pending| {
+                    pending.parent_branch_id == *parent && pending.model_action_id == *model
+                }).ok_or("Session tool reuse boundary expired")?;
+                let mut context = ContextBuilder::build_at(&ContextScope {
+                    tree, policy, decision: Decision::Match, rule_name: Some(rule),
+                    branch_id: Some(parent), parent_branch_id: Some(parent), chance_id: None,
+                    operation_id: Some(model), request: None, runtime_capabilities: None,
+                    authority_outcome: None, candidate_id: None,
+                }, now_ms);
+                context.insert("authority".into(), json!({"tool_calls":pending.tool_calls, "claimed_targets":pending.claimed_targets}));
+                context.insert("candidate".into(), json!({"tool_reuse_eligible":true, "session_reusable_tools":session_tool_facts(tree)}));
+                context.insert("authority_suffix".into(), json!({}));
+                context.insert("candidate_results".into(), json!([]));
+                context.insert("action_freshness".into(), json!({}));
+                Ok(DispatchedOperation::Match(Box::new(MatchWorkInput {
+                    matching: MatchInput { input: PolicyInput::new(Decision::Match, Some(parent), Some(rule),
+                        json!({"proposal":{}, "evidence":{}, "context":context})), exact: None },
+                    overlap_check: None, freshness: None,
+                })))
+            }
             ControlOperation::Match(candidate) => {
                 Self::prepare_match_work(tree, policy, candidate, now_ms)
             }
@@ -1279,15 +1302,7 @@ impl SpeculationCoordinator {
                             .any(|fields| fields["truncated"].as_bool() == Some(true))}})
             }).collect();
             candidate_facts["sibling_reusable_tools"] = json!(sources);
-            let retained: Vec<_> = tree.session_reusable_tools.iter().map(|tool| {
-                json!({"branch_id": tool.branch_id, "action_id": tool.action_id,
-                    "tool_name": tool.tool_name, "arguments": tool.arguments,
-                    "exit_code": tool.exit_code, "is_error": tool.is_error,
-                    "output_text": tool.output_text,
-                    "result": {"exit_code": tool.exit_code, "truncated": tool.truncated},
-                    "action_reads": tool.action_reads})
-            }).collect();
-            candidate_facts["session_reusable_tools"] = json!(retained);
+            candidate_facts["session_reusable_tools"] = session_tool_facts(tree);
         }
         let cross_boundary = reuse_boundary.filter(|_| branch.yielded);
         let authority_action = cross_boundary.map_or(operation_id, |(id, _)| id);
@@ -1685,6 +1700,9 @@ impl SpeculationCoordinator {
                 let mut sibling_sources = BTreeMap::<String, HashSet<String>>::new();
                 for (source, fact) in tree.sibling_tool_sources(branch) {
                     sibling_sources.entry(source.to_owned()).or_default().insert(fact.action_id.clone());
+                }
+                for tool in &tree.session_reusable_tools {
+                    sibling_sources.entry(tool.branch_id.clone()).or_default().insert(tool.action_id.clone());
                 }
                 ToolReuseBoundary {
                     model_action_id: id.to_owned(),
@@ -2330,6 +2348,17 @@ pub(super) fn active_tools(tree: &SpeculativeTree, branch: Option<&str>) -> Vec<
     branch.and_then(|id| tree.branches.get(id).map(|branch| &branch.active_actions)).into_iter().flat_map(|actions| actions.iter())
         .filter(|(_, action)| action.action_kind == ActionKind::ToolExecution && action.arguments.is_some())
         .map(|(id, action)| json!({"action_id": id, "tool_name": action.name, "arguments": action.arguments, "started_at_ms": action.started_at_ms})).collect()
+}
+
+fn session_tool_facts(tree: &SpeculativeTree) -> Value {
+    Value::Array(tree.session_reusable_tools.iter().map(|tool| {
+        json!({"branch_id": tool.branch_id, "action_id": tool.action_id,
+            "tool_name": tool.tool_name, "arguments": tool.arguments,
+            "exit_code": tool.exit_code, "is_error": tool.is_error,
+            "output_text": tool.output_text,
+            "result": {"exit_code": tool.exit_code, "truncated": tool.truncated},
+            "action_reads": tool.action_reads})
+    }).collect())
 }
 
 fn match_facts(
