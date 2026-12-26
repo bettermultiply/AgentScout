@@ -874,3 +874,55 @@ class TestAheadSalvageTest(unittest.TestCase):
         self.assertIsInstance(self.disposition(calls, reuse_eligible=False, yielded_ids=['source']), ap.Discard)
         edit = ap.ToolRecord._from_raw({'tool_name': 'edit', 'status': 'succeeded', 'timestamp_ms': 8})
         self.assertIsInstance(self.disposition(calls, reuse_eligible=False, observations=[edit, previous]), ap.Salvage)
+
+
+class TestAheadIntegrationRegression(unittest.TestCase):
+    def test_astropy_keyword_filter_pipe_reuses_predicted_pytest(self):
+        source = result(
+            command='python -m pytest -v astropy/nddata/mixins/tests/test_ndarithmetic.py',
+            output=('============================= test session starts =============================\n'
+                    'rootdir: /ws\n'
+                    'collecting ...\n'
+                    'astropy/nddata/mixins/tests/test_ndarithmetic.py::test_one_mask_missing PASSED\n'
+                    '\n1 passed in 0.12s\n'),
+        )
+        command = ('python -m pytest astropy/nddata/mixins/tests/test_ndarithmetic.py '
+                   '-q -k "one_mask_missing" 2>&1 | tail -3')
+        authority = ap.CandidateFacts._from_raw({'tool_calls': [bash(command)], 'status': 'succeeded'})
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
+        match = policy.match(authority, ap.AuthoritySuffix._from_raw({}), candidate, [source],
+                             ap.ActionFreshness._from_raw({}), '/ws', [], [])
+        self.assertTrue(match.reusable_tools)
+        reuse = match.reusable_tools[0]
+        self.assertEqual(reuse.target_action_id, 'target')
+        self.assertEqual(reuse.output_position, 'pipe')
+        self.assertIn('| tail -3', reuse.arguments['command'])
+
+        writes = ap.ActionWrites._from_raw({'by_action': [
+            {'action_id': 'edit-1', 'mounts': {'workspace': {'paths': ['src/app.py']}}},
+        ]})
+        history = [ap.ToolRecord._from_raw({'name': 'edit', 'action_id': 'edit-1'})]
+        with patch('test_ahead.RepoProfile.load', side_effect=OSError('cache unavailable')):
+            with patch('test_ahead.RepoTestIndex.build') as build:
+                index = build.return_value
+                index.test_files = frozenset({'tests/test_app.py'})
+                index.affected_tests.return_value = [
+                    type('Affected', (), {'path': 'tests/test_app.py', 'reason': 'direct_import'})()
+                ]
+                prediction = policy.predict(history, writes, '/ws', ap.PolicyState())
+        zero = next(p for p in prediction.result.proposals if p.payload)
+        self.assertEqual(zero.payload['kind'], 'predicted_tool_calls')
+        self.assertEqual(zero.payload['tool_calls'][0]['arguments']['command'],
+                         'python -m pytest -v -p no:cacheprovider tests/test_app.py')
+
+    def test_prediction_deduplicates_epoch_target_and_stops_extra_inference(self):
+        writes = ap.ActionWrites._from_raw({'by_action': [
+            {'action_id': 'edit-1', 'mounts': {'workspace': {'paths': ['src/app.py']}}},
+        ]})
+        history = [ap.ToolRecord._from_raw({'name': 'edit', 'action_id': 'edit-1'})]
+        state = ap.PolicyState({'test_ahead_epoch_edit_id': 'edit-1', 'test_ahead_epoch_count': 2,
+                                'test_ahead_epoch_targets': ['tests/test_app.py']})
+        with patch('test_ahead._prediction_candidates', return_value=(['tests/test_app.py'],
+                                                                       ['tests/test_app.py'])):
+            prediction = policy.predict(history, writes, '/ws', state)
+        self.assertFalse(prediction.result.proposals)
