@@ -2,7 +2,7 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::Path;
 
 use super::super::util::*;
@@ -28,7 +28,11 @@ pub(crate) struct SafeRoot {
 
 impl SafeRoot {
     pub(crate) fn open(pid: u32) -> Result<Self, BackendError> {
-        let path = CString::new(format!("/proc/{pid}/root"))
+        Self::open_path(Path::new(&format!("/proc/{pid}/root")))
+    }
+
+    pub(crate) fn open_path(path: &Path) -> Result<Self, BackendError> {
+        let path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| BackendError::new("invalid target root path"))?;
         let fd = unsafe {
             libc::open(
@@ -165,7 +169,7 @@ impl SafeRoot {
         Ok(())
     }
 
-    pub(crate) fn mkdir(&self, path: &str, mode: u32) -> Result<(), BackendError> {
+    pub(crate) fn mkdir(&self, path: &str, mode: u32, uid: u32, gid: u32) -> Result<(), BackendError> {
         let path = normalize_relative_path(path)?;
         let (parent, name) = self.parent(&path, true)?;
         let c_name = CString::new(name.clone())
@@ -183,34 +187,26 @@ impl SafeRoot {
             if (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR {
                 return Ok(());
             }
-            drop(parent);
             self.remove(&path)?;
-            let (parent, name) = self.parent(&path, true)?;
-            let c_name = CString::new(name)
-                .map_err(|_| BackendError::new("invalid target directory name"))?;
-            if unsafe {
-                libc::mkdirat(
-                    parent.as_raw_fd(),
-                    c_name.as_ptr(),
-                    (mode & 0o7777) as libc::mode_t,
-                )
-            } != 0
-            {
-                return Err(error(std::io::Error::last_os_error()));
-            }
-            return Ok(());
         }
-        if unsafe {
-            libc::mkdirat(
-                parent.as_raw_fd(),
-                c_name.as_ptr(),
-                (mode & 0o7777) as libc::mode_t,
-            )
-        } != 0
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
+            return Err(error(std::io::Error::last_os_error()));
+        }
+        // Replay is privileged, but a new directory belongs to the source branch's owner.
+        let directory = File::from(openat2(
+            &parent, &name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0, REPLAY_RESOLVE,
+        )?);
+        let metadata = directory.metadata().map_err(error)?;
+        if (metadata.uid(), metadata.gid()) != (uid, gid)
+            && unsafe { libc::fchown(directory.as_raw_fd(), uid, gid) } != 0
         {
             return Err(error(std::io::Error::last_os_error()));
         }
-        let _ = mode;
+        if unsafe { libc::fchmod(directory.as_raw_fd(), mode & 0o7777) } != 0 {
+            return Err(error(std::io::Error::last_os_error()));
+        }
         Ok(())
     }
 

@@ -223,21 +223,7 @@ pub(crate) fn replay_delta(
             apply(path, node)?;
         }
         for (old, new) in redirects {
-            apply(
-                old,
-                &Node {
-                    mode: libc::S_IFCHR | 0o600,
-                    size: 0,
-                    mtime_sec: 0,
-                    mtime_nsec: 0,
-                    inode: 0,
-                    kind: NodeKind::Whiteout,
-                    source: None,
-                    opaque: false,
-                    redirect: None,
-                    metacopy: false,
-                },
-            )?;
+            apply(old, &whiteout_node())?;
             let mut renamed: BTreeSet<String> = BTreeSet::new();
             let old_prefix = format!("{old}/");
             let new_prefix = format!("{new}/");
@@ -286,7 +272,7 @@ pub(crate) fn replay_node(
                     if node.opaque {
                         root.remove(path)?;
                     }
-                    root.mkdir(path, node.mode)
+                    root.mkdir(path, node.mode, node.uid, node.gid)
                 }
                 NodeKind::File => {
                     let source = if node.metacopy {
@@ -322,12 +308,7 @@ pub(crate) fn stage_node(
     match &node.kind {
         NodeKind::Whiteout => create_whiteout(root, path),
         NodeKind::Dir => {
-            if let Ok(metadata) = fs::symlink_metadata(&target)
-                && !metadata.is_dir()
-            {
-                remove_visible(&target)?;
-            }
-            fs::create_dir_all(&target).map_err(error)?;
+            SafeRoot::open_path(root)?.mkdir(path, node.mode, node.uid, node.gid)?;
             if node.opaque {
                 set_xattr(&target, "trusted.overlay.opaque", b"y")?;
             }
@@ -358,5 +339,56 @@ pub(crate) fn stage_node(
         NodeKind::Other(kind) => Err(BackendError::new(format!(
             "cannot stage special file {path} (mode 0o{kind:o})"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_new_directory_preserves_source_ownership_and_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        let name = "pytest-of-root";
+        let directory = source.join(name);
+        fs::create_dir(&directory).unwrap();
+        let owner = if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(&directory, Some(65534), Some(65534))
+        } else if let Some(group) = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .find(|group| *group != rustix::process::getegid())
+        {
+            std::os::unix::fs::chown(&directory, None, Some(group.as_raw()))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = owner {
+            // A rootless user namespace may not map the alternate owner.
+            assert!(matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EPERM)), "{error}");
+        }
+        // mkdir does not preserve the setgid bit from the source directory's mode.
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o2700)).unwrap();
+        let source_metadata = fs::metadata(&directory).unwrap();
+        let delta = read_layer(&source).unwrap();
+        let mounted = SafeRoot::open(std::process::id())
+            .unwrap()
+            .mount(target.to_str().unwrap())
+            .unwrap();
+        for root in [ReplayRoot::Mount(&mounted), ReplayRoot::Upper(&target)] {
+            let mut journal = ReplayJournal::new(temp.path().join("journal")).unwrap();
+            replay_delta(&root, &delta, &[], &[], &mut journal, &target).unwrap();
+            let result = fs::metadata(target.join(name)).unwrap();
+            assert_eq!(
+                (result.uid(), result.gid(), result.mode()),
+                (source_metadata.uid(), source_metadata.gid(), source_metadata.mode()),
+            );
+            journal.cleanup();
+            fs::remove_dir(target.join(name)).unwrap();
+        }
     }
 }
