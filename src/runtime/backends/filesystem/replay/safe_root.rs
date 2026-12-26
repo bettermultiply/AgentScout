@@ -198,12 +198,7 @@ impl SafeRoot {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
             0, REPLAY_RESOLVE,
         )?);
-        let metadata = directory.metadata().map_err(error)?;
-        if (metadata.uid(), metadata.gid()) != (uid, gid)
-            && unsafe { libc::fchown(directory.as_raw_fd(), uid, gid) } != 0
-        {
-            return Err(error(std::io::Error::last_os_error()));
-        }
+        set_owner(&directory, uid, gid)?;
         if unsafe { libc::fchmod(directory.as_raw_fd(), mode & 0o7777) } != 0 {
             return Err(error(std::io::Error::last_os_error()));
         }
@@ -215,6 +210,8 @@ impl SafeRoot {
         path: &str,
         source: &Path,
         mode: u32,
+        uid: u32,
+        gid: u32,
     ) -> Result<(), BackendError> {
         let path = normalize_relative_path(path)?;
         let (parent, name) = self.parent(&path, true)?;
@@ -229,35 +226,55 @@ impl SafeRoot {
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         } == 0;
-        if exists && ((stat.st_mode & libc::S_IFMT) != libc::S_IFREG || stat.st_nlink > 1) {
-            drop(parent);
+        let regular = exists && (stat.st_mode & libc::S_IFMT) == libc::S_IFREG;
+        let replace = exists && (!regular || stat.st_nlink > 1);
+        if replace {
             self.remove(&path)?;
-            return self.write_file(&path, source, mode);
         }
-        let output = openat2(
-            &parent, &name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            mode & 0o7777,
-            REPLAY_RESOLVE,
-        )?;
+        let created = !exists || replace;
+        let flags = libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            | if created { libc::O_CREAT | libc::O_EXCL } else { libc::O_TRUNC };
         let mut input = File::open(source).map_err(error)?;
-        let mut output = File::from(output);
+        let mut output = File::from(openat2(
+            &parent, &name, flags, if created { 0o600 } else { 0 }, REPLAY_RESOLVE,
+        )?);
         std::io::copy(&mut input, &mut output).map_err(error)?;
-        let _ = unsafe { libc::fchmod(output.as_raw_fd(), mode & 0o7777) };
+        if created {
+            let (uid, gid) = if regular { (stat.st_uid, stat.st_gid) } else { (uid, gid) };
+            set_owner(&output, uid, gid)?;
+        }
+        if unsafe { libc::fchmod(output.as_raw_fd(), mode & 0o7777) } != 0 {
+            return Err(error(std::io::Error::last_os_error()));
+        }
         Ok(())
     }
 
-    pub(crate) fn symlink(&self, path: &str, target: &Path) -> Result<(), BackendError> {
+    pub(crate) fn symlink(&self, path: &str, target: &Path, uid: u32, gid: u32) -> Result<(), BackendError> {
         let path = normalize_relative_path(path)?;
         let (parent, name) = self.parent(&path, true)?;
-        let c_name = CString::new(name).map_err(|_| BackendError::new("invalid symlink name"))?;
+        let c_name = CString::new(name.as_bytes()).map_err(|_| BackendError::new("invalid symlink name"))?;
         let c_target = CString::new(target.as_os_str().as_bytes())
             .map_err(|_| BackendError::new("invalid symlink target"))?;
         if unsafe { libc::symlinkat(c_target.as_ptr(), parent.as_raw_fd(), c_name.as_ptr()) } != 0 {
             return Err(error(std::io::Error::last_os_error()));
         }
-        Ok(())
+        let link = File::from(openat2_name(
+            &parent, &c_name, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0, REPLAY_RESOLVE,
+        )?);
+        set_owner(&link, uid, gid)
     }
+}
+
+fn set_owner(file: &File, uid: u32, gid: u32) -> Result<(), BackendError> {
+    let metadata = file.metadata().map_err(error)?;
+    if (metadata.uid(), metadata.gid()) != (uid, gid)
+        && unsafe {
+            libc::fchownat(file.as_raw_fd(), c"".as_ptr(), uid, gid, libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW)
+        } != 0
+    {
+        return Err(error(std::io::Error::last_os_error()));
+    }
+    Ok(())
 }
 
 fn openat2(fd: &OwnedFd, path: &str, flags: libc::c_int, mode: u32, resolve: u64) -> Result<OwnedFd, BackendError> {

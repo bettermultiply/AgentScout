@@ -260,60 +260,46 @@ pub(crate) fn replay_node(
     match root {
         ReplayRoot::Upper(upper) => {
             let target = replay_path(upper, path)?;
+            let mut ownership = (node.uid, node.gid);
             if node.opaque || node.kind != NodeKind::Dir {
+                // Replace raw upper entries so old OverlayFS metadata does not survive replay.
+                if node.kind == NodeKind::File
+                    && let Ok(metadata) = fs::symlink_metadata(&target)
+                    && metadata.is_file()
+                    && !has_overlay_xattr(&target, "whiteout")
+                {
+                    ownership = (metadata.uid(), metadata.gid());
+                }
                 remove_visible(&target)?;
             }
-            stage_node(upper, path, node, source_maps)
-        }
-        ReplayRoot::Mount(root) => {
-            match &node.kind {
-                NodeKind::Whiteout => root.remove(path),
-                NodeKind::Dir => {
-                    if node.opaque {
-                        root.remove(path)?;
-                    }
-                    root.mkdir(path, node.mode, node.uid, node.gid)
-                }
-                NodeKind::File => {
-                    let source = if node.metacopy {
-                        source_content_source(source_maps, path)
-                    } else {
-                        node.source.clone()
-                    }
-                    .ok_or_else(|| BackendError::new(format!("no content source for {path}")))?;
-                    root.write_file(path, &source, node.mode)
-                }
-                NodeKind::Symlink(link) => {
-                    root.remove(path)?;
-                    root.symlink(path, link)
-                }
-                NodeKind::Other(kind) => Err(BackendError::new(format!(
-                    "cannot replay special file {path} (mode 0o{kind:o})"
-                ))),
+            if node.kind == NodeKind::Whiteout {
+                return create_whiteout(upper, path);
             }
-        }
-    }
-}
-
-pub(crate) fn stage_node(
-    root: &Path,
-    path: &str,
-    node: &Node,
-    source_maps: &[View],
-) -> Result<(), BackendError> {
-    let target = safe_join(root, path)?;
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(error)?;
-    }
-    match &node.kind {
-        NodeKind::Whiteout => create_whiteout(root, path),
-        NodeKind::Dir => {
-            SafeRoot::open_path(root)?.mkdir(path, node.mode, node.uid, node.gid)?;
+            apply_node(&SafeRoot::open_path(upper)?, path, node, source_maps, ownership)?;
             if node.opaque {
                 set_xattr(&target, "trusted.overlay.opaque", b"y")?;
             }
             Ok(())
         }
+        ReplayRoot::Mount(root) => {
+            if node.opaque {
+                root.remove(path)?;
+            }
+            apply_node(root, path, node, source_maps, (node.uid, node.gid))
+        }
+    }
+}
+
+fn apply_node(
+    root: &SafeRoot,
+    path: &str,
+    node: &Node,
+    source_maps: &[View],
+    (uid, gid): (u32, u32),
+) -> Result<(), BackendError> {
+    match &node.kind {
+        NodeKind::Whiteout => root.remove(path),
+        NodeKind::Dir => root.mkdir(path, node.mode, uid, gid),
         NodeKind::File => {
             let source = if node.metacopy {
                 source_content_source(source_maps, path)
@@ -321,23 +307,14 @@ pub(crate) fn stage_node(
                 node.source.clone()
             }
             .ok_or_else(|| BackendError::new(format!("no content source for {path}")))?;
-            if let Ok(metadata) = fs::symlink_metadata(&target)
-                && !metadata.file_type().is_file()
-            {
-                remove_visible(&target)?;
-            }
-            copy_file(&source, &target)?;
-            fs::set_permissions(&target, fs::Permissions::from_mode(node.mode & 0o7777))
-                .map_err(error)?;
-            Ok(())
+            root.write_file(path, &source, node.mode, uid, gid)
         }
         NodeKind::Symlink(link) => {
-            let _ = fs::remove_file(&target);
-            symlink(link, &target).map_err(error)?;
-            Ok(())
+            root.remove(path)?;
+            root.symlink(path, link, uid, gid)
         }
         NodeKind::Other(kind) => Err(BackendError::new(format!(
-            "cannot stage special file {path} (mode 0o{kind:o})"
+            "cannot replay special file {path} (mode 0o{kind:o})"
         ))),
     }
 }
@@ -345,6 +322,82 @@ pub(crate) fn stage_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assign_alternate_owner(path: &Path) {
+        let owner = if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::lchown(path, Some(65534), Some(65534))
+        } else if let Some(group) = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .find(|group| *group != rustix::process::getegid())
+        {
+            std::os::unix::fs::lchown(path, None, Some(group.as_raw()))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = owner {
+            // A rootless user namespace may not map the alternate owner.
+            assert!(matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EPERM)), "{error}");
+        }
+    }
+
+    #[test]
+    fn replay_preserves_new_file_and_symlink_ownership_without_changing_existing_file_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("new-file"), "candidate contents").unwrap();
+        fs::write(source.join("existing-file"), "updated contents").unwrap();
+        symlink("existing-file", source.join("link")).unwrap();
+        let names = ["existing-file", "new-file", "link"];
+        for name in names {
+            assign_alternate_owner(&source.join(name));
+        }
+        let delta = read_layer(&source).unwrap();
+        let owner = |path: &Path| {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            (metadata.uid(), metadata.gid())
+        };
+        let mut results = Vec::new();
+        let mut expected = Vec::new();
+        for mounted in [true, false] {
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("existing-file"), "authority contents").unwrap();
+            expected.extend([
+                owner(&target.join("existing-file")),
+                owner(&source.join("new-file")),
+                owner(&source.join("link")),
+            ]);
+            let safe = SafeRoot::open_path(&target).unwrap();
+            let root = if mounted {
+                ReplayRoot::Mount(&safe)
+            } else {
+                ReplayRoot::Upper(&target)
+            };
+            let mut journal = ReplayJournal::new(temp.path().join("journal")).unwrap();
+            replay_delta(&root, &delta, &[], &[], &mut journal, &target).unwrap();
+            results.extend(names.map(|name| owner(&target.join(name))));
+            assert_eq!(
+                fs::read_to_string(target.join("new-file")).unwrap(),
+                "candidate contents",
+            );
+            assert_eq!(
+                fs::read_to_string(target.join("existing-file")).unwrap(),
+                "updated contents",
+            );
+            assert_eq!(
+                fs::read_link(target.join("link")).unwrap(),
+                Path::new("existing-file"),
+            );
+            journal.cleanup();
+            fs::remove_dir_all(&target).unwrap();
+        }
+        assert_eq!(
+            results, expected,
+            "owners in existing-file/new-file/link order, first mounted then offline",
+        );
+    }
 
     #[test]
     fn replay_new_directory_preserves_source_ownership_and_mode() {
@@ -356,21 +409,7 @@ mod tests {
         let name = "pytest-of-root";
         let directory = source.join(name);
         fs::create_dir(&directory).unwrap();
-        let owner = if unsafe { libc::geteuid() } == 0 {
-            std::os::unix::fs::chown(&directory, Some(65534), Some(65534))
-        } else if let Some(group) = rustix::process::getgroups()
-            .unwrap()
-            .into_iter()
-            .find(|group| *group != rustix::process::getegid())
-        {
-            std::os::unix::fs::chown(&directory, None, Some(group.as_raw()))
-        } else {
-            Ok(())
-        };
-        if let Err(error) = owner {
-            // A rootless user namespace may not map the alternate owner.
-            assert!(matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EPERM)), "{error}");
-        }
+        assign_alternate_owner(&directory);
         // mkdir does not preserve the setgid bit from the source directory's mode.
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o2700)).unwrap();
         let source_metadata = fs::metadata(&directory).unwrap();
