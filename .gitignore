@@ -6,6 +6,7 @@ node_modules/
 !/assets/policy/
 /assets/policy/*
 !/assets/policy/coding/
+!/assets/policy/tool_only/
 !/assets/policy/nle/
 !/assets/policy/serial-baseline/
 !/assets/policy/tomasullm/

@@ -11,6 +11,7 @@ import yaml
 POLICY = Path(__file__).resolve().parents[2] / 'assets/policy/tool_only'
 CHECK = 'python -m pytest tests/test_app.py -q'
 PIPE = f'{CHECK} 2>&1 | tail -3; echo "exit=${{PIPESTATUS[0]}}"'
+REUSED_RESULT = ap.DeliveredResult(id='source', notification='Reused fresh verification.', files=())
 
 
 def load(filename):
@@ -72,9 +73,11 @@ class ToolOnlyTest(unittest.TestCase):
                                      arguments={'command': f'tail -3; echo "exit={code}"'}, output_position='pipe')
                 self.assertIs(match.verdict, ap.MatchVerdict.INCOMPATIBLE)
                 self.assertEqual(match.reusable_tools, [reuse])
-                self.assertEqual(match.salvageable_results, [])
-                self.assertEqual(disposition, ap.Salvage(results=[], reuse_tool_result=[reuse]))
-                self.assertEqual(disposition.to_dict(), {'intent': 'Salvage', 'reuse_tool_result': [reuse.to_dict()]})
+                self.assertEqual(match.salvageable_results, [REUSED_RESULT])
+                self.assertEqual(disposition, ap.Salvage(results=[REUSED_RESULT], reuse_tool_result=[reuse]))
+                self.assertEqual(disposition.to_dict(), {
+                    'intent': 'Salvage', 'results': [REUSED_RESULT.to_dict()], 'reuse_tool_result': [reuse.to_dict()],
+                })
 
     def test_exact_unfiltered_match_can_promote_or_reuse(self):
         match, disposition = resolve(CHECK, promote_eligible=True)
@@ -83,7 +86,8 @@ class ToolOnlyTest(unittest.TestCase):
         for code in (0, 1):
             with self.subTest(code=code):
                 _, disposition = resolve(CHECK, code=code)
-                self.assertEqual(disposition, ap.Salvage(results=[], reuse_tool_result=[ap.ToolReuse('source', 'target')]))
+                self.assertEqual(disposition, ap.Salvage(results=[REUSED_RESULT],
+                                                        reuse_tool_result=[ap.ToolReuse('source', 'target')]))
         filtered = f'{CHECK} 2>&1 | tail -3'
         match, _ = resolve(filtered, candidate_command=filtered, promote_eligible=True)
         self.assertIs(match.verdict, ap.MatchVerdict.INCOMPATIBLE)
@@ -107,7 +111,8 @@ class ToolOnlyTest(unittest.TestCase):
         self.assertEqual(disposition, ap.Discard())
 
     def test_global_dispose_keeps_one_promotion_per_chance_and_strips_text(self):
-        text = [ap.DeliveredResult(id='source', notification='Stray text', files=())]
+        text = [ap.DeliveredResult(id='unrelated', notification='Stray text', files=())]
+        with_files = ap.DeliveredResult(id='source', notification='Files', files=('changed.py',))
         reuses = [ap.ToolReuse('source', 'target')]
         cases = [
             ('first', 'chance-1', ap.Promote(notification='Stray text'), ap.Promote()),
@@ -115,8 +120,8 @@ class ToolOnlyTest(unittest.TestCase):
             ('other', 'chance-2', ap.Promote(), ap.Promote()),
             ('text', 'chance-1', ap.Salvage(results=text), ap.Discard()),
             ('yield', 'chance-1', ap.Yield(results=text), ap.Yield()),
-            ('reuse', 'chance-1', ap.Salvage(results=text, reuse_tool_result=reuses),
-             ap.Salvage(results=[], reuse_tool_result=reuses)),
+            ('reuse', 'chance-1', ap.Salvage(results=[*text, with_files, REUSED_RESULT], reuse_tool_result=reuses),
+             ap.Salvage(results=[REUSED_RESULT], reuse_tool_result=reuses)),
             ('wait', 'chance-1', ap.Wait(), ap.Wait()),
             ('discard', 'chance-1', ap.Discard(), ap.Discard()),
         ]

@@ -65,6 +65,11 @@ def global_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
             disposition = ap.Yield()
         elif isinstance(disposition, ap.Salvage):
             reuses = disposition.reuse_tool_result
-            disposition = ap.Salvage(results=[], reuse_tool_result=reuses) if reuses else ap.Discard()
+            if reuses:
+                source_ids = {reuse.source_action_id for reuse in reuses}
+                results = [res for res in disposition.results if res.id in source_ids and not res.files]
+                disposition = ap.Salvage(results=results, reuse_tool_result=reuses)
+            else:
+                disposition = ap.Discard()
         dispositions[candidate.branch_id] = disposition
     return ap.Dispose(dispositions)

@@ -299,10 +299,11 @@ def match(
         return ap.Match.incompatible(details)
     if action is None:
         return ap.Match.incompatible({**details, 'verification_running': True, 'target_action_id': target_id})
+    # Explicitly deliver no files; Pi skips the notification for reused action IDs.
     return ap.Match.incompatible(
         details,
         reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id, **remainder)],
-        salvageable_results=[],
+        salvageable_results=[ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())],
     )
 
 
@@ -327,8 +328,10 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
         if cand.candidate.tool_reuse_eligible:
             reuses = [reuse for reuse in cand.match.reusable_tools if reuse.target_action_id not in claimed_targets]
             if reuses:
+                source_ids = {reuse.source_action_id for reuse in reuses}
+                results = [res for res in cand.match.salvageable_results if res.id in source_ids and not res.files]
                 claimed_targets.update(reuse.target_action_id for reuse in reuses)
-                dispositions[cand.branch_id] = ap.Salvage(results=[], reuse_tool_result=reuses)
+                dispositions[cand.branch_id] = ap.Salvage(results=results, reuse_tool_result=reuses)
 
     for cand in candidates:
         if cand.branch_id in dispositions:
