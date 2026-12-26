@@ -172,8 +172,10 @@ def probe(run, p):
     return {'counts':counts, 'hits':hits}
 
 
-def stage(rev, dest, model):
-    prefix = 'assets/policy/coding'
+def stage(rev, dest, model, policy='coding'):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', policy):
+        raise ValueError(f'invalid policy name: {policy!r}')
+    prefix = f'assets/policy/{policy}'
     lib = 'policy_lib/ascout_policy'
 
     def git(*args):
@@ -454,8 +456,12 @@ def verify(args, state, standards, *, revisions=None, stage_policy=stage, cache_
         corpus = load(state/'corpus.json')
         if corpus is None or corpus.get('version') != 2:
             raise ValueError('run ingest before verify to refresh the corpus index')
+        policy = getattr(args, 'policy', None) or 'coding'
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', policy):
+            raise ValueError(f'invalid policy name: {policy!r}')
         filters = {k: getattr(args,k) for k in ('instance','model','spec_model','tag','run_id') if getattr(args,k)}
-        report.update(filters=filters, quick=args.quick, include_diagnostic=args.include_diagnostic)
+        report.update(filters=filters, quick=args.quick, include_diagnostic=args.include_diagnostic,
+                      policy=policy)
         rows = select_rows(corpus['runs'], filters, standards['matrix'], quick=args.quick,
                            include_diagnostic=args.include_diagnostic)
         if not rows:
@@ -464,7 +470,7 @@ def verify(args, state, standards, *, revisions=None, stage_policy=stage, cache_
             report['index_errors'] = corpus['overview']['errors']
 
         fingerprint = binary.stat()
-        cache_seed = (str(binary), fingerprint.st_mtime_ns, fingerprint.st_size, revs['baseline'],
+        cache_seed = (str(binary), fingerprint.st_mtime_ns, fingerprint.st_size, revs['baseline'], policy,
                       *(sha256(path.read_bytes()).hexdigest() for path in (
                           Path(__file__), Path(__file__).with_name('corpus.py'), OFFLINE)))
 
@@ -477,9 +483,12 @@ def verify(args, state, standards, *, revisions=None, stage_policy=stage, cache_
                 cache = (cache_dir or state/'cache/verify')/(sha256(json.dumps(key).encode()).hexdigest()+'.json')
             return run_one(row, families[row['spec_model']], binary, cache)
 
+        def stage_revision(rev, dest, model):
+            return stage(rev, dest, model) if policy == 'coding' else stage(rev, dest, model, policy)
+
         with tempfile.TemporaryDirectory(prefix='policy-replay-') as temp:
             families = {model: {side: stage_policy(rev, Path(temp)/f'{i}-{side}', model, side)
-                                if revisions is not None else stage(rev, Path(temp)/f'{i}-{side}', model)
+                                if revisions is not None else stage_revision(rev, Path(temp)/f'{i}-{side}', model)
                                 for side, rev in revs.items()}
                         for i, model in enumerate(sorted({r['spec_model'] for r in rows if r['spec_model']}))}
             with ThreadPoolExecutor(max_workers=args.jobs) as pool:

@@ -255,7 +255,7 @@ def run(args, out):
                    thinking=args.thinking, spec_model=args.spec_model, environment=args.environment,
                    run_id=run_id, run_dir=str(run_dir) if run_dir else None, wall_seconds=round(wall_seconds, 3),
                    status=status, cost=observed['cost'], candidate_branches=observed['candidate_starts'],
-                   acceptance_exit=None, error=error)
+                   timing=observed['timing'], acceptance_exit=None, error=error)
     acceptance_exit = None
     if args.skip_acceptance:
         dump(out / 'metrics.json', metrics)
