@@ -85,8 +85,7 @@ class AdapterRegistry:
             # multi-source path monotone: adding a source cannot invalidate a
             # plan already available from an individual source.
             for run in runs:
-                single_plan = next((result for adapter in self.adapters
-                                    if (result := adapter.match(run, command, workspace))), None)
+                single_plan = self.match(run, command, workspace)
                 if single_plan is not None:
                     plan = single_plan
                     break
