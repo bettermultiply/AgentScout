@@ -386,6 +386,10 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
                     elif name in ('head', 'tail'):
                         shell._line_ranges(name, args, '.', stream=True)
                     elif name in ('grep', 'egrep', 'fgrep', 'rg'):
+                        # Inversion is harmless for a stream filter; do not broaden
+                        # the file-search matcher, which reasons about positive hits.
+                        if name in ('grep', 'egrep', 'fgrep') and args[:1] == ['-v']:
+                            args = args[1:]
                         options, operands = shell._search_options(name, args)
                         pattern_count = int(not any(flag in ('-e', '--regexp') for flag, _ in options))
                         if (len(operands) < pattern_count or operands[pattern_count:] not in ([], ['-'])

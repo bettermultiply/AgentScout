@@ -896,6 +896,29 @@ class TestAheadSalvageTest(unittest.TestCase):
 
 
 class TestAheadIntegrationRegression(unittest.TestCase):
+    def test_registry_reuses_pytest_in_pylint_compound_without_unrelated_source(self):
+        workspace = '/ws'
+        relevant = 'tests/config/test_config.py'
+        irrelevant = 'tests/lint/test_pylinter.py'
+        sources = [dict(bash(f'python -m pytest -v -p no:cacheprovider {path}'),
+                        branch_id='pool', action_id=path, status='succeeded', exit_code=0,
+                        output_text=f'rootdir: {workspace}\n{path}::test_verbose PASSED\n1 passed in 0.01s\n')
+                   for path in (irrelevant, relevant)]
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True, 'session_reusable_tools': sources})
+        lint = (f'python -m pylint {relevant} --disable=all --enable=E,W,C,R --score=n '
+                '2>&1 | grep -v missing-module-docstring')
+        check = f'timeout 600 python -m pytest {relevant} -q -k verbose -p no:cacheprovider 2>&1 | tail -1'
+        for command in (check, f'cd /ws && {lint}; echo "--- tests ---"; {check}; echo "--- diff ---"; git diff'):
+            with self.subTest(command=command):
+                matched = policy.match(ap.CandidateFacts._from_raw({'tool_calls': [bash(command)]}),
+                                       ap.AuthoritySuffix._from_raw({}), candidate, [],
+                                       ap.ActionFreshness._from_raw({}), workspace, [], [])
+                reuse, = matched.reusable_tools
+                self.assertEqual(reuse.sources, (ap.ToolReuseSource(relevant, 'pool'),))
+                if command != check:
+                    self.assertIn(lint, reuse.arguments['command'])
+                    self.assertTrue(reuse.arguments['command'].endswith('echo "--- diff ---"; git diff'))
+
     def test_registry_deduplicates_local_sibling_and_session_source_identities(self):
         fast = 'python -m pytest tests/test_cache.py -v'
         other = 'python -m pytest tests/test_other.py -v'

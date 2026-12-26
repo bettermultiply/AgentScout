@@ -48,6 +48,7 @@ class ReplayPlan:
     category: str
     units: tuple[TestUnit, ...]  # Attributed candidate outcomes; collection computes the intersection.
     needs_collection: bool  # The replay must collect authority units, even if no test ends up executing.
+    used_indices: tuple[int, ...] = ()  # Ordered input positions in the original cache list.
 
 
 class TestFrameworkAdapter(Protocol):
@@ -98,6 +99,7 @@ class AdapterRegistry:
             matched = [plan for plan in plans if plan and plan.category != 'legacy exact']
             if not matched:
                 return None
+            used = tuple(sorted({i for plan in matched for i in plan.used_indices}))
             multiple = len(matched) > 1
             parts = []
             for index, (segment, separator) in enumerate(segments):
@@ -105,7 +107,19 @@ class AdapterRegistry:
                 if plan in matched:
                     segment = plan.command[len(prefix):]
                     if multiple:
-                        segment = '{ ' + segment + '; } < "$_ascout_input"'
+                        if plan.used_indices == used:
+                            segment = '{ ' + segment + '; } < "$_ascout_input"'
+                        else:
+                            positions = tuple(used.index(i) for i in plan.used_indices)
+                            # Project the ordered wire envelope without copying the replay
+                            # module again (shell arguments have a per-argument size limit).
+                            project = shlex.join((sys.executable, '-c',
+                                'import json,sys\n'
+                                'try: rows=json.load(sys.stdin)["sources"]\n'
+                                'except (ValueError,KeyError,TypeError): sys.exit(0)\n'
+                                f'if isinstance(rows,list) and len(rows)=={len(used)}: '
+                                f'print(json.dumps({{"sources":[rows[i] for i in {positions!r}]}}))'))
+                            segment = '{ ' + segment + '; } < <(' + project + ' < "$_ascout_input")'
                 parts.append(segment + separator)
             replay = ''.join(parts)
             if multiple:
@@ -113,7 +127,7 @@ class AdapterRegistry:
                           'trap \'rm -f -- "$_ascout_input"\' EXIT; '
                           'cat > "$_ascout_input" || exit $?; ' + replay + ' )')
             return ReplayPlan(prefix + replay, 'compound', tuple(unit for plan in matched for unit in plan.units),
-                              any(plan.needs_collection for plan in matched))
+                              any(plan.needs_collection for plan in matched), used)
         elif before_stash_only:
             return None
         runs = tuple(replace(run, command=stash[0] + stash[2]) if (stash := _stash(run.command, workspace)) else run
@@ -142,8 +156,8 @@ class AdapterRegistry:
                     if shell is None:
                         continue
                     plan = ReplayPlan(_script(shell, '_copy_replay',
-                                              (fingerprints, (index,), shell.argv)),
-                                      'legacy exact', (), False)
+                                              ((fingerprints[index],), (0,), shell.argv)),
+                                      'legacy exact', (), False, (index,))
                     break
         if plan and authority:
             if not plan.command.startswith(authority[0]):
@@ -313,10 +327,11 @@ def _readonly_segments(segments):
         segment = segment.strip()
         safe_segment, _ = _temporary_redirect(segment)
         tokens = [word for word, _ in _words(safe_segment.strip())]
+        if is_non_mutating_verification(segment):
+            continue
         if not tokens:
             stripped = safe_segment.strip()
-            if (stripped.startswith('echo ') or stripped.startswith('python -c ')
-                    or is_non_mutating_verification(segment)):
+            if stripped.startswith('echo ') or stripped.startswith('python -c '):
                 continue
             return False
         if tokens and ('pytest' in tokens or tokens[0] == 'pytest'):
@@ -330,7 +345,6 @@ def _readonly_segments(segments):
                 for token in tokens[1:]):
             continue
         if (tokens[0] == 'echo' and not any(word == '|' for word in tokens)
-                or is_non_mutating_verification(segment)
                 or is_readonly_action('bash', {'command': segment})):
             continue
         return False
@@ -652,7 +666,8 @@ class PytestAdapter:
             counts, units = report
             exact = _same(a, b)
             if exact and a.verbosity == b.verbosity:
-                return ReplayPlan(_script(b, '_copy_replay', (fingerprints, (index,), b.argv)), 'exact', units or (), False)
+                return ReplayPlan(_script(b, '_copy_replay', ((fingerprints[index],), (0,), b.argv)),
+                                  'exact', units or (), False, (index,))
             quiet = units is None
             # Without verbose rows, collection recovers node IDs but cannot
             # tell which of those nodes was skipped, xfailed, or xpassed.
@@ -676,8 +691,10 @@ class PytestAdapter:
         if not category:
             return None
         needs_collection = any(spec and (not spec[2] or spec[1]) for spec in config)
-        script = _script(b, '_pytest_replay', (fingerprints, config, b.argv, b.verbosity, b.first))
-        return ReplayPlan(script, category, tuple(_merge_units((all_units,)).values()), bool(needs_collection))
+        used = tuple(i for i, spec in enumerate(config) if spec is not None)
+        script = _script(b, '_pytest_replay', (tuple(fingerprints[i] for i in used), [config[i] for i in used],
+                                              b.argv, b.verbosity, b.first))
+        return ReplayPlan(script, category, tuple(_merge_units((all_units,)).values()), bool(needs_collection), used)
 
 
 def _merge_units(groups):
@@ -804,7 +821,8 @@ class _GenericAdapter:
             # Repeated executions can differ only in timing or presentation.
             # The newest usable source is sufficient for exact replay.
             index = indices[-1]
-            return ReplayPlan(_script(authority, '_copy_replay', (sources, (index,), authority.argv)), 'exact', (), False)
+            return ReplayPlan(_script(authority, '_copy_replay', ((sources[index],), (0,), authority.argv)),
+                              'exact', (), False, (index,))
         return None
 
 
@@ -1100,8 +1118,10 @@ def _target_plan(parse, cached, command, workspace):
     # authority command's timeout wrapper and its options.
     from .verification import _unwrap_timeout
     wrapper = shell.argv[:len(shell.argv) - len(_unwrap_timeout(shell.argv))] if rule[0] == 'pylint' else ()
-    config = sources, candidates, shell.argv, (*wrapper, *base, *selection), flag, equals, targets, rule
-    return ReplayPlan(_script(shell, '_target_replay', config), 'overlap', covered, False)
+    used = tuple(i for i, source in enumerate(sources) if source is not None)
+    config = ([sources[i] for i in used], [candidates[i] for i in used], shell.argv,
+              (*wrapper, *base, *selection), flag, equals, targets, rule)
+    return ReplayPlan(_script(shell, '_target_replay', config), 'overlap', covered, False, used)
 
 
 DEFAULT_REGISTRY = AdapterRegistry((PytestAdapter(), PylintAdapter(), _GenericAdapter()))

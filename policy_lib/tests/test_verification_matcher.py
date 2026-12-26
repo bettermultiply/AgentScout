@@ -20,6 +20,21 @@ OUTPUT = "============================== 1 passed in 0.01s =====================
 
 
 class CompoundReplayTests(unittest.TestCase):
+    def test_compound_projects_each_segments_compact_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = CachedRun('pytest tests/test_a.py -q', '1 passed in 0.01s\n', 0)
+            second = CachedRun('pytest tests/test_b.py -q', '2 passed in 0.02s\n', 0)
+            unrelated = CachedRun('pytest tests/test_c.py -q', '3 passed in 0.03s\n', 0)
+            plan = DEFAULT_REGISTRY.match((unrelated, first, second),
+                                          f'{second.command}; echo ---; {first.command}', directory)
+            self.assertEqual(plan.used_indices, (1, 2))
+            stdin = json.dumps({'sources': [{'text': run.output_text, 'exit_code': 0, 'is_error': False}
+                                            for run in (first, second)]})
+            replay = subprocess.run(['bash', '-c', plan.command], cwd=directory, input=stdin,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual((replay.returncode, replay.stdout, replay.stderr),
+                             (0, second.output_text + '---\n' + first.output_text, ''))
+
     def test_timeout_wrapped_pytest_reuses_subset_and_preserves_remainder_deadline(self):
         with tempfile.TemporaryDirectory() as directory:
             tests = Path(directory, 'tests')
