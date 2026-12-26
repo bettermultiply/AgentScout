@@ -885,5 +885,207 @@ class OrchestrateTest(unittest.TestCase):
                          plan2['last_round_gap_analysis'])
 
 
+    def _seed_historical_run(self, events, run_id='seed-run', instance=None):
+        instance = instance or STANDARDS['matrix'][0]
+        run_dir = self.root / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / 'events.jsonl').write_text(''.join(json.dumps(event) + '\n' for event in events))
+        row = dict(
+            run_id=run_id, instance=instance, policy='coding', model='mock', environment='mock',
+            driver='mock', thinking='high', live_benchmark=True, replay_full=False,
+            diagnostic_only=False, invalid=False, status='succeeded', acceptance_exit=0,
+            wall_seconds=10, cost=0.1, candidate_starts=0, snippets={}, failure_reason=None,
+            timing=dict(saved_tool_seconds=0.0, authority_tool_seconds=1.0,
+                        saved_model_seconds=0.0, authority_model_seconds=1.0,
+                        authority_model_count=1),
+            run_dir=str(run_dir),
+        )
+        corpus.dump(self.state / 'corpus.json',
+                    dict(version=2, runs=[row], overview=dict(errors=[])))
+        return run_dir
+
+    def test_claim_rejected_low_gain_stops_before_implementer(self):
+        events = [
+            dict(message='task_started', t_ms=0),
+            dict(message='action_started', branch_id='authority', action_id='m1',
+                 action_kind='model_inference', t_ms=0, arguments={'model': 'mock'}),
+            dict(message='action_finished', branch_id='authority', action_id='m1',
+                 action_kind='model_inference', t_ms=1000, status='succeeded'),
+            dict(message='action_started', branch_id='authority', action_id='t1',
+                 action_kind='tool_execution', t_ms=1000, name='bash',
+                 arguments={'command': 'pytest -q'}),
+            dict(message='action_finished', branch_id='authority', action_id='t1',
+                 action_kind='tool_execution', t_ms=2000, status='succeeded'),
+            dict(message='task_completed', branch_id='authority', t_ms=2000, status='succeeded'),
+        ]
+        self._seed_historical_run(events)
+        plan = {
+            'decision': 'continue', 'direction': 'fix writes', 'objective': 'fix writes',
+            'kind': 'general_logic', 'design': 'x',
+            'gain_upper_bound': {'metric': 'tool_mask', 'value': 0.5, 'unit': 'ratio', 'basis': 'x'},
+            'track': 'local_fact_table',
+            'claim': {'target_filter': {'action_type': 'write_tool'},
+                      'decision_surface': 'tool masking',
+                      'expected_transition': 'mask writes',
+                      'non_regression_scope': {'benefited': True}},
+        }
+        env = self.base_env(MOCK_PLANNER_RESPONSE=json.dumps(plan))
+        code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all',
+                                    '--dry-run', env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']),
+                         ('stopped', 'claim_rejected_low_gain'))
+        roles = [call['role'] for call in self.calls()]
+        self.assertEqual(roles, ['planner'])
+        folder = board.round_dir(self.state, board.cursor(self.state))
+        evaluation = corpus.load(folder / 'claim_evaluation.json')
+        self.assertTrue(evaluation['rejected'])
+        self.assertEqual(evaluation['matched_count'], 0)
+        self.assertEqual(board.cursor(self.state)['stage'], 'propose')
+
+    def test_holistic_exploration_validation_and_pilot_instances(self):
+        missing = {
+            'decision': 'continue', 'direction': 'holistic', 'objective': 'holistic',
+            'kind': 'general_logic', 'design': 'x',
+            'gain_upper_bound': {'metric': 'tool_mask', 'value': 0.5, 'unit': 'ratio', 'basis': 'x'},
+            'track': 'holistic_exploration',
+        }
+        env = self.base_env(MOCK_PLANNER_RESPONSE=json.dumps(missing))
+        code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all',
+                                    '--dry-run', env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']),
+                         ('stopped', 'holistic_exploration_incomplete'))
+        self.assertNotIn('implementer', [call['role'] for call in self.calls()])
+
+        self.reset()
+        live_calls = []
+        fake_live = fake_live_factory(self.root, self.bench, self.experiments, live_calls)
+        pilot = STANDARDS['matrix'][0]
+        valid = dict(
+            missing, track='holistic_exploration',
+            timeline_basis='compress model wait by 2s per task',
+            pilot_instances=[pilot],
+            fact_table_gap=['model latency dimension'],
+        )
+        env = self.base_env(MOCK_PLANNER_RESPONSE=json.dumps(valid))
+        with patch.object(verify, 'verify', side_effect=[
+                (0, dict(exit_code=0, duration_seconds=0.01)),
+                (0, dict(exit_code=0, duration_seconds=0.02)),
+            ]), patch.object(orchestrate, 'run_live_instance', side_effect=fake_live):
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all',
+                                        '--model', 'mock', '--spec-model', 'mock', env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']), ('completed', 'max_rounds'))
+        self.assertEqual(live_calls, [pilot])
+
+    def test_formal_claim_verification_blocks_conflicting_claim_before_coding(self):
+        plan = {
+            'decision': 'continue', 'direction': 'write change', 'objective': 'write change',
+            'kind': 'general_logic', 'design': 'x',
+            'gain_upper_bound': {'metric': 'tool_mask', 'value': 0.5, 'unit': 'ratio', 'basis': 'x'},
+            'track': 'local_fact_table',
+            'claim': {'target_filter': {'action_type': 'write_tool'},
+                      'decision_surface': 'write surface',
+                      'expected_transition': 'change writes',
+                      'non_regression_scope': {'action_type': 'write_tool'}},
+        }
+        env = self.base_env(MOCK_PLANNER_RESPONSE=json.dumps(plan))
+        code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all',
+                                    '--dry-run', env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']),
+                         ('stopped', 'formal_verification_failed'))
+        self.assertEqual([call['role'] for call in self.calls()], ['planner'])
+        folder = board.round_dir(self.state, board.cursor(self.state))
+        formal = corpus.load(folder / 'formal_claim_verification.json')
+        self.assertFalse(formal['passed'])
+        self.assertTrue(any(isinstance(c, dict) and c.get('solver') == 'z3'
+                            for c in formal['counterexamples']))
+
+    def test_layer0_formal_failure_feeds_counterexamples_to_retry_loop(self):
+        passed = dict(passed=True, status='passed', tool='formal_verify',
+                      checked_properties=['invariants'], counterexamples=[], unavailable=[])
+        failed = dict(passed=False, status='failed', tool='formal_verify',
+                      checked_properties=['invariants'],
+                      counterexamples=['minimal-counterexample'], unavailable=[])
+        with patch.object(orchestrate.formal_verify, 'verify_claim',
+                          side_effect=[passed, failed, passed]), \
+                patch.object(verify, 'verify', side_effect=[
+                    (0, dict(exit_code=0, duration_seconds=0.01)),
+                    (0, dict(exit_code=0, duration_seconds=0.02)),
+                ]), patch.object(orchestrate, 'run_live_instance') as live:
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all',
+                                        '--dry-run')
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']), ('stopped', 'dry_run'))
+        implementers = [call for call in self.calls() if call['role'] == 'implementer']
+        self.assertEqual([call['count'] for call in implementers], [1, 2])
+        self.assertIn('minimal-counterexample', implementers[1]['prompt'])
+        live.assert_not_called()
+
+    def test_fact_table_diagnose_cli_and_bidirectional_deviation(self):
+        live_calls = []
+        fake_live = fake_live_factory(self.root, self.bench, self.experiments, live_calls)
+        plan = {
+            'decision': 'continue', 'direction': 'mask pytest', 'objective': 'mask pytest',
+            'kind': 'general_logic', 'design': 'x',
+            'last_round_gap_analysis': 'first round',
+            'findings': {'optimizations': ['mask pytest'], 'bugs': [], 'new_ideas': []},
+            'gain_upper_bound': {'metric': 'tool_mask', 'value': 0.8, 'unit': 'ratio',
+                                 'basis': 'saved/(saved+authority)'},
+            'track': 'local_fact_table',
+            'claim': {'target_filter': {'action_type': 'test_build_tool'},
+                      'decision_surface': 'tool masking',
+                      'expected_transition': 'mask pytest',
+                      'non_regression_scope': {}},
+        }
+        env = self.base_env(MOCK_PLANNER_RESPONSE=json.dumps(plan))
+        with patch.object(verify, 'verify', side_effect=[
+                (0, dict(exit_code=0, duration_seconds=0.01)),
+                (0, dict(exit_code=0, duration_seconds=0.02)),
+            ]), patch.object(orchestrate, 'run_live_instance', side_effect=fake_live):
+            code, result = self.run_cli('orchestrate', '--max-rounds', '1', '--focus', 'all',
+                                        '--model', 'mock', '--spec-model', 'mock', env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual((result['status'], result['reason']), ('completed', 'max_rounds'))
+        folder = self.state / 'rounds/0001'
+        deviation = corpus.load(folder / 'deviation.json')
+        self.assertEqual(deviation['classification'], 'underperformed')
+        self.assertEqual(deviation['fact_version'], '1.0')
+        self.assertIn('attribution_consistency', deviation)
+        self.assertIn('distribution_shift', deviation)
+        self.assertIn('cross_task_replication', deviation)
+        self.assertIn('coincidence_flags', deviation)
+        self.assertGreater(deviation['round_fact_row_count'], 0)
+        self.assertAlmostEqual(
+            deviation['attribution_consistency']['target_saved_seconds'], 0.3 * len(STANDARDS['matrix']))
+        self.assertEqual(deviation['cross_task_replication']['tasks_total'], len(STANDARDS['matrix']))
+
+        code, diag = self.run_cli('diagnose', '--focus', 'all')
+        self.assertEqual(code, 0)
+        self.assertIn('fact_table', diag)
+        self.assertEqual(diag['fact_table']['fact_version'], '1.0')
+        self.assertIn('time_shares', diag)
+        self.assertIn('timeline_summary', diag)
+        self.assertIn('relative_to_tool', diag['time_shares'])
+        self.assertIn('relative_to_model', diag['time_shares'])
+        self.assertIn('relative_to_total', diag['time_shares'])
+
+        code, facts = self.run_cli('facts')
+        self.assertEqual(code, 0)
+        self.assertEqual(facts['fact_version'], '1.0')
+        self.assertGreater(facts['row_count'], 0)
+        self.assertTrue(all(row['fact_version'] == '1.0' for row in facts['rows']))
+
+        claim = json.dumps({'target_filter': {'action_type': 'test_build_tool'},
+                            'non_regression_scope': {}})
+        code, evaluated = self.run_cli('evaluate-claim', '--claim', claim)
+        self.assertEqual(code, 0)
+        self.assertEqual(evaluated['fact_version'], '1.0')
+        self.assertGreater(evaluated['matched_count'], 0)
+        self.assertIn('realistic_saved_seconds', evaluated)
+
+
 if __name__ == '__main__':
     unittest.main()
