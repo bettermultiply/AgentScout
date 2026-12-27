@@ -59,6 +59,7 @@ impl Prepared {
         let policy_record = policy.record(&selected_policy)?;
         tree.metrics.clone_from(&policy.metrics);
         tree.ignore_globs.clone_from(&policy.ignore_globs);
+        tree.session_tool_reuse_enabled = policy.session_tool_reuse_rule().is_some();
         let models = run_dir.join("models.json");
         if let Some(source) = &settings.models {
             use std::io::Write;

@@ -15,6 +15,14 @@ OUTCOMES = ('Promote', 'Salvage', 'Yield', 'Discard', 'Reuse')
 POOLS = ('replay_full', 'diagnostic_only', 'live_benchmark', 'invalid')
 
 
+def reuse_pair(row):
+    if not isinstance(row, dict):
+        return None
+    sources = row.get('sources') or []
+    source = sources[0].get('action_id') if sources and isinstance(sources[0], dict) else row.get('source_action_id')
+    target = row.get('target_action_id')
+    return (source, target) if source and target else None
+
 def startup_failed(row):
     return bool(row.get('startup_failure')) or not row['timing']['authority_model_count']
 
@@ -168,7 +176,7 @@ def events(run):
         if 'sent_reuse_tool_result' in e or e.get('disposition') == 'Salvage':
             applied = (e['sent_reuse_tool_result'] if 'sent_reuse_tool_result' in e
                        else (e.get('part') or {}).get('reuse_tool_result'))
-            reuses.update((r['source_action_id'], r['target_action_id']) for r in applied or [])
+            reuses.update(pair for r in applied or [] if (pair := reuse_pair(r)))
         if (msg == 'phase_timing' and e.get('phase') == 'policy_evaluation' and branch in (None, authority)
                 and e.get('decision') in ('admit.check', 'select', 'match', 'dispose', 'extent', 'effect')
                 and e.get('started_at_ms') is not None and e.get('ended_at_ms') is not None):

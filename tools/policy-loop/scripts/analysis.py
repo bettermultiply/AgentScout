@@ -42,6 +42,15 @@ def _as_list(value):
     return list(value) if isinstance(value, (list, tuple, set)) else [value]
 
 
+def reuse_pair(row):
+    if not isinstance(row, dict):
+        return None
+    sources = row.get("sources") or []
+    source = sources[0].get("action_id") if sources and isinstance(sources[0], dict) else row.get("source_action_id")
+    target = row.get("target_action_id")
+    return (source, target) if source and target else None
+
+
 def _num(value, default=0.0):
     try:
         return float(value)
@@ -232,8 +241,10 @@ def _record_evidence(records):
                     data = (value.get(op) or {}) if isinstance(value, dict) else {}
                     if isinstance(data, dict):
                         for item in data.get("reuse") or []:
-                            if isinstance(item, dict) and item.get("source_action_id") and item.get("target_action_id"):
-                                reuse_pairs.append((item["source_action_id"], item["target_action_id"]))
+                            if isinstance(item, dict):
+                                pair = reuse_pair(item)
+                                if pair:
+                                    reuse_pairs.append(pair)
                 if "admit" in str(kind).lower() or "admit" in text:
                     if any(token in text for token in ("reject", "deny", "denied", "refuse")):
                         if row_branch:
@@ -453,10 +464,9 @@ def _extract_actions_and_chances(events, evidence):
             if isinstance(applied, list):
                 for item in applied:
                     if isinstance(item, dict):
-                        source = item.get("source_action_id")
-                        target = item.get("target_action_id")
-                        if source and target and (source, target) not in evidence["reuse_pairs"]:
-                            evidence["reuse_pairs"].append((source, target))
+                        pair = reuse_pair(item)
+                        if pair and pair not in evidence["reuse_pairs"]:
+                            evidence["reuse_pairs"].append(pair)
             continue
 
         kind = event.get("action_kind") or obs.get("action_kind")

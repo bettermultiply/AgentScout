@@ -129,6 +129,7 @@ rules:
     effect: test_ahead_effect
     match:
       function: test_ahead_match
+      session_tool_reuse: true
       history: {mode: transcript_tail, max_entries: 16}
     dispose: test_ahead_dispose
   - name: bash_verification

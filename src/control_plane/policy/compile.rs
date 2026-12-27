@@ -245,6 +245,8 @@ pub(super) enum MatchBinding {
 #[serde(deny_unknown_fields)]
 pub(super) struct MatchOptions {
     pub(super) outcome: Option<String>,
+    #[serde(default)]
+    pub(super) session_tool_reuse: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1048,6 +1050,13 @@ impl CompiledPolicy {
         }
     }
 
+    pub(crate) fn session_tool_reuse_rule(&self) -> Option<&str> {
+        self.rules.iter().find_map(|rule| match &rule.decisions.get(&Decision::Match) {
+            Some(Binding::Match(MatchBinding::Python(binding))) if binding.options.session_tool_reuse => Some(rule.name.as_str()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn rule_names(&self) -> impl Iterator<Item = &str> {
         self.rules.iter().map(|rule| rule.name.as_str())
     }
@@ -1733,25 +1742,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn coding_policy_does_not_bind_declarative_effects_to_model_explore() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/policy/coding/policy.yaml");
+    fn declarative_effects_do_not_bind_to_python() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("effects.py"),
+            "def effect(effect):\n    pass\n\ndef custom_effect(effect):\n    pass\n",
+        ).unwrap();
+        let path = dir.path().join("policy.yaml");
+        std::fs::write(&path, r#"version: 1
+language: python
+files: [effects.py]
+select: {max_active_candidates: 1}
+rules:
+  - name: allow_all
+    predict: {draft: {model: testing/fake}}
+    extent: {max_steps: 1}
+    match: {exact: tool_calls}
+    effect: allow
+  - name: deny_writes
+    predict: {draft: {model: testing/fake}}
+    extent: {max_steps: 1}
+    match: {exact: tool_calls}
+    effect: {tools: {edit: deny, write: deny}, default: allow}
+  - name: explicit_python
+    predict: {draft: {model: testing/fake}}
+    extent: {max_steps: 1}
+    match: {exact: tool_calls}
+    effect: custom_effect
+"#).unwrap();
         let policy = PolicyEngine::default().compile(&path).unwrap();
-        for name in ["baseline_verification", "test_ahead", "bash_verification"] {
+        for (name, tools) in [
+            ("allow_all", BTreeMap::new()),
+            ("deny_writes", BTreeMap::from([
+                ("edit".into(), EffectMode::Deny),
+                ("write".into(), EffectMode::Deny),
+            ])),
+        ] {
             let rule = policy.rules.iter().find(|rule| rule.name == name).unwrap();
             let (options, custom) = rule.effect();
             assert!(!custom, "{name} unexpectedly bound to Python");
-            assert_eq!(options.default, Some(EffectMode::Allow));
-            if name == "baseline_verification" {
-                assert_eq!(options.tools, BTreeMap::from([
-                    ("edit".into(), EffectMode::Deny),
-                    ("write".into(), EffectMode::Deny),
-                ]));
-            }
+            assert_eq!(options.default, Some(EffectMode::Allow), "{name}");
+            assert_eq!(options.tools, tools, "{name}");
         }
-        let model_explore = policy.rules.iter().find(|rule| rule.name == "model_explore").unwrap();
-        let python = model_explore.decisions[&Decision::Effect].python().unwrap();
-        assert_eq!(python.file, "decisions.py");
-        assert_eq!(python.function, "model_explore_effect");
+        let rule = policy.rules.iter().find(|rule| rule.name == "explicit_python").unwrap();
+        let python = rule.decisions[&Decision::Effect].python().unwrap();
+        assert_eq!(python.file, "effects.py");
+        assert_eq!(python.function, "custom_effect");
+    }
+
+    #[test]
+    fn coding_policy_binds_explicit_effects_and_session_tool_reuse() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/policy/coding/policy.yaml");
+        let policy = PolicyEngine::default().compile(&path).unwrap();
+        for (name, file, function) in [
+            ("baseline_verification", "decisions.py", "baseline_effect"),
+            ("sandbox_trial", "sandbox_trial.py", "sandbox_trial_effect"),
+            ("model_explore", "decisions.py", "model_explore_effect"),
+            ("test_ahead", "decisions.py", "test_ahead_effect"),
+            ("bash_verification", "decisions.py", "verification_effect"),
+        ] {
+            let rule = policy.rules.iter().find(|rule| rule.name == name).unwrap();
+            let python = rule.decisions[&Decision::Effect].python().unwrap();
+            assert_eq!(python.file, file, "{name}");
+            assert_eq!(python.function, function, "{name}");
+        }
+        assert_eq!(policy.session_tool_reuse_rule(), Some("test_ahead"));
     }
 
     #[test]

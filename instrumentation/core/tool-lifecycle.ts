@@ -20,7 +20,7 @@ export type ToolExecutionRecord = {
 };
 
 export type ToolReuseMapping = {
-    source_action_id: string;
+    sources: {branch_id?: string; action_id: string}[];
     target_action_id: string;
     model_action_id?: string;
     arguments?: unknown;

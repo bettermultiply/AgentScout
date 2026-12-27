@@ -2,9 +2,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
+import os
+import shlex
+import subprocess
 from typing import Any
 
 import ascout_policy as ap
+from ascout_policy.repo_profile import RepoProfile, detect_python_test_entry
+from ascout_policy.repo_test_index import RepoTestIndex
+from ascout_policy.verification_matcher import (
+    CachedRun, _join_continuations, registry_with_runner_specs,
+)
+
 from ascout_policy.guards import check_workspace_effect, is_workspace_write, last_turn_authority_tools, record_wrote_workspace
 from ascout_policy.info_match import is_readonly_action
 from ascout_policy.readonly_salvage import truncate_text
@@ -18,16 +28,114 @@ from ascout_policy.verification import (
     is_verification_call,
     is_verification_entry,
     match_verification_calls,
-    tool_succeeded,
     verification_entry_outcome,
+    verification_outcome,
     verification_output_covers,
-    verification_pipe_filter,
     verification_ran_all_commands,
-    verification_remainder,
     verification_tail,
 )
 
+_INDEX_CACHE: dict[str, RepoTestIndex] = {}
 _FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
+
+
+def _prediction_candidates(history: ap.History, changed: Sequence[str], workspace: str,
+                           *, full: bool = False) -> tuple[list[str], list[str]]:
+    if not workspace or not changed:
+        return [], []
+    root = Path(workspace).resolve()
+    key = str(root)
+    index = _INDEX_CACHE.get(key)
+    if index is None:
+        nearby = []
+        for change in (() if full else changed):
+            path = root / change
+            if path.suffix != '.py' or not path.is_relative_to(root) or '..' in path.parts:
+                continue
+            if path.name.startswith('test_') or path.name.endswith('_test.py'):
+                paths = (path,)
+            else:
+                parent = path.parent
+                paths = (directory / name for directory in (parent, parent / 'tests', parent.parent / 'tests')
+                         if directory.is_relative_to(root)
+                         for name in (f'test_{path.stem}.py', f'{path.stem}_test.py'))
+            for test in paths:
+                if test.is_file() and test.resolve() == test:
+                    nearby.append(test.relative_to(root).as_posix())
+        if nearby:
+            matches = list(dict.fromkeys(nearby))
+            return matches, sorted(matches)
+        try:
+            index = RepoProfile.load(workspace).index
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
+            try:
+                index = RepoTestIndex.build(workspace)
+            except (OSError, ValueError, RuntimeError):
+                return [], []
+        if os.path.isdir(workspace):
+            _INDEX_CACHE[key] = index
+    index.update(changed_paths=changed)
+    ranked = index.affected_tests(changed)
+    tests = index.test_files
+    recent = {}
+    for entry in reversed(history):
+        if entry.source_branch_id is not None:
+            continue
+        if entry.tool_name in ('read', 'grep', 'edit'):
+            paths = [entry.arguments.get('path')]
+        elif entry.tool_name == 'bash':
+            try:
+                lexer = shlex.shlex(str(entry.arguments.get('command') or ''), posix=True, punctuation_chars=True)
+                lexer.whitespace_split = True
+                words = list(lexer)
+            except ValueError:
+                continue
+            paths = words if any(Path(word).name in ('pytest', 'py.test') for word in words) else []
+        else:
+            continue
+        for path in paths:
+            if isinstance(path, str):
+                file = root / path.partition('::')[0]
+                if file.is_relative_to(root) and (relative := file.relative_to(root).as_posix()) in tests:
+                    recent.setdefault(relative, len(recent))
+    return [item.path for item in sorted(ranked, key=lambda item: (
+        item.reason != 'changed_test', recent.get(item.path, len(recent)),
+    ))], sorted(tests)
+
+
+def _bounded_test_suite(root: Path, leaf: str) -> str | None:
+    path = Path(leaf)
+    if not (root / path).is_file():
+        return None
+    # Probe at most the two enclosing functional directories, never a top-level package.
+    parents = [parent for parent in path.parents if len(parent.parts) >= 2 and parent.name != 'tests'][:2]
+    scanned = 0
+    widest = None
+    for parent in parents:
+        count = 0
+        pending = [root / parent]
+        try:
+            while pending and count <= 30:
+                with os.scandir(pending.pop()) as entries:
+                    for entry in entries:
+                        scanned += 1
+                        if scanned > 4096 or 'benchmark' in entry.name.lower() or entry.is_symlink():
+                            raise ValueError
+                        if entry.name.startswith('.') or entry.name == '__pycache__':
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif entry.name.endswith('.py') and (entry.name.startswith('test_') or entry.name.endswith('_test.py')):
+                            count += 1
+                            if count > 30:
+                                break
+        except (OSError, ValueError):
+            break
+        if count > 30:
+            break
+        if count >= 2:
+            widest = parent.as_posix()
+    return widest
 
 
 def _completed_tool_actions(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.ToolRecord]:
@@ -159,7 +267,7 @@ def _edit_epoch(history: ap.History, action_writes: ap.ActionWrites, workspace: 
         if record_wrote_workspace(writes_by_action.get(entry.action_id), workspace):
             epoch_id = entry.action_id or 'none'
             break
-        if cmd and len(checks) < 6 and (is_verification_entry(entry) or contains_verification(cmd)):
+        if cmd and (is_verification_entry(entry) or contains_verification(cmd)):
             checks[verification_tail(cmd) or cmd] = None
     return epoch_id, list(reversed(checks))
 
@@ -179,19 +287,15 @@ def admit(
         for entry in last_turn
     ):
         return False
-    epoch_id, _ = _edit_epoch(history, action_writes, workspace)
-    return not (policy_state is not None and policy_state.get('test_ahead_epoch_edit_id') == epoch_id
-                and (policy_state.get('test_ahead_epoch_count') or 0) >= 2)
+    return True
 
 
 def predict(
     history: ap.History, action_writes: ap.ActionWrites, workspace: str, policy_state: ap.PolicyState,
-) -> ap.WithState[ap.PredictBatch]:
+) -> ap.WithState[ap.PredictBatch | ap.Abstain]:
     epoch_id, already_ran = _edit_epoch(history, action_writes, workspace)
     prior_count = ((policy_state.get('test_ahead_epoch_count') or 0)
                    if policy_state.get('test_ahead_epoch_edit_id') == epoch_id else 0)
-    if prior_count >= 2:
-        return ap.WithState(ap.PredictBatch([]), {})
     if not already_ran:
         guidance = (
             'If verification is next, emit one bash call with no extra text. Run the targeted '
@@ -211,9 +315,70 @@ def predict(
             'Emit one bash call running it directly without piping or redirecting. '
             'Do not edit or repeat any check listed above. Otherwise stop immediately without a tool call.'
         )
-    return ap.WithState(ap.PredictBatch([
-        ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'), candidate_guidance=guidance),
-    ]), {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1})
+    prior_targets = list(policy_state.get('test_ahead_epoch_targets', ())) if prior_count else []
+    changed = [path for record in action_writes.by_action if record_wrote_workspace(record, workspace)
+               for path in record.published_paths]
+    ranked, tests = _prediction_candidates(history, changed, workspace)
+    entry = detect_python_test_entry(workspace) if ranked else None
+
+    def label(path):
+        if not entry:
+            return path
+        target = Path(path)
+        if target.is_absolute() or not target.is_relative_to('tests'):
+            return None
+        parts = target.relative_to('tests').with_suffix('').parts if target != Path('tests') else ()
+        return '.'.join(parts) if parts and all(part.isidentifier() for part in parts) else None
+
+    def command_for(group, *, verbose):
+        if entry:
+            return shlex.join(('python', entry, *(label(p) for p in group), *(('-v', '2') if verbose else ())))
+        return 'python -m pytest ' + ('-v -p no:cacheprovider ' if verbose else '') + shlex.join(group)
+
+    def eligible(path):
+        return (label(path) is not None and 'benchmark' not in path.lower()
+                and not any(Path(path).is_relative_to(previous) for previous in prior_targets)
+                and not any(covers_verification(cmd, command_for([path], verbose=False), workspace)
+                            for cmd in already_ran))
+
+    targets = [path for path in ranked if eligible(path)][:1]
+    groups = [targets] if targets else []
+    if targets:
+        leaf = targets[0]
+        leaf_dir = Path(leaf).parent
+        wider = _bounded_test_suite(Path(workspace), leaf)
+        if wider and eligible(wider) and not any(Path(previous).is_relative_to(wider) for previous in prior_targets):
+            groups.append([wider])
+        else:
+            # A flat tests directory cannot be used as a functional subpackage.
+            # Load the graph on demand only for this layout, not on a nested miss.
+            if (len(ranked) < 3 and leaf_dir.name == 'tests' and len(leaf_dir.parts) <= 2
+                    and (Path(workspace) / leaf).is_file()):
+                ranked, tests = _prediction_candidates(history, changed, workspace, full=True)
+            related = [path for path in ranked if path != leaf and eligible(path)][:4]
+            if len(related) >= 2:
+                groups.append(related)
+    targets = [path for group in groups for path in group]
+    proposals = [ap.Proposal(
+        payload={'kind': 'predicted_tool_calls', 'tool_calls': [{'name': 'bash', 'arguments': {
+            'command': command_for(group, verbose=True),
+        }}]},
+        provenance=ap.Provenance(source='rule', label='test_ahead'),
+    ) for group in groups]
+    if not prior_count and tests:
+        guidance += ('\nOnly supplement dynamic or integration checks. Do not repeat dispatched tests: '
+                     + ', '.join(targets) + '\nRepository test files:\n' + '\n'.join(tests))
+    elif 1 <= prior_count <= 2 and already_ran and targets:
+        guidance += '\nDo not repeat the standalone checks already dispatched: ' + ', '.join(targets) + '.'
+    if not prior_count or (1 <= prior_count <= 2 and already_ran) or not (already_ran or prior_targets or targets):
+        proposals.append(ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'),
+                                     candidate_guidance=guidance))
+    patch = {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1}
+    if prior_targets or targets:
+        patch['test_ahead_epoch_targets'] = [*prior_targets, *targets]
+    result = ap.PredictBatch(proposals) if proposals else ap.Abstain(
+        'No new verification proposal for this edit epoch.')
+    return ap.WithState(result, patch)
 
 
 def effect(effect: ap.EffectAction) -> ap.Effect:
@@ -247,6 +412,78 @@ def extent(
             return ap.Extent.STOP
     return ap.Extent.CONTINUE
 
+
+def _reuse_tools(candidate, actions, calls, premise, workspace, registry, installed):
+    def installed_command(command, *, source=False):
+        return isinstance(command, str) and any(adapter.accepts(command, workspace, source=source) for adapter in installed)
+
+    records = [(item, None) for item in actions] if all(
+        _no_write_intent(item.tool_name, item.arguments)
+        or (item.tool_name == 'bash' and installed_command(item.arguments.get('command'), source=True))
+        for item in actions
+    ) else []
+    # Authority observations can inform summaries but are not live tool-reuse sources.
+    if premise == 'unmodified':
+        records.extend((ap.ToolRecord._from_raw(item), item['branch_id'])
+                       for item in (*candidate.sibling_reusable_tools,
+                                    *(getattr(candidate, 'session_reusable_tools', ()) or ()))
+                       if isinstance(item.get('branch_id'), str) and item['branch_id'].strip())
+    sources = []
+    seen = set()
+    for item, branch in records:
+        identity = (branch or candidate.branch.branch_id, item.action_id)
+        if identity in seen:
+            continue
+        source = _verification_command(item)
+        if source and is_non_mutating_verification(source):
+            code = verification_entry_outcome(item)
+        elif (item.tool_name == 'bash' and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
+              and installed_command(source := item.arguments.get('command'), source=True)):
+            code = verification_outcome(source, item.result if isinstance(item.result, Mapping) and item.result
+                                        else {'exit_code': item.exit_code})
+        else:
+            continue
+        if not item.action_id.strip() or code is None:
+            continue
+        result = item.result if isinstance(item.result, Mapping) else {}
+        is_error = result.get('is_error', item.is_error)
+        if ((type(is_error) is bool and is_error != (code != 0))
+                or any(isinstance(fields, Mapping) and fields.get('truncated')
+                       for fields in (result, result.get('details'), result.get('payload')))):
+            continue
+        # Local records expose both a capped summary and the original content.
+        output = entry_output(result) if 'content' in result else entry_output(item)
+        if code:
+            output = output.removesuffix(f'\n\nCommand exited with code {code}')
+        seen.add(identity)
+        sources.append((CachedRun(source, output, code), ap.ToolReuseSource(item.action_id, branch), item.arguments))
+    for target, command, args in calls:
+        selected = [(run, ref) for run, ref, source_args in sources if _same_shell_context(source_args, args)]
+        if not selected:
+            continue
+        runs, refs = zip(*selected)
+        command = _join_continuations(command)
+        plan = registry.match(runs, command, workspace, require_unmodified_prefix=(
+            not is_non_mutating_verification(command) and not installed_command(command)))
+        if plan is None or not plan.used_indices:
+            continue
+        refs = tuple(refs[i] for i in plan.used_indices)
+        reuse = (ap.ToolReuse(sources=refs, target_action_id=target) if plan.direct_copy and len(refs) == 1 else
+                 ap.ToolReuse(sources=refs, target_action_id=target,
+                              arguments={'command': plan.command}, output_position=plan.output_position))
+        return ap.Match.incompatible({'premise': premise, 'command_matched': True,
+                                      'partial_reuse': plan.partial_reuse}, reusable_tools=[reuse])
+    return None
+
+
+def _registry_match(candidate, sources, calls, claimed, premise, workspace):
+    """Compatibility shim for focused registry integration probes."""
+    raw = {field.name: getattr(candidate, field.name) for field in getattr(candidate, '__dataclass_fields__').values()}
+    candidate = ap.CandidateFacts._from_raw(raw)
+    registry, installed = registry_with_runner_specs(RepoProfile.cached_runner_specs(workspace), workspace)
+    calls = [(call.get('id'), (call.get('arguments') or {}).get('command'), call.get('arguments') or {})
+             for call in calls]
+    return _reuse_tools(candidate, sources, calls, premise, workspace, registry, installed)
 
 def match(
     authority: ap.CandidateFacts,
@@ -282,6 +519,40 @@ def match(
     if not calls and not pending_authority:
         return ap.Match.incompatible({'premise': premise})
 
+    claimed = set(authority.claimed_targets)
+    bash_calls = [(target, command, args) for call in calls
+                  if (call.get('name') or call.get('tool_name')) == 'bash'
+                  and isinstance(target := call.get('id'), str) and target.strip() and target not in claimed
+                  and isinstance(command := (args := call.get('arguments') or {}).get('command'), str)
+                  and command.strip()]
+    registry, installed = registry_with_runner_specs(RepoProfile.cached_runner_specs(workspace), workspace)
+    if cand is None and not actions:
+        for tool in candidate.active_tools:
+            args = tool.get('arguments') or {}
+            command = args.get('command')
+            if ((tool.get('name') or tool.get('tool_name')) == 'bash' and isinstance(command, str)
+                    and any(adapter.accepts(command, workspace, source=True) for adapter in installed)):
+                cand = None, command, args
+                break
+    if cand is not None:
+        action, cand_cmd, source_args = cand
+        if (premise == 'unmodified' and not candidate.yielded and candidate.full_acceptance_eligible
+                and len(calls) == len(bash_calls) == 1):
+            _, cmd, args = bash_calls[0]
+            source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
+            if (_same_shell_context(source_args, args) and is_non_mutating_verification(cmd)
+                    and match_verification_calls([source], [calls[0]], workspace=workspace)['matched']
+                    and verification_output_covers(cand_cmd, cmd)
+                    and (action is not None or covers_verification(cmd, cand_cmd, workspace))):
+                return ap.Match.compatible({'premise': premise, 'command_matched': True})
+        if action is None and candidate.tool_reuse_eligible:
+            for target, cmd, args in bash_calls:
+                if _same_shell_context(source_args, args) and registry.overlaps(cand_cmd, cmd, workspace):
+                    return ap.Match.incompatible({'premise': premise, 'command_matched': True,
+                                                  'verification_running': True, 'target_action_id': target})
+    if candidate.tool_reuse_eligible and (reuse := _reuse_tools(
+            candidate, actions, bash_calls, premise, workspace, registry, installed)):
+        return reuse
     if cand is None:
         details = {'has_candidate_verification': False}
         if (
@@ -296,77 +567,8 @@ def match(
         ):
             details.update(premise=premise, await_next=True)
         return ap.Match.incompatible(details)
-    action, cand_cmd, source_args = cand
-
-    claimed = set(authority.claimed_targets)
-    source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
-    matching_calls = [
-        (call['id'], auth_cmd)
-        for call in calls
-        if isinstance(call.get('id'), str) and call['id'] not in claimed
-        and is_non_mutating_verification(auth_cmd := _verification_command(call))
-        and match_verification_calls([source], [call], workspace=workspace)['matched']
-    ]
-    target_id = next((action_id for action_id, auth_cmd in matching_calls
-                      if verification_output_covers(cand_cmd, auth_cmd)
-                      and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))), None)
-    remainder = {}
-    if target_id is None and candidate.tool_reuse_eligible and (action is None or action.action_id.strip()):
-        exit_code = verification_entry_outcome(action) if action is not None else None
-        succeeded = action is None or (tool_succeeded(action) and exit_code == 0)
-        bash_calls = [call for call in calls if isinstance(call.get('id'), str) and call['id'].strip()
-                      and call['id'] not in claimed and (call.get('name') or call.get('tool_name')) == 'bash']
-        for call in bash_calls:
-            args = call.get('arguments') or {}
-            if action is None and not _same_shell_context(source_args, args):
-                continue
-            if split := verification_remainder(cand_cmd, args.get('command'), workspace,
-                                               succeeded=action is not None and succeeded):
-                target_id = call['id']
-                rest, position = split
-                remainder = {'arguments': {'command': rest}, 'output_position': position}
-                break
-        if target_id is None:
-            result = action.result if action is not None and isinstance(action.result, Mapping) else {}
-            truncated = any(isinstance(fields, Mapping) and fields.get('truncated')
-                            for fields in (result, result.get('details'), result.get('payload')))
-            # Before completion only match the command shape; recheck the actual output before reuse.
-            output = entry_output(action) if action is not None else ''
-            for call in bash_calls:
-                args = call.get('arguments') or {}
-                if not _same_shell_context(source_args, args):
-                    continue
-                if filter_cmd := verification_pipe_filter(
-                    cand_cmd, args.get('command'), workspace, output_text=output, truncated=truncated,
-                    exit_code=exit_code, succeeded=succeeded,
-                ):
-                    target_id = call['id']
-                    remainder = {'arguments': {'command': filter_cmd}, 'output_position': 'pipe'}
-                    break
-    details = {'premise': premise, 'command_matched': target_id is not None}
-    if target_id is not None:
-        if (
-            not remainder
-            and premise == 'unmodified'
-            and len(calls) == 1
-            and not candidate.yielded
-            and candidate.full_acceptance_eligible
-        ):
-            return ap.Match.compatible(details)
-        if action is None and candidate.tool_reuse_eligible:
-            return ap.Match.incompatible({
-                **details, 'verification_running': True, 'target_action_id': target_id,
-            })
-        if action is not None and candidate.tool_reuse_eligible:
-            return ap.Match.incompatible(
-                details,
-                reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id,
-                                             **remainder)],
-                salvageable_results=[
-                    ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
-                ],
-            )
-
+    action, cand_cmd, _ = cand
+    details = {'premise': premise, 'command_matched': False}
     if not calls:
         # An absent outcome is not a text-only turn.
         return ap.Match.incompatible({**details, 'await_next': True})
@@ -376,10 +578,12 @@ def match(
         if call.get('id') not in claimed
         and (call.get('name') or call.get('tool_name')) == 'bash'
         and isinstance(command := (call.get('arguments') or {}).get('command'), str)
-        and covers_verification_statement(cand_cmd, command, workspace, require_non_mutating=True)
+        and (covers_verification_statement(cand_cmd, command, workspace, require_non_mutating=True)
+             or is_non_mutating_verification(command) and match_verification_calls(
+                 [{'name': 'bash', 'arguments': {'command': cand_cmd}}], [call], workspace=workspace)['matched'])
     }
     # Unknown calls may still write. Wait for observed writes before handing off text.
-    if action is None or not (matching_calls or references) or not all(
+    if action is None or not references or not all(
         _no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'), references)
         for call in authority_tools
     ):
@@ -409,17 +613,37 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     dispositions: dict[str, ap.Disposition] = {}
     claimed_targets: set[str] = set()
     seen_notes: set[str] = set()
-
+    waits = {}
     for cand in candidates:
+        details = cand.match.details
+        if (not cand.is_finished and isinstance(details, Mapping) and details.get('verification_running')
+                and isinstance(target := details.get('target_action_id'), str)):
+            waits[cand.branch_id] = target
+    waiting_targets = set(waits.values())
+
+    def partial(cand):
+        return isinstance(cand.match.details, Mapping) and cand.match.details.get('partial_reuse') is True
+
+    # Full results take priority regardless of cohort order. A partial result
+    # can enter the session pool without consuming a target a running test may cover.
+    for cand in sorted(candidates, key=partial):
         if not (cand.candidate.tool_reuse_eligible and cand.match.reusable_tools):
             continue
-        reuses = [
-            reuse for reuse in cand.match.reusable_tools
-            if reuse.target_action_id not in claimed_targets
-        ]
+        unclaimed = [reuse for reuse in cand.match.reusable_tools if reuse.target_action_id not in claimed_targets]
+        reuses = [reuse for reuse in unclaimed if not partial(cand) or reuse.target_action_id not in waiting_targets]
         if not reuses:
+            if unclaimed:
+                dispositions[cand.branch_id] = ap.Yield()
             continue
-        source_ids = {reuse.source_action_id for reuse in reuses}
+        source_ids = {
+            source_id
+            for reuse in reuses
+            for source_id in (
+                [source.action_id for source in reuse.sources]
+                + [src.action_id for src in (reuse.sources or ())
+                   if src.branch_id in (None, cand.branch_id)]
+            )
+        }
         results = [res for res in cand.match.salvageable_results if res.id in source_ids]
         claimed_targets.update(reuse.target_action_id for reuse in reuses)
         dispositions[cand.branch_id] = ap.Salvage(results=results, reuse_tool_result=reuses)
@@ -436,13 +660,8 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
             res for res in cand.match.salvageable_results
             if not (res.notification in seen_notes or seen_notes.add(res.notification))
         ]
-        wait_target = details.get('target_action_id')
-        if (
-            not cand.is_finished
-            and details.get('verification_running')
-            and isinstance(wait_target, str)
-            and wait_target not in claimed_targets
-        ):
+        wait_target = waits.get(cand.branch_id)
+        if wait_target is not None and wait_target not in claimed_targets:
             claimed_targets.add(wait_target)
             dispositions[cand.branch_id] = ap.Wait()
         elif safe:

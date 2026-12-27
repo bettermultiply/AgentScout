@@ -25,7 +25,7 @@ export type ReusedToolEntry = {
     source: ToolExecutionResult;
     remainder?: ToolReuseMapping;
     pipeInput?: string;
-    origin: { command_id?: string; source_branch_id: string; source_action_id: string };
+    origin: { command_id?: string; source_branch_id: string; sources: { action_id: string }[] };
 };
 export type Branch = {
     id: string;

@@ -354,7 +354,7 @@ def match(
                 })
             return ap.Match.incompatible(
                 details,
-                reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id)],
+                reusable_tools=[ap.ToolReuse(sources=(ap.ToolReuseSource(action.action_id),), target_action_id=target_id)],
                 salvageable_results=[
                     ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
                 ],
@@ -450,7 +450,7 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
         ]
         if not reuses:
             continue
-        source_ids = {reuse.source_action_id for reuse in reuses}
+        source_ids = {source.action_id for reuse in reuses for source in reuse.sources}
         results = [res for res in cand.match.salvageable_results if res.id in source_ids]
         claimed_targets.update(reuse.target_action_id for reuse in reuses)
         dispositions[cand.branch_id] = ap.Salvage(results=results, reuse_tool_result=reuses)

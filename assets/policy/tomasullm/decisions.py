@@ -864,7 +864,7 @@ def _available_reuse(
                 and _call_key(item.record.tool_name, item.record.arguments) == call_key
             ):
                 pairs.append({
-                    'source_action_id': source,
+                    'sources': [{'action_id': source}],
                     'target_action_id': target,
                     'transfer_files': item.effect_kind == 'deferrable_write',
                 })
@@ -971,7 +971,8 @@ def match_runahead(
     valid_pairs: list[dict[str, Any]] = []
     accepted_sources: set[str] = set()
     for p in pairs:
-        src_id = p.get('source_action_id')
+        src = p.get('sources') or ()
+        src_id = src[0].get('action_id') if isinstance(src, (list, tuple)) and src and isinstance(src[0], Mapping) else None
         tgt_id = p.get('target_action_id')
         item = safe_by_id.get(src_id) if isinstance(src_id, str) else None
         if item is not None and isinstance(tgt_id, str) and item.prereqs.issubset(accepted_sources):
@@ -980,7 +981,7 @@ def match_runahead(
 
     reusable_tools = [
         ap.ToolReuse(
-            source_action_id=p['source_action_id'],
+            sources=(ap.ToolReuseSource(action_id=p['sources'][0]['action_id']),),
             target_action_id=p['target_action_id'],
         )
         for p in valid_pairs
@@ -1062,7 +1063,7 @@ def _dispose_one(
     if cand.tool_reuse_eligible and entry.match.reusable_tools:
         accepted_sources: set[str] = set()
         for reuse in entry.match.reusable_tools:
-            src_id = reuse.source_action_id
+            src_id = reuse.sources[0].action_id if reuse.sources else None
             res = salvage_by_id.get(src_id)
             req = set(prereqs_map.get(src_id) or ())
             if res is None or src_id in conflicted_ids or not req.issubset(accepted_sources):
@@ -1072,7 +1073,7 @@ def _dispose_one(
             accepted_sources.add(src_id)
 
     if pairs:
-        consumed = {p.source_action_id for p in pairs}
+        consumed = {p['sources'][0]['action_id'] for p in pairs if p.get('sources')}
         remaining = any(aid not in consumed and aid not in conflicted_ids for aid in safe_ids)
         if v_pred is not False and entry.yielded and (remaining or cand.active_tools):
             return ap.Yield(results=delivered, reuse_tool_result=pairs)

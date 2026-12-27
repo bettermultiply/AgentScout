@@ -1,8 +1,10 @@
 from collections.abc import Mapping, Sequence
 import ast
+import os
 import posixpath
 import re
 import shlex
+import stat
 from collections import Counter
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
@@ -11,14 +13,14 @@ from typing import Any
 from . import info_match as shell
 from .guards import bash_commands, is_scratch_write, is_workspace_write, record_wrote_workspace
 from .schema import ActionStatus, ActionWriteRecord, Admit, ForkTrigger, ToolRecord
-from .shell_parse import SHELL_TOKEN_RE, entry_output, strip_ansi
+from .shell_parse import SHELL_TOKEN_RE, entry_output, shell_token, strip_ansi
 from .shell_split import match_or_fork_trigger, split_pipeline_stages, top_level_statements
 
 _PYTHON = r'python(?:[23](?:\.\d+)?)?'
 _FRAMEWORKS = {'pytest', 'unittest'}
 _VARIABLE = r'\$(?:[A-Za-z_][A-Za-z_0-9]*|\{[A-Za-z_][A-Za-z_0-9]*\})'
 _ENV_VALUE = rf'''(?:[\w./:+,@%=-]|{_VARIABLE}|'[^'\n]*'|"(?:[^"\\$`\n]|{_VARIABLE})*")*'''
-_PYTHON_SHORT_FLAGS = r'-[BuO]+'
+_PYTHON_SHORT_FLAGS = r'-[Bu]+'
 _WARNING_ARG = r'''(?:[\w.:,]+|'[^'\n]+'|"[^"\\$`\n]+")'''
 _PYTHON_FLAGS = rf'(?:(?:{_PYTHON_SHORT_FLAGS}|-W[ \t]*{_WARNING_ARG})[ \t]+)*'
 _PYTHON_PREFIX = re.compile(rf'(?:[A-Za-z_][A-Za-z_0-9]*={_ENV_VALUE}[ \t]+)*'
@@ -31,11 +33,13 @@ def _strip_python_flags(args: Sequence[str]) -> list[str]:
     i = 0
     while i < len(args):
         arg = args[i]
-        if arg == '-W':
-            if i + 1 == len(args) or not args[i + 1] or args[i + 1].startswith('-'):
+        if arg == '-W' or arg.startswith('-W'):
+            spec = args[i + 1] if arg == '-W' and i + 1 < len(args) else arg[2:]
+            # Error filters can turn otherwise passing tests into failures.
+            if not re.fullmatch(r'(?:ignore|default|always|module|once)(?::[\w .:-]*)?', spec):
                 break
-            i += 2
-        elif arg.startswith('-W') or re.fullmatch(_PYTHON_SHORT_FLAGS, arg):
+            i += 2 if arg == '-W' else 1
+        elif re.fullmatch(_PYTHON_SHORT_FLAGS, arg):
             i += 1
         else:
             break
@@ -220,57 +224,73 @@ def _unwrap_timeout(words):
     return list(args) if re.fullmatch(duration, next(args, '')) else []
 
 
-def _command_parts(source):
-    parts = []
-    start = 0
-    for token in shell._shell_tokens(source):
-        if token['operator'] in (';', '\n'):
-            parts.append((source[start:token.start()].strip(), token['operator']))
-            start = token.end()
-    parts.append((source[start:].strip(), None))
-    return parts
+def _unwrap_group(command):
+    if not isinstance(command, str):
+        return command, False
+    command = command.strip()
+    subshell = False
+    while command:
+        if command.startswith('(') and not command.startswith('((') and (
+            token := shell_token(command, 0)
+        ) and token[1] == len(command):
+            subshell = True
+            command = command[1:-1].strip()
+        elif re.match(r'\{\s', command) and command.endswith('}'):
+            body = command[1:-1]
+            last = None
+            for last in SHELL_TOKEN_RE.finditer(body.rstrip(' \t')):
+                if last[0] in ('{', '}'):
+                    return command, subshell  # An inner brace may close this group instead.
+            if not last or last[0] not in (';', '\n') or body[last.end():].strip():
+                break
+            command = body[:last.start()].strip()
+        else:
+            break
+    return command, subshell
+
+
+def _temporary_output(path):
+    return (bool(re.fullmatch(r'/(?:var/)?tmp/[\w./-]+', path))
+            and all(part not in ('', '.', '..') for part in path.split('/')[1:]))
+
+
+def _outside_workspace(path, workspace):
+    # A link below /tmp may still point into the real workspace.
+    resolved = os.path.realpath(path)
+    if not _temporary_output(resolved):
+        return False
+    if workspace:
+        for root in (posixpath.abspath(workspace), os.path.realpath(workspace)):
+            if any(name == root or name.startswith(root.rstrip('/') + '/') for name in (path, resolved)):
+                return False
+    try:
+        metadata = os.stat(resolved)
+    except FileNotFoundError:
+        return True  # A new output file has no other names.
+    except OSError:
+        return False
+    return stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+
+
+def _log_target(source):
+    source = re.sub(r'[ \t]+2>&1[ \t]*$', '', source.strip())
+    # A TMPDIR expansion is not a literal path: the policy does not receive
+    # the Bash tool's environment and cannot know that it is outside the workspace.
+    [([log], separator)] = shell._shell_commands(source)
+    return log if not separator and _temporary_output(log) else None
 
 
 def _log_display(suffix, cwd):
     try:
-        if '&&' in suffix:
-            suffix = suffix.replace('&&', ';')
-        commands = _command_parts(suffix)
-        first, separator = commands[0]
-        if separator is None:
+        (target, separator), *remaining = _parts(suffix)
+        if not separator or not (log := _log_target(target)):
             return False
-        words = shlex.split(first)
-        if len(words) == 2 and words[0] == '2>&1':
-            first = ''
-            words = []
-        elif words[-1:] == ['2>&1']:
-            words.pop()
-            first = shlex.join(words)
-        if first:
-            [([log], _)] = shell._shell_commands(first)
-        else:
-            [([log], _)] = shell._shell_commands(commands[0][0].split('2>&1', 1)[0])
-        if not re.fullmatch(r'[\w./-]*\.log', log) or log.startswith('-'):
-            return False
-        log = shell._scope(log, cwd)
-        if log.startswith(('/', '../')) and not log.startswith('/tmp/'):
-            return False
-
-        remaining = commands[1:]
-        if len(remaining) == 1:
-            display, separator = remaining[0]
-            if separator or not display:
-                return False
-        elif len(remaining) == 3:
-            assignment, display, exiting = remaining
-            if assignment[1] is None or display[1] is None or exiting[1] is not None:
-                return False
-            match = re.fullmatch(r'([A-Za-z_]\w*)=\$\?', assignment[0])
-            if not match or not re.fullmatch(r'exit[ \t]+(?:"\$%s"|\$%s)' % (match[1], match[1]), exiting[0]):
-                return False
-        else:
-            return False
-        return _displays_log(display[0] if len(remaining) == 3 else display, log, cwd)
+        if len(remaining) == 3:
+            return separator != '&' and _preserves_status(remaining) and _displays_log(remaining[1][0], log, cwd)
+        if len(remaining) == 2 and separator != '&' and remaining[0][1] in (';', '\n'):
+            if re.fullmatch(_STATUS_ECHO, remaining[0][0]):
+                remaining = remaining[1:]
+        return len(remaining) == 1 and _displays_log(remaining[0][0], log, cwd)
     except (ValueError, IndexError):
         return False
 
@@ -295,18 +315,20 @@ def _displays_log(display, log, cwd):
     return scopes == {log}
 
 
+def _preserves_status(remaining):
+    assignment, display, exiting = remaining
+    match = re.fullmatch(r'([A-Za-z_]\w*)=\$\?', assignment[0])
+    if not match or assignment[1] not in (';', '\n') or display[1] not in (';', '\n') or exiting[1]:
+        return False
+    return bool(re.fullmatch(r'exit[ \t]+(?:"\$%s"|\$%s)' % (match[1], match[1]), exiting[0]))
+
+
 def _exit_preserving_log_display(command):
-    parts = _command_parts(command.strip())
-    if len(parts) != 4 or any(separator not in (';', '\n') for _, separator in parts[:3]):
+    parts = list(_parts(command.strip()))
+    if len(parts) != 4 or parts[0][1] not in (';', '\n') or not _preserves_status(parts[1:]):
         return False
-    first, assignment, _, exiting = [part[0] for part in parts]
-    match = re.fullmatch(r'[A-Za-z_]\w*=\$\?', assignment)
-    if not match or parts[3][1] is not None:
-        return False
-    variable = assignment.split('=', 1)[0]
-    if not re.fullmatch(rf'exit[ \t]+(?:"\${variable}"|\${variable})', exiting):
-        return False
-    return '>' in first and _log_display(command[command.index('>') + 1:], '.')
+    redirect = next((token.end() for token in shell._shell_tokens(parts[0][0]) if token['operator'] == '>'), None)
+    return redirect is not None and _log_display(command.strip()[redirect:], '.')
 
 
 _SED_PRINT_ADDRESS = r'(?:[0-9]+|\$|/(?:\\[^\n]|[^/\\\[\n])*/)'
@@ -315,7 +337,10 @@ _SED_PRINT = re.compile(rf'[ \t]*(?:{_SED_PRINT_ADDRESS}(?:[ \t]*,[ \t]*{_SED_PR
 
 def _is_sed_stream_filter(args):
     quiet = ('-n', '--quiet', '--silent')
-    options, operands = shell._options(args, quiet, ('-e', '--expression'), intermixed=True)
+    try:
+        options, operands = shell._options(args, quiet, ('-e', '--expression'), intermixed=True)
+    except (ValueError, IndexError):
+        return False
     scripts = [value for flag, value in options if flag not in quiet]
     if scripts and operands:
         return False
@@ -360,15 +385,22 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
                         return []
                     if any(type(arg) is not str for arg in args):
                         return []
-                    if name in ('head', 'tail'):
+                    if name == 'tee':
+                        if len(args) != 1 or not _temporary_output(args[0]):
+                            return []
+                    elif name in ('head', 'tail'):
                         shell._line_ranges(name, args, '.', stream=True)
                     elif name in ('grep', 'egrep', 'fgrep', 'rg'):
+                        # Inversion is harmless for a stream filter; do not broaden
+                        # the file-search matcher, which reasons about positive hits.
+                        if name in ('grep', 'egrep', 'fgrep') and args[:1] == ['-v']:
+                            args = args[1:]
                         options, operands = shell._search_options(name, args)
                         pattern_count = int(not any(flag in ('-e', '--regexp') for flag, _ in options))
                         if (len(operands) < pattern_count or operands[pattern_count:] not in ([], ['-'])
                                 or any(flag in ('-r', '-R', '--recursive', '--dereference-recursive') for flag, _ in options)):
                             return []
-                    elif name != 'sed' or not _is_sed_stream_filter(args):
+                    elif name not in ('sed', 'awk') or not _readonly_pipe_stage(name, args):
                         return []
                 if not filters:
                     return []
@@ -471,6 +503,7 @@ def _matches_verification_runner(words, *, skip_flags):
         args = _strip_python_flags(args)
         if args[:1] != ['-m']:
             return bool(args and (args[0].rsplit('/', 1)[-1] in _RUNNERS
+                                  or (posixpath.basename(args[0]) == 'manage.py' and args[1:2] == ['test'])
                                   or args[0].split('/')[-2:] == ['bin', 'test']))
         if len(args) < 2:
             return False
@@ -621,8 +654,11 @@ def _normalize(words, environment=()):
     if name == 'py.test':
         name = 'pytest'
     pytest = name == 'pytest' or name.startswith('/') and posixpath.basename(name) in ('pytest', 'py.test')
-    django = name == 'python' and args and posixpath.basename(args[0]) == 'runtests.py' or name in ('runtests.py', 'runtests')
-    if not pytest and not django:
+    verbosity = _legacy_verbosity([name, *args])
+    if verbosity is not None:
+        level, words = verbosity
+        return name, (*words[1:], f'--verbosity={level}'), None, frozenset(environment)
+    if not pytest:
         return name, tuple(args), None, frozenset(environment)
 
     options, targets = [], []
@@ -663,19 +699,10 @@ def _normalize(words, environment=()):
             if flag.startswith(('-k', '-m')) and not flag.startswith('--'):
                 options.append((arg[:2], arg[2:].removeprefix('=')))
                 continue
-        elif flag in {'--verbosity', '-v', '--parallel'}:
-            if not equal and flag == '--parallel':
-                if values and (values[-1].isdigit() or values[-1] == 'auto'):
-                    values.pop()
-            elif not equal and (not values or not values.pop()):
-                return None
-            continue
         if arg.startswith('-'):
             # An unrecognized option may take a value. Keep the argument order.
             return name, tuple(args), None, frozenset(environment)
         targets.append(_pytest_target(arg) if pytest else arg)
-    if django:
-        return name, tuple(targets), None, frozenset(environment)
     if maxfail:
         options.append(('--maxfail', str(maxfail)))
     return name, tuple(item for pair in sorted(options) for item in pair), frozenset(targets), frozenset(environment)
@@ -771,6 +798,7 @@ def _command(command):
 
 
 def _parse_command(command):
+    command, _ = _unwrap_group(command)
     directories = []
     if signature := _signature(command, directories):
         parts = list(_parts(command.strip()))
@@ -811,22 +839,17 @@ def _parse_command(command):
         masked = part in wrappers or _masked_command(part)
         if (check is None and separator in (';', '&', '\n') and parts[index + 1][0]
                 and any(token['operator'] == '>' for token in shell._shell_tokens(part))):
-            display, _ = parts[index + 1]
-            joined = f"{part} {'&&' if separator == '&' else ';'} {display}"
-            consumed = 1
-            if separator in (';', '\n') and index + 3 < len(parts):
-                candidate = parts[index:index + 4]
-                if all(item[1] in (';', '\n') for item in candidate[:3]):
-                    preserving = '\n'.join(item[0] for item in candidate)
-                    if _exit_preserving_log_display(preserving):
-                        joined = preserving
-                        consumed = 3
-            if check := _signature(joined, cwd=cwd):
-                masked = separator != '&' and consumed == 1
-                batch.masks_short_circuit |= batch.short_circuits and masked
-                for _ in range(consumed):
-                    index, _ = next(remaining)
-                separator = parts[index][1]
+            for end in range(min(index + 3, len(parts) - 1), index, -1):
+                # Keep the actual separators, particularly the && after a check.
+                joined = ''.join(source + {';': '; ', '\n': '\n', '&': ' && '}[sep]
+                                 for source, sep in parts[index:end]) + parts[end][0]
+                if check := _signature(joined, cwd=cwd):
+                    masked = _masked_command(joined)
+                    batch.masks_short_circuit |= batch.short_circuits and masked
+                    for _ in range(end - index):
+                        index, _ = next(remaining)
+                    separator = parts[index][1]
+                    break
         has_next = any(p for p, _ in parts[index + 1:])
         sequence_continues = separator in (';', '\n') and has_next
         batch.masks_short_circuit |= batch.short_circuits and sequence_continues
@@ -847,7 +870,7 @@ def _parse_command(command):
         else:
             observed = ' && '.join([*(f'cd {shlex.quote(path)}' for path in cwd), part])
             args = {'command': observed}
-            if not shell.is_readonly_action('bash', args):
+            if not (_literal_echo(part) or shell.is_readonly_action('bash', args)):
                 return None
             batch.observations.append({'name': 'bash', 'arguments': args})
     return batch if batch.checks or batch.observations or not cwd else None
@@ -856,7 +879,7 @@ def _parse_command(command):
 def _masked_command(command):
     return (not _exit_preserving_log_display(command)
             and (bool(re.search(rf'\b{_PYTHON}[ \t]+{_PYTHON_FLAGS}-c\s', command))
-                 or any(token['operator'] in (';', '|') for token in shell._shell_tokens(command))))
+                 or any(token['operator'] in (';', '|', '>') for token in shell._shell_tokens(command))))
 
 
 def history_verification_commands(command):
@@ -952,13 +975,34 @@ def is_verification_command(command):
     batch = _command(command)
     return bool(batch and batch.checks) or is_inline_python_verification(command)
 
+_STATIC_RUNNERS = frozenset({'mypy', 'pyright', 'eslint', 'tsc', 'pylint', 'flake8', 'ruff',
+                             'black', 'isort', 'py_compile', 'compileall'})
+
+
+def verification_category(command):
+    """Classify a recognized batch as static checks or other verification."""
+    batch = _command(command)
+    if not batch or not batch.checks:
+        return 'verification' if is_inline_python_verification(command) else None
+    for (runner, args, _, _), _ in batch.checks:
+        name = posixpath.basename(runner)
+        if re.fullmatch(_PYTHON, name) and args[:1] == ('-m',):
+            name = args[1]
+        elif re.fullmatch(_PYTHON, name) and args:
+            name = posixpath.basename(args[0])
+        if name not in _STATIC_RUNNERS:
+            return 'verification'
+    return 'static'
 
 
 def is_non_mutating_verification(command):
     """Recognize checks without explicit setup writes or output files."""
     batch = _command(command)
     return bool(batch and batch.checks and not batch.has_scratch_setup
-                and not any(token['operator'] == '>' for token in shell._shell_tokens(command)))
+                and not any(token['operator'] == '>' for token in shell._shell_tokens(command))
+                and not any(_stage_words(stage)[:1] == ['tee']
+                            for _, stmt in top_level_statements(_unwrap_group(command)[0]) or ()
+                            for stage in split_pipeline_stages(stmt)[1:]))
 
 
 def verification_ran_all_commands(command, succeeded):
@@ -975,7 +1019,9 @@ def verification_directories(command):
 
 def normalize_verification_command(command, *, directories=None):
     batch = _command(command)
-    if not batch or len(batch.checks) != 1 or batch.observations:
+    if not batch or len(batch.checks) != 1 or any(
+        not _literal_echo(observation['arguments']['command']) for observation in batch.observations
+    ):
         return None
     (name, args, targets, environment), paths = batch.checks[0]
     if directories is not None:
@@ -1154,8 +1200,43 @@ def has_verification_stage(command: Any) -> bool:
 _CD_PREAMBLE = re.compile(r'cd[ \t]+([\w./][\w./-]*)')
 
 
+def _literal_echo(statement):
+    if not re.match(r'echo(?:[ \t]|$)', statement):
+        return False
+    try:
+        [(_, separator)] = shell._shell_commands(statement)
+        return separator is None
+    except ValueError:
+        return False
+
+
+def _verification_outputs_are_temporary(statements, workspace):
+    checking = False
+    try:
+        for _, statement in statements:
+            stages = split_pipeline_stages(statement)
+            checking |= next(_verification_stage_indices(stages), None) is not None
+            if not checking:
+                continue
+            for stage in stages:
+                words = _stage_words(stage)
+                if words and posixpath.basename(words[0]) == 'tee':
+                    [((_, target), separator)] = shell._shell_commands(stage)
+                    if separator or not _temporary_output(target) or not _outside_workspace(target, workspace):
+                        return False
+                for token in SHELL_TOKEN_RE.finditer(stage):
+                    if token[0] not in ('>', '>>', '&>', '&>>'):
+                        continue
+                    target = _log_target(stage[token.end():]) if token[0] == '>' else None
+                    if not target or not _outside_workspace(target, workspace):
+                        return False
+    except ValueError:
+        return False
+    return True
+
+
 def _is_readonly_preamble(stmt: str) -> bool:
-    if _CD_PREAMBLE.fullmatch(stmt):
+    if _CD_PREAMBLE.fullmatch(stmt) or _literal_echo(stmt):
         return True
     if _mutating_git_command(stmt) or any(
         token['operator'] not in (None, '|') or token[0].startswith('#') for token in shell._shell_tokens(stmt)
@@ -1177,10 +1258,21 @@ def _is_readonly_preamble(stmt: str) -> bool:
     return True
 
 
-def admit_verification(command) -> bool | dict:
+def admit_verification(command, *, workspace=None) -> bool | dict:
     """Admit a whole verification batch or defer to a later verification statement."""
+    inner, subshell = _unwrap_group(command)
+    statements = top_level_statements(inner) or ()
+    # The stage-only fallback must not bypass output-file validation. Leave
+    # unrelated preambles on the existing deferred-admission path.
+    if not _verification_outputs_are_temporary(statements, workspace):
+        return False
     batch = _command(command)
-    statements = top_level_statements(command) or ()
+    # Trimming a shell group is for analysis only; never use it for source offsets.
+    if isinstance(command, str) and inner != command.strip():
+        # Bash does not observe commands inside a subshell. Its overall status
+        # can stand in only for one check whose status is not masked.
+        return (bool(batch and batch.checks and not batch.has_scratch_setup and statements)
+                and (not subshell or len(batch.checks) == 1 and not batch.masks_exit))
     if batch and batch.checks and not batch.has_scratch_setup:
         # Whole-command recognition can include inline checks invisible to the
         # Bash observer. Only bypass the trigger when it can see every check.
@@ -1295,8 +1387,83 @@ def workspace_verification(command: str | None, workspace: str | None = None) ->
     return bool(checks) and all(_directories_in_workspace(dirs, workspace) for dirs in checks)
 
 
+def _legacy_verbosity(words):
+    if not words:
+        return None
+    name = posixpath.basename(words[0])
+    start = 1
+    if re.fullmatch(_PYTHON, name):
+        args = _strip_python_flags(words[1:])
+        start = len(words) - len(args)
+        if not args:
+            return None
+        if args[:2] == ['-m', 'unittest']:
+            name, start = 'unittest', start + 2
+        elif posixpath.basename(args[0]) == 'manage.py' and args[1:2] == ['test']:
+            name, start = 'manage.py', start + 2
+        else:
+            name, start = posixpath.basename(args[0]), start + 1
+    if name not in {'runtests', 'runtests.py', 'manage.py', 'unittest'}:
+        return None
+    unittest = name == 'unittest'
+    level, _, remaining = _parse_verbosity(
+        words[start:], flags=('-v', '--verbosity'), bare_v=2 if unittest else None,
+        fixed={'-q': 0, '--quiet': 0, '--verbose': 2} if unittest else {}, maximum=9,
+    )
+    return (level, (*words[:start], *remaining)) if level is not None else None
+
+
+def _parse_verbosity(args, *, flags, fixed, bare_v=None, numeric=True, default=1, maximum=3):
+    level, kept, consumed = default, [], []
+    args = iter(args)
+    arg = next(args, None)
+    while arg is not None:
+        if arg == '--':
+            kept.extend((arg, *args))
+            break
+        flag, sep, value = arg.partition('=')
+        following = next(args, None)
+        if arg in fixed:
+            level = fixed[arg]
+        elif flag in flags:
+            if flag == '-v' and not sep and bare_v is not None and (
+                    not numeric or following is None or not following.isdecimal()):
+                level = bare_v
+            else:
+                if not numeric:
+                    return None, (), ()
+                if not sep:
+                    value, following = following or '', next(args, None)
+                    consumed.append(arg)
+                    arg = value
+                if len(value) != 1 or value not in '0123456789' or int(value) > maximum:
+                    return None, (), ()
+                level = int(value)
+        elif numeric and '-v' in flags and (short := re.fullmatch(r'-v([0-9])', arg)):
+            level = int(short[1])
+            if level > maximum:
+                return None, (), ()
+        else:
+            kept.append(arg)
+            arg = following
+            continue
+        consumed.append(arg)
+        arg = following
+    return level, tuple(consumed), tuple(kept)
+
+
+def _detail_covers(candidate, required):
+    required_detail = _legacy_verbosity(_verification_words(required, allow_setup=False))
+    if required_detail is None:
+        return True
+    candidate_detail = _legacy_verbosity(_verification_words(candidate, allow_setup=False))
+    return candidate_detail is not None and candidate_detail[0] >= required_detail[0]
+
+
 def verification_output_covers(candidate: str, required: str) -> bool:
     """Do not replace output with a differently filtered candidate stream."""
+    if not _detail_covers(candidate, required):
+        return False
     if candidate == required:
         return True
 
@@ -1323,6 +1490,8 @@ def verification_output_covers(candidate: str, required: str) -> bool:
 
 
 def covers_verification(previous: str, command: str, workspace: str | None = None) -> bool:
+    if not _detail_covers(previous, command):
+        return False
     if previous == command:
         return True
     candidate, required = _command(previous), _command(command)
@@ -1339,17 +1508,26 @@ _OUTPUT_TRUNCATION = re.compile(
 _SED_SUBSTITUTION = re.compile(r's/((?:\\[^\r\n]|[^/\\\r\n])*)/((?:\\[^\r\n]|[^/\\\r\n])*)/[gp0-9]*')
 
 
+_AWK_PRINT_ARITHMETIC = re.compile(
+    r'[ \t]*\{[ \t]*print[ \t]+(?:length\([ \t]*\$[0-9]+[ \t]*\)|\$[0-9]+|[0-9]+)'
+    r'(?:[ \t]*[+*-][ \t]*[0-9]+)*[ \t]*;?[ \t]*\}[ \t]*'
+)
+
+
 def _readonly_pipe_stage(name, args):
     if any(type(arg) is not str or arg.startswith(('$PWD/', '${PWD}/', '~')) for arg in args):
         return False
     if name in ('head', 'tail'):
         shell._line_ranges(name, args, '.', stream=True)
         return True
-    if name in ('grep', 'rg'):
+    if name in ('grep', 'egrep', 'fgrep', 'rg'):
         if name == 'rg':
             # A ripgrep config can specify an external preprocessor.
             if args[:1] != ['--no-config']:
                 return False
+            args = args[1:]
+        elif args[:1] == ['-v']:
+            # Stream inversion does not change which files are read.
             args = args[1:]
         options, operands = shell._search_options(name, args)
         if any(flag in ('-r', '-R', '--recursive', '--dereference-recursive') for flag, _ in options):
@@ -1358,6 +1536,10 @@ def _readonly_pipe_stage(name, args):
         return len(operands) >= patterns and operands[patterns:] in ([], ['-'])
     if name == 'sed':
         return _is_sed_stream_filter(args) or (len(args) == 1 and _SED_SUBSTITUTION.fullmatch(args[0]))
+    if name == 'awk':
+        # No flags, input paths, or general program syntax. In particular GNU
+        # awk can load code without using system(), getline, or redirections.
+        return len(args) == 1 and bool(_AWK_PRINT_ARITHMETIC.fullmatch(args[0]))
     if name == 'tr':
         _, operands = shell._options(args, ('-c', '-C', '-d', '-s', '-t'), intermixed=True)
         return 1 <= len(operands) <= 2
@@ -1472,6 +1654,8 @@ def _unfiltered_check(command, workspace):
         return None
     # Keep environment prefixes intact; only unwrap a leading timeout.
     words = _unwrap_timeout(words)
+    if verbosity := _legacy_verbosity(words):
+        return _directory(directories, workspace), verbosity
     return (_directory(directories, workspace), _pytest_output_argv(words)) if words else None
 
 
@@ -1796,7 +1980,8 @@ def _only_ignorable_misses(records, output_text):
 
 
 def _observed_verification_outcome(command, outcome):
-    statements = top_level_statements(command)
+    inner, subshell = _unwrap_group(command)
+    statements = top_level_statements(inner)
     overall = verification_exit_code(outcome)
     if not _valid_verification_code(overall):
         return None
@@ -1804,9 +1989,18 @@ def _observed_verification_outcome(command, outcome):
     details = details if isinstance(details, Mapping) else {}
     if outcome.get('subcommands_truncated') or details.get('subcommandsTruncated'):
         return None
+    if isinstance(command, str) and inner != command.strip():
+        batch = _command(command)
+        if not batch or not batch.checks:
+            return None
+        if not batch.masks_exit and len(batch.checks) == 1:
+            return overall
+        if subshell:
+            return None  # The observer has no runner-level status for a subshell.
+    records = outcome.get('subcommands', details.get('subcommands'))
+    if (not statements or not isinstance(records, list)) and _exit_preserving_log_display(inner or ''):
+        return overall if is_verification_command(inner) else None
     if not statements:
-        if _exit_preserving_log_display(command or ''):
-            return verification_outcome(command, outcome)
         return None
 
     expected = []
@@ -1820,7 +2014,6 @@ def _observed_verification_outcome(command, outcome):
     if len(statements) == len(expected) == len(expected[0][0]) == 1:
         return overall
 
-    records = outcome.get('subcommands', details.get('subcommands'))
     if not isinstance(records, list):
         return None
     # DEBUG only reports executed commands, so skipped statements have no record.
