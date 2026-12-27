@@ -103,6 +103,48 @@ class ModelExploreLifecycleTest(unittest.TestCase):
             ap.Promote,
         )
 
+    def test_acceptance_read_only_python_command_is_not_an_extra_write(self):
+        verdict = ap.ToolRecord._from_raw({
+            'action_id': 'acceptance', 'kind': 'model_inference', 'status': 'succeeded',
+            'content': 'VERDICT: PASS',
+        })
+        check = ap.ToolRecord._from_raw({
+            'action_id': 'check', 'name': 'bash', 'status': 'succeeded',
+            'arguments': {'command': "python -c \"print('read only')\""},
+            'result': {'exit_code': 0, 'content': 'read only'},
+        })
+        writes = ap.ActionWrites._from_raw({'by_action': [
+            {'action_id': 'check', 'mounts': {}, 'truncated': False},
+            {'action_id': 'acceptance', 'mounts': {}, 'truncated': False},
+        ]})
+        trial = ap.ToolRecord._from_raw({
+            'action_id': 'trial', 'name': 'edit', 'status': 'succeeded',
+            'arguments': {'path': '/workspace/src/main.py'},
+        })
+        out = model_explore.match(
+            self._candidate('strong/model'), [trial, check, verdict], [], [],
+            ap.ActionFreshness._from_raw({}), '/workspace', {},
+            ap.PolicyState({'model_explore:candidate': 'acceptance',
+                            'model_explore:candidate:trial_last_action': 'trial'}),
+            action_writes=writes, authority=self._candidate('strong/model'),
+        )
+        self.assertEqual(out.verdict, ap.MatchVerdict.COMPATIBLE)
+
+    def test_acceptance_yield_requests_medium_thinking_and_strict_review(self):
+        cand = ap.DisposeCandidate._from_raw({
+            'branch_id': 'candidate', 'is_finished': True,
+            'candidate': {'model': 'fast/model', 'branch': {'status': 'finished'}},
+            'match': {'verdict': 'incompatible', 'details': {
+                'verified_pass': True, 'authority_model': 'strong/model'}},
+            'candidate_results': [{'action_id': 'edit'}],
+        })
+        out = model_explore.dispose([cand], '/workspace', {}, {})
+        yielded = out.result.by_branch['candidate']
+        self.assertEqual(yielded.thinking, 'medium')
+        for phrase in ('complete git diff', 'every requirement', 'boundary condition',
+                       'Do not edit files or add tests'):
+            self.assertIn(phrase, yielded.candidate_guidance)
+
     def test_trial_requests_authority_model_for_acceptance(self):
         cand = ap.DisposeCandidate._from_raw({
             'branch_id': 'candidate', 'is_finished': True, 'candidate': {'model': 'fast/model'},

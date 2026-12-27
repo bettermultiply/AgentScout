@@ -288,10 +288,18 @@ def match(
     trial_last = policy_state.get(f'model_explore:{candidate.branch.branch_id}:trial_last_action')
     if trial_last is not None:
         after_trial = False
+        writes_by_action = {record.action_id: record for record in action_writes.by_action}
         for entry in candidate_results:
-            if after_trial and is_workspace_mutation(entry, workspace):
-                extra_writes = True
-                break
+            if after_trial:
+                record = writes_by_action.get(entry.action_id)
+                if record is not None:
+                    extra_writes = record.truncated or any(
+                        is_workspace_write(path, workspace) for path in record.published_paths
+                    )
+                else:
+                    extra_writes = is_workspace_mutation(entry, workspace)
+                if extra_writes:
+                    break
             if entry.action_id == trial_last:
                 after_trial = True
     candidate_wrote = extra_writes if phase == 'acceptance' else candidate_has_write
@@ -370,8 +378,12 @@ def dispose(
             target = authority_model_for_branch or cand.candidate.model
             dispositions[cand.branch_id] = ap.Yield(
                 model=target or None,
+                thinking=str(policy_config.get('acceptance_thinking') or 'medium'),
                 candidate_guidance=(
                     'Perform independent acceptance only. Do not edit files or add tests.\n'
+                    'First inspect the complete git diff and check every requirement and boundary condition '
+                    'from the original task description. Run read-only commands when needed and confirm the '
+                    'change is fully correct with no side effects before deciding.\n'
                     'Output exactly VERDICT: PASS or VERDICT: FAIL. For FAIL, output exactly three short facts:\n'
                     'CHANGE: what change was tried\nCHECK: which objective check failed\n'
                     'RULED_OUT: which direction was ruled out'
