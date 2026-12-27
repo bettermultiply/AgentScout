@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
@@ -66,6 +66,41 @@ test('unpaired stash and a checkout that changes HEAD are not unchanged', async 
     put('a', 'unstaged\n');
     assert.equal(await observed('git stash push -q'), false);
     assert.equal(await observed('git checkout -q old'), false);
+});
+
+test('probe trusts the Runtime-owned checkout without passing ambient Git overrides', t => {
+    const {cwd} = repo(t);
+    const bin = mkdtempSync(join(tmpdir(), 'ascout-probe-git-'));
+    t.after(() => rmSync(bin, {recursive: true, force: true}));
+    const wrapper = join(bin, 'git');
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], {encoding: 'utf8'}).trim();
+    writeFileSync(wrapper, `#!/bin/sh
+[ "$1" = -c ] && [ "$2" = 'safe.directory=*' ] || exit 128
+[ -z "$GIT_DIR$GIT_CONFIG_COUNT" ] || exit 128
+[ "$GIT_OPTIONAL_LOCKS:$GIT_CONFIG_NOSYSTEM:$GIT_CONFIG_GLOBAL" = '0:1:/dev/null' ] || exit 128
+exec "$ASCOUT_TEST_GIT" "$@"
+`);
+    chmodSync(wrapper, 0o755);
+    const result = spawnSync('bash', ['-c', workspaceFingerprintCommand], {cwd, encoding: 'utf8',
+        env: {...process.env, PATH: `${bin}:${process.env.PATH}`, ASCOUT_TEST_GIT: realGit,
+            GIT_DIR: '/nonexistent', GIT_CONFIG_COUNT: '1'}});
+    assert.match(workspaceFingerprintOutput(result.stdout, result.status ?? -1) ?? '', /^[a-f0-9]{64}$/);
+});
+
+test('native tracked hashing detects raw byte changes that a Git diff normalizes', t => {
+    const {cwd, git, put} = repo(t);
+    put('.gitattributes', 'a text eol=lf\n');
+    put('a', 'base\n');
+    put('tracked with \nnewline', 'base\n');
+    for (let i = 0; i < 512; i++) put(`tracked-${i}`, 'base\n');
+    git('add', '.'); git('commit', '-qm', 'tracked files');
+    const before = fingerprintWorkspace(cwd);
+    assert.match(before ?? '', /^[a-f0-9]{64}$/);
+    put('a', 'base\r\n');
+    assert.equal(git('diff', '--binary', 'HEAD'), '');
+    const after = fingerprintWorkspace(cwd);
+    assert.match(after ?? '', /^[a-f0-9]{64}$/);
+    assert.notEqual(after, before);
 });
 
 test('ignored files count towards limits, symlinks fail closed, and normal commands do not sample', async t => {

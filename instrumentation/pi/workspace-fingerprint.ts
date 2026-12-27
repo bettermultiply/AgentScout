@@ -3,7 +3,7 @@ import {spawnSync} from 'node:child_process';
 // Run in the Runtime workspace, not Pi's process cwd (candidate overlays may
 // have exactly the same path but different bytes). Use the same probe in tests.
 const probe = String.raw`
-import hashlib, os, stat, struct, subprocess, time
+import hashlib, os, stat, struct, subprocess, tempfile, time
 
 limit = time.monotonic() + 1.5
 size_limit = 8 * 1024 * 1024
@@ -25,9 +25,21 @@ def field(value):
     hash.update(struct.pack('>Q', len(value)))
     hash.update(value)
 
-def git(*args, allowed=(0,)):
-    with subprocess.Popen(['git', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', *args],
-                          env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+def git(*args, allowed=(0,), paths=None):
+    if paths is None:
+        return run_git(args, allowed, subprocess.DEVNULL)
+    with tempfile.TemporaryFile() as stdin:
+        # hash-object --stdin-paths uses Git's C-quoted filename syntax.
+        # Encode every byte so newlines and non-UTF-8 names are unambiguous.
+        for path in paths:
+            stdin.write(b'"' + b''.join(b'\\%03o' % byte for byte in path) + b'"\n')
+        stdin.seek(0)
+        return run_git(args, allowed, stdin)
+
+def run_git(args, allowed, stdin):
+    with subprocess.Popen(['git', '-c', 'safe.directory=*', '-c', 'core.fsmonitor=false',
+                           '-c', 'core.untrackedCache=false', '-c', 'core.filemode=true', *args],
+                          env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         try:
             # Cap even the transient output of Git, not just the final digest.
             import selectors
@@ -74,80 +86,73 @@ def fingerprint():
     # Porcelain -z uses two records for renamed/copied paths. Do not
     # confuse a rename operand beginning with '?? ' with an untracked row.
     status = iter(records(values[1]))
+    deleted = set()
     for row in status:
         if len(row) < 4 or row[2:3] != b' ':
             raise ValueError('invalid status')
+        if row[1:2] == b'T':
+            raise ValueError('unsupported tracked worktree type')
+        if row[1:2] == b'D':
+            deleted.add(row[3:])
         if not (row.startswith(b'?? ') and artifact(row[3:])):
             field(row)
         if b'R' in row[:2] or b'C' in row[:2]:
             field(next(status))
     for value in values[2:-1]:
         field(value)
-    tracked = {}
+    tracked = []
     for row in records(values[-2]):
         meta, name = row.split(b'\t', 1)
         tag, mode, _, stage = meta.split()
-        if tag != b'H' or mode not in (b'100644', b'100755') or stage != b'0' or name in tracked:
+        if tag != b'H' or mode not in (b'100644', b'100755') or stage != b'0':
             raise ValueError('unsupported index entry')
-        tracked[name] = True
+        if name not in deleted:
+            tracked.append(name)
+    # Git diffs preserve logical index/worktree changes but may normalize byte
+    # changes (e.g. text eol attributes) or trust cached stat data. Use one
+    # native no-filter pass rather than opening every tracked path in Python.
+    field(git('hash-object', '--no-filters', '--stdin-paths', paths=tracked))
     others = [name for name in records(values[-1]) if not artifact(name)]
-    if len(others) > 256 or len(tracked) > 50000:
+    if len(others) > 256:
         raise ValueError('file count limit')
-    tracked_bytes = untracked_bytes = 0
+    untracked_bytes = 0
     directories = {}
     sampled = {}
-    for names, tag in ((sorted(tracked), b'tracked'), (sorted(others), b'untracked')):
-        field(tag)
-        for name in names:
-            remaining()
-            parts = name.split(b'/')
-            if any(part in (b'', b'.', b'..') for part in parts):
-                raise ValueError('invalid entry')
-            # Refuse symlinked ancestors, including a tracked directory replaced
-            # by a symlink. The filesystem watcher is not an input to this hash.
-            for i in range(1, len(parts)):
-                parent = b'/'.join(parts[:i])
-                if parent not in directories:
-                    try:
-                        info = os.lstat(parent)
-                    except FileNotFoundError:
-                        break
-                    if not stat.S_ISDIR(info.st_mode):
-                        raise ValueError('not a directory')
-                    directories[parent] = signature(info)
-            field(name)
-            try:
-                info = os.lstat(name)
-            except FileNotFoundError:
-                if tag != b'tracked':
-                    raise
-                field(b'deleted')
-                sampled[name] = None
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError('not a regular file')
-            if tag == b'untracked':
-                untracked_bytes += info.st_size
-            else:
-                tracked_bytes += info.st_size
-            if untracked_bytes > size_limit or tracked_bytes > 128 * 1024 * 1024:
-                raise ValueError('byte limit')
-            expected = signature(info)
-            with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
-                if signature(os.fstat(stream.fileno())) != expected:
-                    raise ValueError('file changed')
-                field(struct.pack('>QQ', info.st_mode, info.st_size))
-                left = info.st_size
-                while left:
-                    remaining()
-                    chunk = stream.read(min(left, 65536))
-                    if not chunk:
-                        raise ValueError('short read')
-                    hash.update(chunk)
-                    left -= len(chunk)
-                if signature(os.fstat(stream.fileno())) != expected:
-                    raise ValueError('file changed')
-            sampled[name] = expected
+    for name in sorted(others):
+        remaining()
+        parts = name.split(b'/')
+        if any(part in (b'', b'.', b'..') for part in parts):
+            raise ValueError('invalid entry')
+        for i in range(1, len(parts)):
+            parent = b'/'.join(parts[:i])
+            if parent not in directories:
+                info = os.lstat(parent)
+                if not stat.S_ISDIR(info.st_mode):
+                    raise ValueError('not a directory')
+                directories[parent] = signature(info)
+        field(name)
+        info = os.lstat(name)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('not a regular file')
+        untracked_bytes += info.st_size
+        if untracked_bytes > size_limit:
+            raise ValueError('byte limit')
+        expected = signature(info)
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            if signature(os.fstat(stream.fileno())) != expected:
+                raise ValueError('file changed')
+            field(struct.pack('>QQ', info.st_mode, info.st_size))
+            left = info.st_size
+            while left:
+                remaining()
+                chunk = stream.read(min(left, 65536))
+                if not chunk:
+                    raise ValueError('short read')
+                hash.update(chunk)
+                left -= len(chunk)
+            if signature(os.fstat(stream.fileno())) != expected:
+                raise ValueError('file changed')
+        sampled[name] = expected
     for name, expected in (*sampled.items(), *directories.items()):
         remaining()
         try:
