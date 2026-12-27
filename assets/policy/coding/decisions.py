@@ -265,7 +265,14 @@ def global_dispose(
             # Includes notification-only results whose synthetic IDs have no candidate action.
             kept = batch.select(candidate, disposition.results)
             if isinstance(disposition, ap.Yield):
-                disposition = ap.Yield(results=kept)
+                disposition = ap.Yield(
+                    results=kept,
+                    reuse_tool_result=disposition.reuse_tool_result,
+                    model=disposition.model,
+                    thinking=disposition.thinking,
+                    candidate_guidance=disposition.candidate_guidance,
+                    authority_results=disposition.authority_results,
+                )
             else:
                 disposition = ap.Salvage(results=kept) if kept else ap.Discard()
         dispositions[candidate.branch_id] = disposition

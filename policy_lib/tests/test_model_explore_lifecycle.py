@@ -7,6 +7,7 @@ from unittest.mock import patch
 import ascout_policy as ap
 
 with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[2] / 'assets/policy/coding'), *sys.path]):
+    import decisions
     import model_explore
 
 
@@ -65,7 +66,29 @@ class ModelExploreLifecycleTest(unittest.TestCase):
         self.assertIsInstance(out, ap.WithState)
         self.assertIsInstance(out.result.by_branch['candidate'], ap.Promote)
 
-    def test_acceptance_fail_salvages_three_facts_without_files(self):
+    def test_global_dispose_preserves_yield_continuation_fields(self):
+        authority_results = (ap.DeliveredResult('authority-read', 'authority', files=()),)
+        original = ap.Yield(
+            results=(ap.DeliveredResult('candidate-read', 'candidate', files=()),),
+            model='zai-coding-cn/glm-5.3', thinking='high',
+            candidate_guidance='accept only', authority_results=authority_results,
+        )
+        candidate = ap.DisposeCandidate._from_raw({
+            'branch_id': 'candidate', 'chance_id': 'chance', 'is_finished': False,
+            'rule_name': 'model_explore',
+            'local_disposition': original.to_dict(),
+            'match': {'verdict': 'incompatible'},
+            'candidate_results': [],
+        })
+        result = decisions.global_dispose([candidate], '/workspace', {'max_batch_chars': 8000})
+        yielded = result.by_branch['candidate']
+        self.assertEqual(yielded.results[0].id, 'candidate-read')
+        self.assertEqual(yielded.authority_results, authority_results)
+        self.assertEqual(yielded.model, 'zai-coding-cn/glm-5.3')
+        self.assertEqual(yielded.thinking, 'high')
+        self.assertEqual(yielded.candidate_guidance, 'accept only')
+
+
         failure = ap.DeliveredResult('fail', 'CHANGE: edit\nCHECK: test failed\nRULED_OUT: typo', files=())
         cand = ap.DisposeCandidate._from_raw({
             'branch_id': 'candidate', 'is_finished': True,
