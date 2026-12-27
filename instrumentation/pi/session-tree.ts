@@ -159,6 +159,36 @@ export class SessionTree {
         return path.reverse();
     }
 
+    insertBefore(branch, anchor, reported, append) {
+        const manager = this.branches.get(branch)?.manager ?? this.manager;
+        const leaf = manager.getLeafId();
+        const path = manager.getBranch ? manager.getBranch() : this.nativePath(leaf, manager);
+        const index = path.findIndex(entry => entry.id === anchor);
+        if (index < 0) throw Error(`Missing Pi insertion anchor ${anchor}`);
+        const suffix = path.slice(index);
+        const ids = new Map(suffix.map(entry => [entry.id, randomUUID()]));
+        const parent = suffix[0].parentId;
+        if (parent) manager.branch(parent); else manager.resetLeaf();
+        try {
+            append();
+            for (const entry of suffix) {
+                const id = ids.get(entry.id);
+                manager._appendEntry({...entry, id, parentId: manager.getLeafId()});
+                reported.add(id);
+            }
+        } catch (error) {
+            manager.branch(leaf);
+            throw error;
+        }
+        this.tails.set(branch, manager.getLeafId());
+        for (const input of this.inputs.values()) {
+            if (input.source ? input.source !== manager : input.parent !== branch) continue;
+            input.checkpoint = ids.get(input.checkpoint) ?? input.checkpoint;
+            input.realTail = ids.get(input.realTail) ?? input.realTail;
+        }
+        return ids;
+    }
+
     captureRealTail(input, source, entries) {
         if (input.realTail) return;
         let checkpoint = input.checkpoint;

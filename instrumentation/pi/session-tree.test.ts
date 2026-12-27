@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHost } from '../core/host.ts';
 import test from 'node:test';
 import { SessionTree } from './session-tree.ts';
+import { Notifications } from './notification.ts';
 
 function sessionTree() {
     const root = { getEntries: () => [] };
@@ -18,6 +19,58 @@ function sessionTree() {
     tree.inputs.set('winner', {parent: 'authority', pairedTail: 'candidate-result'});
     return tree;
 }
+
+test('insertion before a tool batch preserves immutable entries and remaps child checkpoints', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ascout-insertion-'));
+    t.after(() => rm(dir, {recursive:true, force:true}));
+    const file = join(dir, 'session.jsonl');
+    const user = {id:'user', parentId:null, type:'message', message:{role:'user'}};
+    const assistant = {id:'call', parentId:'user', type:'message', message:{role:'assistant'}};
+    const result = {id:'result', parentId:'call', type:'message', message:{role:'toolResult', toolCallId:'edit'}};
+    const entries = [user, assistant, result];
+    const manager = {
+        leaf:'result', getLeafId() { return this.leaf; },
+        getEntries:() => entries, getEntry:id => entries.find(e => e.id === id),
+        getHeader:() => ({type:'session'}), getSessionFile:() => file, isPersisted:() => false,
+        constructor:{open:() => manager},
+        branch(id) { this.leaf = id; }, resetLeaf() { this.leaf = null; },
+        _appendEntry(e) { entries.push(e); this.leaf = e.id; },
+    };
+    const tree = new SessionTree(manager);
+    const input = {parent:'authority', checkpoint:'call', operations:['edit'], source:manager};
+    tree.inputs.set('child', input);
+    const reported = new Set();
+    const notifications = new Notifications();
+    const session = {sessionManager:manager};
+    const command = {command_id:'notice', notification:'before the edit'};
+    const queue = [
+        () => manager._appendEntry({id:'yield', type:'message', parentId:manager.getLeafId()}),
+        () => manager._appendEntry({id:'deliver', type:'message', parentId:manager.getLeafId()}),
+    ];
+    await notifications.accept(session, command, () => queue.push(() => manager._appendEntry({
+        id:'notice', type:'custom_message', customType:'notification', parentId:manager.getLeafId(),
+        details:{command_id:command.command_id}, content:command.notification,
+    })));
+    await notifications.accept(session, command, () => assert.fail('queued twice'));
+    const ids = tree.insertBefore('authority', 'call', reported, () => {
+        for (const append of queue) append();
+    });
+    notifications.drain(session);
+    await notifications.accept(session, command, () => assert.fail('persisted notice queued again'));
+    assert.deepEqual(tree.nativePath(manager.getLeafId(), manager).map(e => e.id),
+        ['user', 'yield', 'deliver', 'notice', ids.get('call'), ids.get('result')]);
+    assert.equal(assistant.parentId, 'user');
+    assert.equal(result.parentId, 'call');
+    assert.deepEqual([...reported], [...ids.values()]);
+    assert.equal(tree.tail('authority'), ids.get('result'));
+    tree.captureRealTail(input, manager);
+    assert.equal(input.realTail, ids.get('result'));
+    tree.branches.set('authority', {manager});
+    tree.settle();
+    const persisted = (await readFile(file, 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(persisted.at(-1).parentId, ids.get('result'));
+    assert.equal(persisted.find(e => e.id === 'call').parentId, 'user');
+});
 
 test('whole-session replacement does not adopt the loser result path', () => {
     const tree = sessionTree();
