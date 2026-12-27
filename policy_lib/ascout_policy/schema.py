@@ -1119,7 +1119,8 @@ def _disposition_from_raw(raw: Any) -> Disposition | None:
     if intent == 'Yield':
         return Yield(results=results, reuse_tool_result=reuses,
             model=raw.get('model'), thinking=raw.get('thinking'),
-            candidate_guidance=raw.get('candidate_guidance'), authority_results=tuple(
+            candidate_guidance=raw.get('candidate_guidance'),
+            survive_promotion=raw.get('survive_promotion', False), authority_results=tuple(
                 DeliveredResult(id=str(item['id']), notification=str(item['notification']),
                     files=tuple(item['files']) if item.get('files') is not None else None)
                 for item in (raw.get('authority_results') or ())))
@@ -1616,6 +1617,7 @@ class Yield:
     thinking: str | None = None
     candidate_guidance: str | None = None
     authority_results: Sequence[DeliveredResult] = ()
+    survive_promotion: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {'intent': 'Yield'}
@@ -1629,6 +1631,8 @@ class Yield:
             out['thinking'] = self.thinking
         if self.candidate_guidance is not None:
             out['candidate_guidance'] = self.candidate_guidance
+        if self.survive_promotion:
+            out['survive_promotion'] = True
         if self.authority_results:
             out['authority_results'] = [r.to_dict() for r in self.authority_results]
         return out

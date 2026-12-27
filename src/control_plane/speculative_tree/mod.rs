@@ -341,6 +341,8 @@ pub struct BranchRecord {
     #[serde(default)]
     pub(crate) reattached: bool,
     #[serde(default)]
+    pub(crate) survive_promotion: bool,
+    #[serde(default)]
     pub(crate) preempted: bool,
     #[serde(default)]
     pub(crate) startup_deadline: Option<u64>,

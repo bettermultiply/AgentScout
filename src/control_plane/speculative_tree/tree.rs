@@ -466,6 +466,7 @@ impl SpeculativeTree {
                 reused_source_actions: BTreeSet::new(),
                 yielded: false,
                 reattached: false,
+                survive_promotion: false,
                 preempted: false,
                 startup_deadline: None,
                 cleanup_state: CleanupState::NotNeeded,

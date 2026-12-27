@@ -153,6 +153,7 @@ pub struct YieldOptions {
     pub model: Option<String>,
     pub thinking: Option<String>,
     pub candidate_guidance: Option<String>,
+    pub survive_promotion: bool,
     pub authority_results: Vec<NotifiedResult>,
 }
 

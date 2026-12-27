@@ -160,6 +160,8 @@ pub(super) enum DispositionOutput {
         #[serde(default)]
         candidate_guidance: Option<String>,
         #[serde(default)]
+        survive_promotion: bool,
+        #[serde(default)]
         authority_results: Vec<DeliveredResultOutput>,
     },
     Discard,
@@ -497,12 +499,13 @@ fn validate_monotonic_downgrade(local: &DispositionOutput, global: &DispositionO
         (DispositionOutput::Promote { .. }, DispositionOutput::Promote { .. } | DispositionOutput::Salvage { .. }) => true,
         (
             DispositionOutput::Yield { results: lr, reuse_tool_result: lreuse, model: lm,
-                thinking: lt, candidate_guidance: lg, authority_results: la },
+                thinking: lt, candidate_guidance: lg, survive_promotion: ls, authority_results: la },
             DispositionOutput::Yield { results: gr, reuse_tool_result: greuse, model: gm,
-                thinking: gt, candidate_guidance: gg, authority_results: ga },
+                thinking: gt, candidate_guidance: gg, survive_promotion: gs, authority_results: ga },
         ) => results_within_ceiling(gr, lr)
             && reuses_within_ceiling(greuse.as_deref(), lreuse.as_deref().unwrap_or(&[]))
             && (gm.is_none() || gm == lm) && (gt.is_none() || gt == lt) && (gg.is_none() || gg == lg)
+            && (!gs || *ls)
             && ga.iter().all(|result| la.contains(result)),
         (
             DispositionOutput::Yield { results: lr, reuse_tool_result: lreuse, .. },
@@ -558,7 +561,7 @@ fn validate_entry_against_match_and_lifecycle(
         DispositionOutput::Salvage { results, reuse_tool_result, model_output } => {
             validate_partial_against_ceiling(true, results, reuse_tool_result.as_deref(), model_output.as_ref(), model_eligible, &match_out, entry, pw_flags)?;
         }
-        DispositionOutput::Yield { results, reuse_tool_result, model, thinking, candidate_guidance, authority_results } => {
+        DispositionOutput::Yield { results, reuse_tool_result, model, thinking, candidate_guidance, authority_results, .. } => {
             if model.as_deref().is_some_and(|s| !nonblank_str(s))
                 || thinking.as_deref().is_some_and(|s| !nonblank_str(s))
                 || candidate_guidance.as_deref().is_some_and(|s| !nonblank_str(s))

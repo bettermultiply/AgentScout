@@ -2056,8 +2056,9 @@ impl SpeculativeTree {
             return Ok(false);
         }
         let generation = branch.generation;
-        if let Some(source) = self.chance_parent(branch).filter(|source| Some(*source) == self.authority_branch_id.as_deref()) {
-            let source = source.to_owned();
+        let source = self.chance_parent(branch).filter(|source| Some(*source) == self.authority_branch_id.as_deref()).map(str::to_owned);
+        self.branch_mut(candidate)?.survive_promotion = options.survive_promotion;
+        if let Some(source) = source {
             let mut results: Vec<_> = options.authority_results.into_iter().filter_map(|mut result| {
                 let fact = self.branches[&source].action_facts.get(&result.id)?;
                 if !Self::authority_sync_source(fact) || !result.files.is_empty() { return None; }
@@ -2529,7 +2530,7 @@ impl SpeculativeTree {
     }
 
     fn progress_cohort_dispose(&mut self, actions: &mut ControlActions) {
-        let mut by_chance: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_chance: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
         for candidate in self.pending_candidates() {
             if self.work_operations().any(|work| work.validates_candidate(&candidate)) {
                 continue;
@@ -2540,13 +2541,14 @@ impl SpeculativeTree {
             {
                 continue;
             }
-            if let Some(chance_id) = self.branches[&candidate].chance_id.clone() {
-                by_chance.entry(chance_id).or_default().push(candidate);
+            let branch = &self.branches[&candidate];
+            if let (Some(parent), Some(chance_id)) = (self.chance_parent(branch), &branch.chance_id) {
+                by_chance.entry((parent.to_owned(), chance_id.clone())).or_default().push(candidate);
             }
         }
 
         let mut by_parent: BTreeMap<String, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
-        for (chance_id, ready) in by_chance {
+        for ((parent, chance_id), ready) in by_chance {
             let Some(chance) = self.chances.get(&chance_id) else {
                 continue;
             };
@@ -2564,7 +2566,7 @@ impl SpeculativeTree {
                     let Some(branch) = self.branches.get(sibling) else {
                         return false;
                     };
-                    if !branch.is_pending_candidate() {
+                    if !branch.is_pending_candidate() || self.chance_parent(branch) != Some(parent.as_str()) {
                         return false;
                     }
                     if branch
@@ -2593,9 +2595,7 @@ impl SpeculativeTree {
             if ready.is_empty() {
                 continue;
             }
-            let entry = by_parent
-                .entry(chance.parent_branch_id.clone())
-                .or_default();
+            let entry = by_parent.entry(parent).or_default();
             entry.0.insert(chance_id);
             entry.1.extend(ready);
         }

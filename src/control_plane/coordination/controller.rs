@@ -1465,12 +1465,12 @@ impl SpeculationCoordinator {
             (policy.rule_order(rule_name), branch.map_or(u64::MAX, |b| b.generation))
         });
 
-        let first_chance_id = tree.branch(&ordered_ids[0])?.chance_id.as_deref().ok_or("candidate Chance ID is missing")?;
-        let first_chance = tree.chances.get(first_chance_id).ok_or("candidate Chance is missing")?;
+        let first_branch = tree.branch(&ordered_ids[0])?;
+        let first_chance_id = first_branch.chance_id.as_deref().ok_or("candidate Chance ID is missing")?;
         let parent_branch_id = if tree.branches.contains_key(parent_or_chance_id) {
             parent_or_chance_id.to_owned()
         } else {
-            first_chance.parent_branch_id.clone()
+            tree.chance_parent(first_branch).ok_or("candidate parent is missing")?.to_owned()
         };
         let parent = Some(parent_branch_id.as_str());
 
@@ -1486,9 +1486,7 @@ impl SpeculationCoordinator {
 
         for cid_branch in &ordered_ids {
             let branch = tree.branch(cid_branch)?;
-            let chance_id = branch.chance_id.as_deref().ok_or("candidate Chance ID is missing")?;
-            let chance = tree.chances.get(chance_id).ok_or("candidate Chance is missing")?;
-            if chance.parent_branch_id != parent_branch_id {
+            if tree.chance_parent(branch) != parent {
                 return Err("all candidates in a Dispose cohort must share parent_branch_id".into());
             }
             union_fields.extend(policy.active_context_fields(Decision::Dispose, tree.branch_rule_name(cid_branch)));
@@ -1815,6 +1813,7 @@ impl SpeculationCoordinator {
                             model: action["model"].as_str().map(str::to_owned),
                             thinking: action["thinking"].as_str().map(str::to_owned),
                             candidate_guidance: action["candidate_guidance"].as_str().map(str::to_owned),
+                            survive_promotion: action["survive_promotion"].as_bool().unwrap_or(false),
                             authority_results: action["authority_results"].as_array().into_iter().flatten().filter_map(|result| {
                                 Some(NotifiedResult {
                                     id: result["id"].as_str()?.to_owned(),

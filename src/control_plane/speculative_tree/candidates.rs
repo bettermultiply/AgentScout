@@ -325,12 +325,12 @@ impl SpeculativeTree {
                 })
     }
 
-    pub(crate) fn chance_parent(&self, candidate: &BranchRecord) -> Option<&str> {
+    pub(crate) fn chance_parent<'a>(&'a self, candidate: &'a BranchRecord) -> Option<&'a str> {
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
-        Some(&chance.parent_branch_id)
+        candidate.parent_branch_id.as_deref().or(Some(&chance.parent_branch_id))
     }
 
-    pub(crate) fn acceptance_target(&self, candidate: &BranchRecord) -> Option<&str> {
+    pub(crate) fn acceptance_target<'a>(&'a self, candidate: &'a BranchRecord) -> Option<&'a str> {
         if !self.can_promote_unclosed(candidate) {
             return None;
         }
@@ -397,7 +397,7 @@ impl SpeculativeTree {
             })
     }
 
-    pub(crate) fn transfer_target(&self, candidate: &BranchRecord, partial: bool) -> Option<&str> {
+    pub(crate) fn transfer_target<'a>(&'a self, candidate: &'a BranchRecord, partial: bool) -> Option<&'a str> {
         if !partial && !self.can_promote_after_fork(candidate) {
             return None;
         }
