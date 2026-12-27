@@ -9,7 +9,7 @@ and the exit status of the inner process, not shell/filter status or annotations
 from base64 import b64encode
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from functools import lru_cache
 import hashlib
 import inspect
@@ -442,12 +442,17 @@ def _shell(command, workspace):
 
 
 def _unsafe_redirect(command, workspace):
-    for match in re.finditer(r'(?:>{1,2})[ \t]+([^\s;]+)', command):
-        path = match.group(1).strip('"\'')
-        if path.startswith('/tmp/') or path.startswith('/var/tmp/'):
-            if path.startswith(workspace.rstrip('/') + '/'):
-                return True
+    tokens = iter(_TOKEN.finditer(command))
+    for match in tokens:
+        if match[0] not in {'>', '>>'}:
             continue
+        target = next(tokens, None)
+        if target is None or command[match.end():target.start()].strip():
+            return True
+        path = target[0].strip('"\'')
+        if path.startswith(('/tmp/', '/var/tmp/')) and '..' not in PurePosixPath(path).parts:
+            if not path.startswith(workspace.rstrip('/') + '/'):
+                continue
         return True
     return False
 
@@ -865,6 +870,63 @@ class RunnerSpec:
     report_stderr: bool = False
     partition_flag: str = ''
 
+    def to_dict(self):
+        return json.loads(json.dumps(asdict(self)))
+
+    @classmethod
+    def from_dict(cls, data):
+        if type(data) is not dict or not {'command_prefix', 'unit_pattern'} <= data.keys() or data.keys() - {f.name for f in fields(cls)}:
+            raise ValueError('invalid RunnerSpec fields')
+        values = {}
+        for name, value in data.items():
+            if name == 'fixed_verbosity':
+                if type(value) is not list or len(value) > 8 or any(
+                    type(pair) is not list or len(pair) != 2 or type(pair[0]) is not str or
+                    type(pair[1]) is not int or not 0 <= pair[1] <= 3 for pair in value):
+                    raise ValueError(name)
+                values[name] = tuple(map(tuple, value))
+            elif name in ('command_prefix', 'value_flags', 'switch_flags', 'passing', 'failing', 'verbosity_flags'):
+                if type(value) is not list or len(value) > 8 or any(type(x) is not str or not x or len(x) > 120 for x in value):
+                    raise ValueError(name)
+                values[name] = tuple(value)
+            elif name in ('python', 'target_equals', 'numeric_verbosity', 'report_stderr'):
+                if type(value) is not bool:
+                    raise ValueError(name)
+                values[name] = value
+            elif name in ('default_verbosity', 'bare_v_verbosity'):
+                if not (name == 'bare_v_verbosity' and value is None) and (type(value) is not int or not 0 <= value <= 3):
+                    raise ValueError(name)
+                values[name] = value
+            elif name in ('target_flag', 'exclude_flag') and value is None:
+                values[name] = None
+            elif type(value) is str and len(value) <= 1600 and not any(ord(ch) < 32 for ch in value):
+                values[name] = value
+            else:
+                raise ValueError(name)
+        spec = cls(**values)
+        _validate_serialized_spec(spec)
+        try:
+            if not {'unit', 'status'} <= re.compile(spec.unit_pattern).groupindex.keys():
+                raise ValueError('missing row captures')
+        except re.error as exc:
+            raise ValueError('invalid row pattern') from exc
+        return spec
+
+    @classmethod
+    def json_schema(cls):
+        example = cls(('./scripts/test_custom.sh',), r'(?P<unit>[\w.-]+) (?P<status>PASS|FAIL)').to_dict()
+        types = {str: 'string', bool: 'boolean', int: 'integer', list: 'array'}
+        properties = {name: {'type': types[type(value)]} for name, value in example.items() if value is not None}
+        for name, definition in properties.items():
+            if definition['type'] == 'array':
+                definition['items'] = ({'type': 'array', 'prefixItems': [{'type': 'string'}, {'type': 'integer'}],
+                                        'minItems': 2, 'maxItems': 2} if name == 'fixed_verbosity' else {'type': 'string'})
+        properties.update(target_flag={'type': ['string', 'null']}, exclude_flag={'type': ['string', 'null']},
+                          bare_v_verbosity={'type': ['integer', 'null']})
+        properties['report']['enum'] = ['rows', 'unittest', 'go', 'cargo']
+        return {'type': 'object', 'required': ['command_prefix', 'unit_pattern'], 'additionalProperties': False,
+                'properties': properties}
+
 
 def _target_args(args, values, switches, target_flag=None, exclusions=(), *, unique=False):
     options, targets, excluded = [], [], []
@@ -1032,11 +1094,17 @@ def _target_replay(config):
 
 
 class DeclarativeRunnerAdapter:
-    def __init__(self, spec: RunnerSpec):
+    def __init__(self, spec: RunnerSpec, *, root=None):
         if (not spec.command_prefix or not {'unit', 'status'} <= re.compile(spec.unit_pattern).groupindex.keys()
                 or set(spec.passing) & set(spec.failing)):
             raise ValueError('runner needs a command prefix and unambiguous unit/status captures')
         self.spec = spec
+        self.root = root
+
+    def accepts(self, command, workspace, *, source=False):
+        shell = _shell(_join_continuations(command), workspace)
+        return bool(shell and not _unsafe_redirect(command, workspace)
+                    and (not source or shell.suffix.strip() in {'', '2>&1'}) and self._parse(shell))
 
     def prepare(self, command, workspace):
         return None
@@ -1062,6 +1130,8 @@ class DeclarativeRunnerAdapter:
 
     def _parse(self, shell):
         spec = self.spec
+        if self.root is not None and shell.cwd != self.root:
+            return None
         if (prefix := self._prefix(shell)) is None:
             return None
         key, original, args = prefix
@@ -1072,6 +1142,9 @@ class DeclarativeRunnerAdapter:
         if parsed is None:
             return None
         options, targets, excluded = parsed
+        if self.root is not None and (not targets or any(not re.fullmatch(r'[\w.][\w./:-]*', t)
+                                                or '..' in PurePosixPath(t).parts for t in targets)):
+            return None
         targets = tuple(unit for unit in targets if all(unit != item for _, item in excluded))
         words = tuple(word for flag, val in options for word in ((flag,) if val is None else (flag, val)))
         return (*key, *words), targets, spec.target_flag, spec.target_equals, ('rows', spec.unit_pattern, spec.passing, spec.failing), ()
@@ -1098,6 +1171,9 @@ class DeclarativeRunnerAdapter:
         return (key, options), (*original, *option_words, *flags), tuple(zip(keys, targets)), verbosity
 
     def match(self, cached, command, workspace):
+        command = _join_continuations(command)
+        if _unsafe_redirect(command, workspace):
+            return None
         if self.spec.report != 'rows':
             return _report_plan(self, cached, command, workspace)
         return _target_plan(self._parse, cached, command, workspace)
@@ -1520,16 +1596,17 @@ def _target_plan(parse, cached, command, workspace):
     # authority command's timeout wrapper and its options.
     from .verification import _unwrap_timeout
     wrapper = ()
-    if rule[0] == 'pylint':
+    if rule[0] in ('rows', 'pylint'):
         original = tuple(_unwrap_timeout(shell.argv))
         wrapper = shell.argv[:len(shell.argv) - len(original)]
-        if base[1:3] == ('-m', 'pylint'):
+        if rule[0] == 'pylint' and base[1:3] == ('-m', 'pylint'):
             flag_count = len(original) - len(_module_argv(shell.argv))
             base = (base[0], *original[1:1 + flag_count], *base[1:])
     used = tuple(i for i, source in enumerate(sources) if source is not None)
     config = ([sources[i] for i in used], [candidates[i] for i in used], shell.argv,
               (*wrapper, *base, *selection), flag, equals, targets, rule)
-    return ReplayPlan(_script(shell, '_target_replay', config), 'overlap', covered, False, used, partial_reuse=True)
+    return ReplayPlan(_script(shell, '_target_replay', config), 'overlap', covered, False, used,
+                      partial_reuse=len(covered) != len(targets))
 
 
 _DOTTED_TARGET = r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*'
@@ -1581,6 +1658,39 @@ def declarative_report_overlaps(previous, command, workspace):
         return old[0] == requested[0] and old[3] >= detail and any(
             _selector_covers(a, b, adapter.spec.target_separator) for a, _ in old[2] for b, _ in requested[2])
     return False
+
+
+def _validate_serialized_spec(spec):
+    # Model-provided regexes are not general regex programs. Reuse trusted
+    # report grammars, or accept a bounded grammar for one-row reports.
+    if (not spec.command_prefix or any(not re.fullmatch(r'[\w./-]+', x) for x in spec.command_prefix)
+            or set(spec.passing) & set(spec.failing)):
+        raise ValueError('invalid prefix or statuses')
+    if any(spec == adapter.spec for adapter in _DECLARATIVE):
+        return
+    if spec.report == 'unittest':
+        if replace(spec, command_prefix=_DJANGO_SPEC.command_prefix) != _DJANGO_SPEC:
+            raise ValueError('unsupported unittest grammar or options')
+        return
+    if spec != RunnerSpec(spec.command_prefix, spec.unit_pattern, passing=spec.passing, failing=spec.failing):
+        raise ValueError('custom row reports accept only literal positional targets')
+    unit = r'\(\?P<unit>\[(?:\\w|[a-zA-Z0-9._:/-]){1,30}\]\+\)'
+    status = r'\(\?P<status>[A-Za-z0-9_-]+(?:\|[A-Za-z0-9_-]+)*\)'
+    literal = r'[ A-Za-z0-9_:=-]{1,40}'
+    if (not re.fullmatch(rf'(?:{unit}{literal}{status}|{status}{literal}{unit})', spec.unit_pattern)
+            or any(not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', s) for s in (*spec.passing, *spec.failing))):
+        raise ValueError('unsafe row pattern or status')
+
+
+def runner_spec_template(entry):
+    if entry in ('tests/runtests.py', 'runtests.py'):
+        return replace(_DJANGO_SPEC, command_prefix=(entry,))
+    return RunnerSpec(('./' + entry,), r'(?P<unit>[\w.-]+) (?P<status>PASS|FAIL)')
+
+
+def registry_with_runner_specs(specs, workspace):
+    adapters = tuple(DeclarativeRunnerAdapter(spec, root=workspace) for spec in specs)
+    return AdapterRegistry((*DEFAULT_REGISTRY.adapters[:-1], *adapters, DEFAULT_REGISTRY.adapters[-1])), adapters
 
 
 DEFAULT_REGISTRY = AdapterRegistry((PytestAdapter(), PylintAdapter(), *_DECLARATIVE, _GenericAdapter()))

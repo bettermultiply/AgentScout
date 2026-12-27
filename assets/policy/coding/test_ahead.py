@@ -13,7 +13,7 @@ from ascout_policy.repo_profile import RepoProfile, detect_python_test_entry
 from ascout_policy.repo_test_index import RepoTestIndex
 from ascout_policy.verification_matcher import (
     CachedRun, DEFAULT_REGISTRY, PytestAdapter, _join_continuations, uses_declarative_report,
-    declarative_report_overlaps,
+    declarative_report_overlaps, registry_with_runner_specs,
 )
 
 from ascout_policy.guards import check_workspace_effect, is_workspace_write, last_turn_authority_tools, record_wrote_workspace
@@ -31,6 +31,7 @@ from ascout_policy.verification import (
     match_verification_calls,
     tool_succeeded,
     verification_entry_outcome,
+    verification_outcome,
     verification_output_covers,
     verification_pipe_filter,
     verification_ran_all_commands,
@@ -420,8 +421,16 @@ def extent(
 def _registry_match(candidate, actions, calls, claimed, premise, workspace):
     if not candidate.tool_reuse_eligible:
         return None
+    specs = RepoProfile.cached_runner_specs(workspace)
+    registry, installed = registry_with_runner_specs(specs, workspace) if specs else (DEFAULT_REGISTRY, ())
+
+    def installed_command(command, *, source=False):
+        return isinstance(command, str) and any(adapter.accepts(command, workspace, source=source) for adapter in installed)
+
     records = [(item, None) for item in actions] if all(
-        _no_write_intent(item.tool_name, item.arguments) for item in actions
+        _no_write_intent(item.tool_name, item.arguments)
+        or (item.tool_name == 'bash' and installed_command(item.arguments.get('command'), source=True))
+        for item in actions
     ) else []
     # Authority observations can inform summaries but are not live tool-reuse sources.
     if premise == 'unmodified':
@@ -436,9 +445,15 @@ def _registry_match(candidate, actions, calls, claimed, premise, workspace):
         if identity in seen:
             continue
         source = _verification_command(item)
-        if (not item.action_id.strip() or not source or '|' in source
-                or not is_non_mutating_verification(source)
-                or (code := verification_entry_outcome(item)) is None):
+        if source and is_non_mutating_verification(source):
+            code = verification_entry_outcome(item)
+        elif (item.tool_name == 'bash' and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
+              and installed_command(source := item.arguments.get('command'), source=True)):
+            code = verification_outcome(source, item.result if isinstance(item.result, Mapping) and item.result
+                                        else {'exit_code': item.exit_code})
+        else:
+            continue
+        if not item.action_id.strip() or '|' in source or code is None:
             continue
         result = item.result if isinstance(item.result, Mapping) else {}
         is_error = result.get('is_error', item.is_error)
@@ -459,15 +474,15 @@ def _registry_match(candidate, actions, calls, claimed, premise, workspace):
         if (not isinstance(target, str) or not target.strip() or target in claimed
                 or not isinstance(command, str) or not command.strip()
                 or ('|' in command and '2>&1 |' not in command and 'pytest' not in command
-                    and not uses_declarative_report(command, workspace))):
+                    and not uses_declarative_report(command, workspace) and not installed_command(command))):
             continue
         selected = [(run, ref) for run, ref, source_args in sources if _same_shell_context(source_args, args)]
         if not selected:
             continue
         runs, refs = zip(*selected)
         command = _join_continuations(command)
-        plan = DEFAULT_REGISTRY.match(runs, command, workspace,
-                                      require_unmodified_prefix=not is_non_mutating_verification(command))
+        plan = registry.match(runs, command, workspace, require_unmodified_prefix=(
+            not is_non_mutating_verification(command) and not installed_command(command)))
         if plan is None or plan.category == 'legacy exact' or not plan.used_indices:
             continue
         refs = tuple(refs[i] for i in plan.used_indices)

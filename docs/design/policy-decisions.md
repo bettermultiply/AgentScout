@@ -77,6 +77,10 @@ Policy Decision 是策略针对投机执行作出的九类可替换选择，定�
 - **`select`（顶层必选）**：声明式配置（`max_active_candidates` + `shallowest_first | fifo`）由控制面直接计算名额（`active_candidate_count` 仅统计仍在执行/未停止的候选，已停止等待复用的候选不占名额），自定义函数返回有序无重 Chance 子集；Coordinator 仅复核硬约束，不篡改策略排序。
 - **`rebalance`（`false` 或自定义函数）**：对运行/暂停候选发出 `pause`、`resume` 或 `preempt`；`preempt` 立即暂停分支并释放并发名额供 `select` 使用，待父分支静止于动作边界时统一经 `match -> dispose`（`is_finished = true`）完成残余价值回收或丢弃。
 
+### 测试结果复用的信任边界
+
+`test_ahead` 优先使用内置适配器。未知运行器可以由调用方显式安装声明式适配器；模型只提供数据，不提供执行代码，也不参与日常匹配。安装要求可信探针在临时仓库副本中实际验证完整复用、只补跑缺失测试、拒绝不安全命令。副本用于避免误写真实工作区，不是执行不可信脚本的安全沙箱。通过验证的规格只在对应工作区和未变更的入口脚本上启用，并继续受原有工具结果复用的工作区及新鲜度检查约束。
+
 ## 3. 嵌套 `AssumptionSet` 与机制边界不变量
 
 - **嵌套依赖传播**：候选内再次 `admit` 产生的嵌套 Chance 独立计数 `extent`，并累加祖先未确认的 `(chance_id, proposal_id)` 形成 `AssumptionSet`。向全局权威提交必须 `AssumptionSet == ∅`；内层胜者只能先向携带相同未决假设的直接父级接受，任一祖先假设被证伪或因用户输入变更前提失效时，依赖子树立即整棵剪枝。

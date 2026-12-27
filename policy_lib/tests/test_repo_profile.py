@@ -1,4 +1,7 @@
+from dataclasses import replace
 import json
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -6,7 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ascout_policy.repo_profile import ProbeCases, RepoProfile, detect_test_config, verify_custom_adapter
+from ascout_policy.repo_profile import (ProbeCases, RepoProfile, detect_test_config, generate_runner_spec,
+                                        verify_custom_adapter, verify_runner_spec)
+from ascout_policy.verification_matcher import (CachedRun, DeclarativeRunnerAdapter, RunnerSpec, _DJANGO_SPEC)
 from ascout_policy.repo_test_index import RepoTestIndex
 
 
@@ -157,6 +162,102 @@ class RepoProfileTests(unittest.TestCase):
                 self.assertEqual(profile.cache_file.read_bytes(), prior)
         wrong_exit = ProbeCases(CASES.a, CASES.a_and_b, CASES.rejected, observe, lambda _: 0)
         self.assertFalse(verify_custom_adapter(ADAPTER, self.root, wrong_exit))
+
+    def test_generated_unittest_matches_phase_a_on_real_reports(self):
+        self.put(ENTRY, '''import argparse, sys, unittest
+parser = argparse.ArgumentParser()
+parser.add_argument('-v', type=int, default=1)
+parser.add_argument('labels', nargs='+')
+args = parser.parse_args()
+suite = unittest.defaultTestLoader.loadTestsFromNames(args.labels)
+sys.exit(not unittest.TextTestRunner(verbosity=args.v).run(suite).wasSuccessful())
+''')
+        for name, body in [('alpha', 'pass'), ('beta', 'self.fail("expected probe failure")')]:
+            self.put(f'tests/{name}.py', f'import unittest\nclass Case(unittest.TestCase):\n    def test_one(self): {body}\n')
+        profile = self.load()
+        builtin = replace(_DJANGO_SPEC, command_prefix=(ENTRY,))
+        command = ('python3', ENTRY, '-v', '2')
+
+        def report(result):
+            return dict(re.findall(r'^test_one \((\w+\.Case\.test_one)\) \.\.\. (ok|FAIL)$',
+                                   result.stdout + result.stderr, re.M))
+
+        cases = ProbeCases((*command, 'alpha'), (*command, 'alpha', 'beta'),
+                           ((*command, 'alpha', '--danger'), (*command, 'alpha', '>', 'created')),
+                           report, lambda verdicts: int('FAIL' in verdicts.values()))
+        requests = []
+
+        def fake(prompt):
+            requests.append(prompt)
+            return '```json\n' + json.dumps(builtin.to_dict()) + '\n```'
+
+        self.assertTrue(profile.install_runner_spec(ENTRY, cases, llm_complete=fake))
+        self.assertEqual(len(requests), 1)
+        self.assertIn('argparse', requests[0])
+        self.assertIn('additionalProperties', requests[0])
+        generated, = self.load().verified_runner_specs()
+        adapters = [DeclarativeRunnerAdapter(spec) for spec in (builtin, generated)]
+
+        def donor(label, level):
+            argv = ('python3', ENTRY, label, '-v', str(level))
+            run = subprocess.run(argv, cwd=self.root, capture_output=True, text=True)
+            return CachedRun(shlex.join(argv), run.stdout + run.stderr, run.returncode)
+
+        alpha, beta, quiet = donor('alpha', 2), donor('beta', 2), donor('alpha', 1)
+        for sources, labels, level, code, count, partial in [
+            ([alpha], ('alpha',), 2, 0, 1, False),
+            ([alpha, beta], ('alpha', 'beta'), 2, 1, 2, False),
+            ([alpha], ('alpha', 'beta'), 2, 1, 2, True),
+            ([alpha, beta], ('alpha', 'beta'), 1, 1, 2, False),
+        ]:
+            results = []
+            for adapter in adapters:
+                authority = shlex.join(('python3', ENTRY, *labels, '-v', str(level))) + ' 2>&1'
+                plan = adapter.match(sources, authority, str(self.root))
+                self.assertIsNotNone(plan)
+                self.assertEqual(plan.partial_reuse, partial)
+                wire = {'sources': [dict(text=sources[i].output_text, exit_code=sources[i].exit_code,
+                                         is_error=bool(sources[i].exit_code)) for i in plan.used_indices]}
+                run = subprocess.run(['bash', '-c', plan.command], cwd=self.root, capture_output=True, text=True,
+                                     input=json.dumps(wire))
+                self.assertEqual(run.returncode, code)
+                self.assertRegex(run.stdout, rf'Ran {count} tests? in')
+                if level == 1:
+                    self.assertTrue(run.stdout.startswith('.F\n'))
+                results.append((plan.used_indices, run.returncode, re.sub(r' in [\d.]+s', ' in <time>', run.stdout)))
+            self.assertEqual(results[0], results[1])
+        for adapter in adapters:
+            self.assertIsNone(adapter.match(quiet, shlex.join(cases.a), str(self.root)))
+        self.put(ENTRY, '# changed after verification\n')
+        self.assertEqual(profile.verified_runner_specs(), [])
+        self.assertEqual(self.load().verified_runner_specs(), [])
+
+    def test_custom_spec_gate_rejects_bad_specs_and_failed_probes_without_writing(self):
+        entry = 'scripts/test_custom.sh'
+        script = '#!/bin/sh\nfor t; do\n if [ "$t" = b ]; then echo "b fail"; failed=1; else echo "$t pass"; fi\ndone\nexit "${failed:-0}"\n'
+        self.put(entry, script)
+        (self.root / entry).chmod(0o755)
+        argv = './' + entry
+        cases = ProbeCases((argv, 'a'), (argv, 'a', 'b'), ((argv, '--write', 'a'), (argv, 'a', '>', 'out')),
+                           observe, lambda result: int('fail' in result.values()))
+        profile = self.load()
+        good = RunnerSpec((argv,), r'(?P<unit>[a-z]+) (?P<status>pass|fail)', passing=('pass',), failing=('fail',))
+        self.assertEqual(RunnerSpec.from_dict(good.to_dict()), good)
+        self.assertTrue(verify_runner_spec(good, self.root, cases))
+        before = profile.cache_file.read_bytes()
+        for bad in (replace(good, unit_pattern=r'(?P<unit>[a-z]+): (?P<status>pass|fail)'),
+                    replace(good, switch_flags=('--write',)), replace(good, unit_pattern='(a+)+$')):
+            self.assertFalse(verify_runner_spec(bad, self.root, cases))
+            self.assertFalse(profile.install_runner_spec(entry, cases, llm_complete=lambda _: json.dumps(bad.to_dict())))
+        for invalid in ('garbage', '{"command_prefix":[],"unit_pattern":"x","unit_pattern":"y"}',
+                        json.dumps({**good.to_dict(), 'run': 'anything'})):
+            self.assertIsNone(generate_runner_spec(profile, entry, lambda _: invalid))
+        self.assertFalse(profile.install_runner_spec(entry, replace(cases, rejected=(cases.a,)), spec=good))
+        self.assertFalse(profile.install_runner_spec(entry, replace(cases, rejected=()), spec=good))
+        self.assertFalse(profile.install_runner_spec(entry, cases, spec=good, timeout=0.001))
+        self.assertEqual(profile.cache_file.read_bytes(), before)
+        self.assertTrue(profile.install_runner_spec(entry, cases, llm_complete=lambda _: json.dumps(good.to_dict())))
+        self.assertEqual(self.load().verified_runner_specs(), [good])
 
     def test_uncovered_commands_and_explicit_fallback(self):
         profile = self.load()

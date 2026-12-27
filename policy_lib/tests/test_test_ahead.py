@@ -1,3 +1,5 @@
+import json
+import subprocess
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -5,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 import ascout_policy as ap
+from ascout_policy.repo_profile import ProbeCases, RepoProfile
+from ascout_policy.verification_matcher import RunnerSpec
 from ascout_policy.verification import (
     covers_verification, covers_verification_statement, is_verification_command,
     is_inline_python_verification, match_verification_calls, verification_output_covers, verification_pipe_filter,
@@ -937,6 +941,44 @@ class TestAheadIntegrationRegression(unittest.TestCase):
         cache = patch.dict(policy._INDEX_CACHE, clear=True)
         cache.start()
         self.addCleanup(cache.stop)
+
+    def test_registry_mounts_verified_custom_runner_from_checkout_cache(self):
+        with TemporaryDirectory() as temporary, patch.dict('os.environ', {'XDG_CACHE_HOME': temporary}):
+            workspace = str(Path(temporary, 'repo'))
+            entry = 'scripts/test_custom.sh'
+            runner = Path(workspace, entry)
+            runner.parent.mkdir(parents=True)
+            runner.write_text('#!/bin/sh\nfor t; do echo "$t PASS"; done\n')
+            runner.chmod(0o755)
+            for argv in (['init', '-q'], ['add', '.'], ['-c', 'user.name=test', '-c', 'user.email=test@example.test',
+                                                       'commit', '-qm', 'test runner']):
+                subprocess.run(['git', *argv], cwd=workspace, capture_output=True, check=True)
+            cmd = './' + entry
+            cases = ProbeCases((cmd, 'a'), (cmd, 'a', 'b'), ((cmd, 'a', '--write'),),
+                               lambda result: dict(line.split() for line in result.stdout.splitlines()), lambda _: 0)
+            spec = RunnerSpec((cmd,), r'(?P<unit>[a-z]+) (?P<status>PASS|FAIL)')
+            candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
+            source = result(command=cmd + ' a', output='a PASS\n')
+            calls = [bash(cmd + ' a b | tail -2')]
+
+            def match():
+                return policy._registry_match(candidate, [source], calls, set(), 'unmodified', workspace)
+
+            self.assertIsNone(match())
+            profile = RepoProfile.load(workspace)
+            self.assertTrue(profile.install_runner_spec(entry, cases, llm_complete=lambda _: json.dumps(spec.to_dict())))
+            matched = match()
+            reuse, = matched.reusable_tools
+            self.assertEqual(reuse.source_action_id, 'source')
+            self.assertTrue(matched.details['partial_reuse'])
+            replay = subprocess.run(['bash', '-o', 'pipefail', '-c', reuse.arguments['command']], cwd=workspace,
+                                    input='a PASS\n', capture_output=True, text=True, check=True)
+            self.assertEqual(replay.stdout, 'a PASS\nb PASS\n')
+            for suffix in (' > output', ' >output'):
+                self.assertIsNone(policy._registry_match(candidate, [source], [bash(cmd + ' a' + suffix)],
+                                                         set(), 'unmodified', workspace))
+            runner.write_text(runner.read_text() + '# invalidated\n')
+            self.assertIsNone(match())
 
     def test_registry_reuses_pytest_in_pylint_compound_without_unrelated_source(self):
         workspace = '/ws'
