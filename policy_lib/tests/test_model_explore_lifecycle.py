@@ -197,7 +197,7 @@ class ModelExploreLifecycleTest(unittest.TestCase):
                 'verified_pass': True, 'authority_model': 'strong/model'}},
         })
         out = decisions.model_explore_dispose([cand], '/workspace', {}, ap.PolicyState())
-        self.assertEqual(out.result.by_branch['candidate'], ap.Yield())
+        self.assertEqual(out.result.by_branch['candidate'], ap.Yield(survive_promotion=True))
         self.assertEqual(out.patch, {})
 
     def test_acceptance_extent_ignores_trial_stop(self):
@@ -216,6 +216,41 @@ class ModelExploreLifecycleTest(unittest.TestCase):
                 ap.PolicyState({'model_explore:candidate': 'acceptance'}),
             ), ap.Extent.CONTINUE)
             stop.assert_not_called()
+
+    def test_model_explore_yields_survive_promotion_during_trial_and_acceptance(self):
+        trial = ap.DisposeCandidate._from_raw({
+            'branch_id': 'candidate', 'is_finished': False,
+            'candidate': {'branch': {'status': 'running'}},
+            'match': {'verdict': 'incompatible'},
+            'candidate_results': [],
+        })
+        yielded = model_explore.dispose([trial], '/workspace', {}, {}).result.by_branch['candidate']
+        self.assertIsInstance(yielded, ap.Yield)
+        self.assertTrue(yielded.survive_promotion)
+
+        acceptance = ap.DisposeCandidate._from_raw({
+            'branch_id': 'candidate', 'is_finished': True,
+            'candidate': {'model': 'fast/model', 'branch': {'status': 'finished'}},
+            'match': {'verdict': 'incompatible', 'details': {'verified_pass': True,
+                                                               'authority_model': 'strong/model'}},
+            'candidate_results': [{'action_id': 'edit'}],
+        })
+        yielded = model_explore.dispose([acceptance], '/workspace', {}, {}).result.by_branch['candidate']
+        self.assertIsInstance(yielded, ap.Yield)
+        self.assertTrue(yielded.survive_promotion)
+
+    def test_global_dispose_preserves_survive_promotion(self):
+        local = ap.Yield(
+            results=(ap.DeliveredResult('read', 'read', files=()),),
+            survive_promotion=True,
+        )
+        candidate = ap.DisposeCandidate._from_raw({
+            'branch_id': 'candidate', 'chance_id': 'chance', 'is_finished': False,
+            'rule_name': 'model_explore', 'local_disposition': local.to_dict(),
+            'match': {'verdict': 'incompatible'}, 'candidate_results': [],
+        })
+        out = decisions.global_dispose([candidate], '/workspace', {'max_batch_chars': 8000})
+        self.assertTrue(out.by_branch['candidate'].survive_promotion)
 
     def test_acceptance_fail_salvages_three_facts_without_files(self):
         failure = ap.DeliveredResult('fail', 'CHANGE: edit\nCHECK: test failed\nRULED_OUT: typo', files=())

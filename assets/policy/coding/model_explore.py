@@ -387,14 +387,14 @@ def dispose(
                     'Output exactly VERDICT: PASS or VERDICT: FAIL. For FAIL, output exactly three short facts:\n'
                     'CHANGE: what change was tried\nCHECK: which objective check failed\n'
                     'RULED_OUT: which direction was ruled out'
-                ), authority_results=authority_results,
+                ), authority_results=authority_results, survive_promotion=True,
             )
         elif verified_pass and not stopped:
-            dispositions[cand.branch_id] = ap.Yield()
+            dispositions[cand.branch_id] = ap.Yield(survive_promotion=True)
         elif details.get('verification_fail'):
             dispositions[cand.branch_id] = ap.Salvage(results=safe)
         elif not cand.is_finished:
-            dispositions[cand.branch_id] = ap.Yield(results=safe, authority_results=authority_results)
+            dispositions[cand.branch_id] = ap.Yield(results=safe, authority_results=authority_results, survive_promotion=True)
         else:
             dispositions[cand.branch_id] = ap.Salvage(results=safe) if safe else ap.Discard()
     return ap.WithState(ap.Dispose(dispositions), updates)

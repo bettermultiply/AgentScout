@@ -273,6 +273,7 @@ def global_dispose(
                     model=disposition.model,
                     thinking=disposition.thinking,
                     candidate_guidance=disposition.candidate_guidance,
+                    survive_promotion=disposition.survive_promotion,
                     authority_results=disposition.authority_results,
                 )
             else:
