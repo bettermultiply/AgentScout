@@ -20,6 +20,12 @@ OUTPUT = "============================== 1 passed in 0.01s =====================
 
 
 class CompoundReplayTests(unittest.TestCase):
+    def test_continuation_normalization_preserves_quoted_literal_and_escaped_backslash(self):
+        join = verification_matcher._join_continuations
+        self.assertEqual(join('pyte\\\nst "test_\\\r\nsample.py"'), 'pytest "test_sample.py"')
+        for command in ("printf '%s' 'a\\\nb'", 'printf x \\\\\npytest', '# comment \\\npytest'):
+            self.assertEqual(join(command), command)
+
     def test_awk_stream_filter_before_astropy_suite(self):
         source = CachedRun('python -m pytest astropy/nddata -q -p no:cacheprovider', OUTPUT, 0)
         observation = "git diff -U0 | grep '^+' | grep -v '^+++' | awk '{ print length($0)-1 }' | sort -n | tail -1"
@@ -29,6 +35,7 @@ class CompoundReplayTests(unittest.TestCase):
             plan = DEFAULT_REGISTRY.match(source, target, directory)
             self.assertIsNotNone(plan)
             self.assertEqual(plan.used_indices, (0,))
+            self.assertFalse(plan.partial_reuse)
             self.assertIn(observation, plan.command)
             for awk in ("awk '{ system(\"true\") }'", "awk '{ print $0 > \"output\" }'", 'awk -f filters.awk',
                         "awk '@include \"custom\"'", "awk '{ getline }'", "awk '{ print | \"true\" }'"):
@@ -245,6 +252,7 @@ class CompoundReplayTests(unittest.TestCase):
             after = f'{probe}; {target}'
             plan = DEFAULT_REGISTRY.match(source, f'{target}; {after}', workspace)
             self.assertIsNotNone(plan)
+            self.assertTrue(plan.partial_reuse)
             self.assertTrue(plan.command.endswith('; ' + after))
 
 

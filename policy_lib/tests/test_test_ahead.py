@@ -833,6 +833,21 @@ class TestAheadSalvageTest(unittest.TestCase):
                                                    'cd tests && pytest file.py::test_fn | tail -5'))
         self.assertFalse(verification_output_covers(filtered, COMMAND + ' 2>&1 | tail -5'))
 
+    def test_dispose_waits_for_running_candidate_only_over_partial_reuse(self):
+        def candidate(branch, match, finished):
+            return ap.DisposeCandidate._from_raw({'branch_id': branch, 'is_finished': finished,
+                                                 'candidate': {'tool_reuse_eligible': True}, 'match': match.to_dict()})
+        for partial in (True, False):
+            with self.subTest(partial=partial):
+                reuse = ap.ToolReuse(source_action_id='source', target_action_id='target')
+                ready = candidate('ready', ap.Match.incompatible({'partial_reuse': partial}, reusable_tools=[reuse]), True)
+                running = candidate('running', ap.Match.incompatible({
+                    'verification_running': True, 'target_action_id': 'target',
+                }), False)
+                by_branch = policy.dispose([ready, running]).by_branch
+                self.assertEqual(by_branch['ready'], ap.Yield() if partial else ap.Salvage(results=[], reuse_tool_result=[reuse]))
+                self.assertEqual(by_branch['running'], ap.Wait() if partial else ap.Discard())
+
     def test_dispose_delivers_multisource_reuse_results(self):
         reuse = ap.ToolReuse(
             target_action_id='target',
@@ -918,6 +933,26 @@ class TestAheadIntegrationRegression(unittest.TestCase):
                 if command != check:
                     self.assertIn(lint, reuse.arguments['command'])
                     self.assertTrue(reuse.arguments['command'].endswith('echo "--- diff ---"; git diff'))
+
+    def test_registry_matches_requests_line_continuations(self):
+        workspace = '/ws'
+        check = 'python -m pytest test_requests.py -q -p no:warnings'
+        output = 'rootdir: /ws\ntest_requests.py::test_content_length_with_body PASSED\n1 passed in 0.01s\n'
+        source = result(command='python -m pytest test_requests.py -v -p no:cacheprovider',
+                        action_id='source', output=output)
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
+        common = 'test_entry_points or test_invalid_url or test_basic_building or test_path_is_not_double_encoded or test_params_are_added_before_fragment'
+        for terms, ending, newline in ((common + ' or test_request_ok_set or test_status_raising', 'tail -3', '\n'),
+                                       ('content_length or ' + common, 'tail -3', '\r\n'),
+                                       ('content_length or ' + common, 'tail -1; echo; git diff', '\n')):
+            command = f'cd {workspace} && {check} \\{newline}  -k "{terms}" 2>&1 | {ending}'
+            with self.subTest(command=command):
+                match = policy._registry_match(candidate, [source], [bash(command)], set(), 'unmodified', workspace)
+                self.assertIsNotNone(match)
+                reuse, = match.reusable_tools
+                self.assertEqual(reuse.source_action_id, 'source')
+                self.assertTrue(reuse.arguments['command'].endswith(ending))
+                self.assertIs(match.details['partial_reuse'], False)
 
     def test_registry_replays_pytest_before_opaque_probe_only(self):
         check = 'python -m pytest xarray/tests/test_merge.py -q'

@@ -11,7 +11,7 @@ from typing import Any
 import ascout_policy as ap
 from ascout_policy.repo_profile import RepoProfile
 from ascout_policy.repo_test_index import RepoTestIndex
-from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY, PytestAdapter
+from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY, PytestAdapter, _join_continuations
 
 from ascout_policy.guards import check_workspace_effect, is_workspace_write, last_turn_authority_tools, record_wrote_workspace
 from ascout_policy.info_match import is_readonly_action
@@ -442,6 +442,7 @@ def _registry_match(candidate, actions, calls, claimed, premise, workspace):
         if not selected:
             continue
         runs, refs = zip(*selected)
+        command = _join_continuations(command)
         plan = DEFAULT_REGISTRY.match(runs, command, workspace,
                                       require_unmodified_prefix=not is_non_mutating_verification(command))
         if plan is None or plan.category == 'legacy exact' or not plan.used_indices:
@@ -450,7 +451,8 @@ def _registry_match(candidate, actions, calls, claimed, premise, workspace):
         args = {'target_action_id': target, 'arguments': {'command': plan.command}, 'output_position': 'pipe'}
         reuse = (ap.ToolReuse(source_action_id=refs[0].action_id, **args)
                  if len(refs) == 1 and refs[0].branch_id is None else ap.ToolReuse(sources=refs, **args))
-        return ap.Match.incompatible({'premise': premise, 'command_matched': True}, reusable_tools=[reuse])
+        return ap.Match.incompatible({'premise': premise, 'command_matched': True,
+                                      'partial_reuse': plan.partial_reuse}, reusable_tools=[reuse])
     return None
 
 
@@ -581,7 +583,7 @@ def match(
             })
         if action is not None and candidate.tool_reuse_eligible:
             return ap.Match.incompatible(
-                details,
+                {**details, 'partial_reuse': bool(remainder and contains_verification(remainder['arguments']['command']))},
                 reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id,
                                              **remainder)],
                 salvageable_results=[
@@ -631,15 +633,27 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     dispositions: dict[str, ap.Disposition] = {}
     claimed_targets: set[str] = set()
     seen_notes: set[str] = set()
-
+    waits = {}
     for cand in candidates:
+        details = cand.match.details
+        if (not cand.is_finished and isinstance(details, Mapping) and details.get('verification_running')
+                and isinstance(target := details.get('target_action_id'), str)):
+            waits[cand.branch_id] = target
+    waiting_targets = set(waits.values())
+
+    def partial(cand):
+        return isinstance(cand.match.details, Mapping) and cand.match.details.get('partial_reuse') is True
+
+    # Full results take priority regardless of cohort order. A partial result
+    # can enter the session pool without consuming a target a running test may cover.
+    for cand in sorted(candidates, key=partial):
         if not (cand.candidate.tool_reuse_eligible and cand.match.reusable_tools):
             continue
-        reuses = [
-            reuse for reuse in cand.match.reusable_tools
-            if reuse.target_action_id not in claimed_targets
-        ]
+        unclaimed = [reuse for reuse in cand.match.reusable_tools if reuse.target_action_id not in claimed_targets]
+        reuses = [reuse for reuse in unclaimed if not partial(cand) or reuse.target_action_id not in waiting_targets]
         if not reuses:
+            if unclaimed:
+                dispositions[cand.branch_id] = ap.Yield()
             continue
         source_ids = {
             source_id
@@ -666,13 +680,8 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
             res for res in cand.match.salvageable_results
             if not (res.notification in seen_notes or seen_notes.add(res.notification))
         ]
-        wait_target = details.get('target_action_id')
-        if (
-            not cand.is_finished
-            and details.get('verification_running')
-            and isinstance(wait_target, str)
-            and wait_target not in claimed_targets
-        ):
+        wait_target = waits.get(cand.branch_id)
+        if wait_target is not None and wait_target not in claimed_targets:
             claimed_targets.add(wait_target)
             dispositions[cand.branch_id] = ap.Wait()
         elif safe:

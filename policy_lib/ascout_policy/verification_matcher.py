@@ -49,6 +49,7 @@ class ReplayPlan:
     units: tuple[TestUnit, ...]  # Attributed candidate outcomes; collection computes the intersection.
     needs_collection: bool  # The replay must collect authority units, even if no test ends up executing.
     used_indices: tuple[int, ...] = ()  # Ordered input positions in the original cache list.
+    partial_reuse: bool = False  # No proof that every verification segment is covered.
 
 
 class TestFrameworkAdapter(Protocol):
@@ -66,6 +67,7 @@ class AdapterRegistry:
 
     def match(self, cached: CachedRun | Sequence[CachedRun], command: str, workspace: str,
               *, require_unmodified_prefix: bool = False) -> ReplayPlan | None:
+        command = _join_continuations(command)
         runs = _sources(cached)
         if not any(_usable(run) for run in runs):
             return None
@@ -113,8 +115,13 @@ class AdapterRegistry:
                 replay = ('( _ascout_input=$(mktemp) || exit $?; '
                           'trap \'rm -f -- "$_ascout_input"\' EXIT; '
                           'cat > "$_ascout_input" || exit $?; ' + replay)
+            from .verification import contains_verification
+            partial = any(plan.partial_reuse for plan in matched) or any(
+                (index >= len(plans) or plans[index] not in matched) and contains_verification(segment)
+                for index, (segment, _) in enumerate(segments)
+            )
             return ReplayPlan(prefix + replay, 'compound', tuple(unit for plan in matched for unit in plan.units),
-                              any(plan.needs_collection for plan in matched), used)
+                              any(plan.needs_collection for plan in matched), used, partial)
         elif require_unmodified_prefix:
             return None
         fingerprints = tuple(_fingerprint(run) if _usable(run) else None for run in runs)
@@ -241,6 +248,41 @@ def _words(text):
         tokens.append((raw, match.start()))
         end = match.end()
     return tokens if not text[end:].strip() else []
+
+
+def _join_continuations(command):
+    if '\\\n' not in command and '\\\r\n' not in command:
+        return command
+    parts = []
+    quote = None
+    start = i = 0
+    while i < len(command):
+        char = command[i]
+        if quote == "'":
+            if char == quote:
+                quote = None
+        elif char == '\\':
+            end = i + (2 if command[i + 1:i + 2] == '\r' else 1)
+            if command[end:end + 1] == '\n':
+                parts.append(command[start:i])
+                start = i = end + 1
+                continue
+            i += 1
+        elif quote is None and char == '#' and (i == 0 or command[i - 1] in ' \t\r\n;&|()<>'):
+            newline = command.find('\n', i)
+            if newline < 0:
+                break
+            i = newline
+        elif char == '`' or command.startswith('$(', i) or (quote is None and command.startswith('<<', i)):
+            # Nested shells and heredocs are outside the matcher grammar. Do not
+            # rewrite their contents while normalizing a preceding simple segment.
+            break
+        elif char == quote:
+            quote = None
+        elif quote is None and char in "'\"":
+            quote = char
+        i += 1
+    return ''.join((*parts, command[start:]))
 
 
 def _split_compound(command, workspace):
@@ -414,7 +456,7 @@ def _temporary_redirect(command):
 
 
 def _parse(command, workspace):
-    clean, redirect = _temporary_redirect(command)
+    clean, redirect = _temporary_redirect(_join_continuations(command))
     command = clean
     if (shell := _shell(command, workspace)) is None:
         if 'pytest' not in command:
@@ -610,7 +652,7 @@ class PytestAdapter:
         a = _parse(source, workspace)
         if a is None or a.suffix.strip() not in {'', '2>&1'}:
             return False
-        if (compound := _split_compound(command, workspace)) is not None:
+        if (compound := _split_compound(_join_continuations(command), workspace)) is not None:
             prefix, segments = compound
             for segment, _ in segments:
                 if not _readonly_segment(segment):
@@ -630,6 +672,7 @@ class PytestAdapter:
         config = [None] * len(runs)
         fingerprints = tuple(_fingerprint(run) if _usable(run) else None for run in runs)
         all_units = []
+        complete = False
         category = ''
         for index, run in enumerate(runs):
             a = _parse(run.command, workspace) if fingerprints[index] else None
@@ -661,6 +704,7 @@ class PytestAdapter:
             collect_argv = a.argv if quiet or (len(runs) > 1 and not root) else ()
             config[index] = (root[1] if root else '', collect_argv, exact and len(runs) == 1)
             all_units.extend(units or ())
+            complete |= bool(units) and (exact or (not a.first and _subset(b, a)))
             category = 'overlap' if category else source_category
         if not category:
             return None
@@ -668,7 +712,8 @@ class PytestAdapter:
         used = tuple(i for i, spec in enumerate(config) if spec is not None)
         script = _script(b, '_pytest_replay', (tuple(fingerprints[i] for i in used), [config[i] for i in used],
                                               b.argv, b.verbosity, b.first))
-        return ReplayPlan(script, category, tuple(_merge_units((all_units,)).values()), bool(needs_collection), used)
+        return ReplayPlan(script, category, tuple(_merge_units((all_units,)).values()), bool(needs_collection), used,
+                          partial_reuse=not (complete and len(used) == 1))
 
 
 def _merge_units(groups):
@@ -1069,7 +1114,7 @@ def _target_plan(parse, cached, command, workspace):
     used = tuple(i for i, source in enumerate(sources) if source is not None)
     config = ([sources[i] for i in used], [candidates[i] for i in used], shell.argv,
               (*wrapper, *base, *selection), flag, equals, targets, rule)
-    return ReplayPlan(_script(shell, '_target_replay', config), 'overlap', covered, False, used)
+    return ReplayPlan(_script(shell, '_target_replay', config), 'overlap', covered, False, used, partial_reuse=True)
 
 
 DEFAULT_REGISTRY = AdapterRegistry((PytestAdapter(), PylintAdapter(), _GenericAdapter()))
