@@ -58,17 +58,17 @@ Policy Decision 是策略针对投机执行作出的九类可替换选择，定�
 
 同一父分支下完成 `match` 的候选按 `gather: immediate`（默认就绪即结算）或 `gather: all`（等待同 Chance 活跃候选全齐后选优）汇聚成批，经**三阶段单调管道**收敛：
 
-1. **阶段一（`rule.dispose` 局部提案与上限校验）**：未配置时默认执行 `promote_or_discard`。控制面逐候选强制校验 `rule.match >= rule.dispose` 及与 `is_finished` 的正交性：`is_finished == true` 严禁返回 `Wait`；`Yield` 允许用于运行中或已停止候选（提取部分内容并维持当前分支状态）；`Promote` 要求 `compatible && !yielded && full_acceptance_eligible`；`Salvage` / `Yield` 移交的结果 ID、文件子集与工具复用对均不得越过 `match` 上限。
+1. **阶段一（`rule.dispose` 局部提案与上限校验）**：未配置时默认执行 `promote_or_discard`。控制面逐候选校验 `rule.match >= rule.dispose`：已结束的候选不可 `Wait`；`Promote` 需要兼容裁决且满足实际接管条件；`Salvage` / `Yield` 向父分支移交的资产不得越过 `match` 上限。
 2. **阶段二（可选顶层 `global.dispose` 跨规则协调）**：仅在 `policy.yaml` 顶层显式声明 `dispose:` 时启用，接收阶段一的 `local_disposition` 做跨规则择优或通知语义去重，并强制校验 `rule.dispose >= global.dispose`（禁止逆向升级）。
 3. **阶段三（控制面物理安全机械裁剪）**：按固定优先级（`Promote` > `Salvage(model_output)` > 带文件写或工具复用的 `Salvage`/`Yield` > 纯通知 `Salvage`/`Yield` > `Wait` > `Discard`，同级按规则声明序与分支代次决胜）兜底物理一致性：
-   - **Single-Winner**：存在 `Promote` 赢家时，其余候选的 `Promote`/`Wait`/`model_output`/文件写/工具复用全部裁剪，仅保留与赢家写集无 WAW/RAW 冲突的显式 `files: []` 纯通知（于 `Promote` 生效后投递给新权威）。
+   - **Single-Winner**：晋升时，其他候选不可再写入或替换胜者的环境及输出；无冲突的 `Salvage` 通知可交付给新权威。常规晋升可保留明确选择 `survive_promotion` 的候选，不交付其当批资产。
    - **Single-Writer 与 WAW/RAW 剥离**：无 `Promote` 时至多一个分支写回文件，其余分支与该写集发生路径或目录列举 WAW/RAW 冲突的动作被精确剥离，无冲突纯通知保留。
    - **`target_action_id` 唯一性**：同一父分支目标工具调用至多接受一条复用映射；映射可引用一个或多个已完成的工具结果。
 
 五类处置意图：
-- **`Promote`**：全量合入增量环境并接管后续执行（可选附非空白 `notification`）；
+- **`Promote`**：由候选全量接管；有权威交付史的候选不再尝试回到原分叉点合并，而是替换整个环境和会话；
 - **`Salvage`**：保留父会话，移交获准结果/文件子集（省略 `files` 默认移交 `publish: true` 挂载全部已写路径；`files: []` 为纯通知/纯输出复用）、工具复用或 `model_output`，随后终止并回收候选；
-- **`Yield`**：非终止移交部分结果或工具复用并维持候选当前状态——运行中的候选继续后台推进，已停止（如 `ExtentReached` / `EffectGate` / `Finished`）但仍持有未消费可复用工具结果的候选保持停止状态（不计入 `active_candidate_count`），等待后续权威工具边界经 `match -> dispose` 消费，资产全部耗尽或任务收尾时由控制面自动回收（已交付动作 ID 不重复投递）；
+- **`Yield`**：非终止处置。除了向父分支交付资产，还可把父分支已完成的只读工具结果交给候选；同一源动作不重复交付。策略可通过 `candidate_policy_state` 推进候选自己的阶段，并让已停止的候选在原环境以新配置继续。候选状态不会写到父分支或传给新派生的候选；全局处置只能缩减局部已批准的变更。
 - **`Wait`**（仅 `!is_finished`）：父分支驻留当前静止边界等待该候选新进展或停止后重走 `match -> dispose`；
 - **`Discard`**：淘汰候选子树并回收资源。
 

@@ -34,7 +34,7 @@ pub trait Runtime: Sync {
         part: Option<crate::protocol::contract::PartSelection>,
     ) -> io::Result<OperationResult> {
         let accepted = self.call(target, Operation::AcceptEnvironment {
-            source_environment_id, full, part, target_suspended: true,
+            source_environment_id, full, part, replace: false, target_suspended: true,
         });
         resume_acceptance_target(self, target)?;
         accepted
@@ -89,7 +89,7 @@ impl Runtime for ControlSession {
         part: Option<crate::protocol::contract::PartSelection>,
     ) -> io::Result<OperationResult> {
         self.accept_then_resume(target, Operation::AcceptEnvironment {
-            source_environment_id, full, part, target_suspended: true,
+            source_environment_id, full, part, replace: false, target_suspended: true,
         })
     }
     fn drain_delivery_errors(&self) -> Vec<String> {

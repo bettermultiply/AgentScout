@@ -1796,7 +1796,6 @@ rules:
         let policy = PolicyEngine::default().compile(&path).unwrap();
         for (name, file, function) in [
             ("baseline_verification", "decisions.py", "baseline_effect"),
-            ("sandbox_trial", "sandbox_trial.py", "sandbox_trial_effect"),
             ("model_explore", "decisions.py", "model_explore_effect"),
             ("test_ahead", "decisions.py", "test_ahead_effect"),
             ("bash_verification", "decisions.py", "verification_effect"),

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 import ascout_policy as ap
@@ -86,14 +87,14 @@ def model_explore_admit(
 
 
 def model_explore_extent(
-    result_facts: ap.ResultFacts,
-    semantic_facts: ap.SemanticFacts,
+    result_facts: ap.ResultFacts, semantic_facts: ap.SemanticFacts,
+    action_writes: ap.ActionWrites, policy_state: ap.PolicyState,
 ) -> ap.Extent:
-    return model_explore.extent(result_facts, semantic_facts)
+    return model_explore.extent(result_facts, semantic_facts, action_writes, policy_state)
 
 
-def model_explore_effect(effect: ap.EffectAction) -> ap.Effect:
-    return model_explore.effect(effect)
+def model_explore_effect(effect: ap.EffectAction, policy_state: ap.PolicyState) -> ap.Effect:
+    return model_explore.effect(effect, policy_state)
 
 
 def model_explore_match(
@@ -105,6 +106,9 @@ def model_explore_match(
     workspace: str,
     policy_config: Mapping[str, Any],
     policy_state: ap.PolicyState,
+    authority_suffix: ap.AuthoritySuffix | None = None,
+    action_writes: ap.ActionWrites | None = None,
+    authority: ap.CandidateFacts | None = None,
 ) -> ap.Match:
     return model_explore.match(
         candidate,
@@ -115,13 +119,17 @@ def model_explore_match(
         workspace,
         policy_config,
         policy_state,
+        authority_suffix,
+        action_writes,
+        authority,
     )
 
 
 def model_explore_dispose(
     candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
+    authority_observations: Sequence[ap.ToolRecord], user_task: ap.UserTask,
 ) -> ap.Dispose:
-    return model_explore.dispose(candidates, workspace, policy_config)
+    return model_explore.dispose(candidates, workspace, policy_config, authority_observations, user_task)
 
 
 def test_ahead_admit(
@@ -236,12 +244,6 @@ def verification_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
 def global_dispose(
     candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
 ) -> ap.Dispose:
-    # Promotion retires the parent continuation, including a live pre-edit trial.
-    preserve_trial = any(
-        isinstance(candidate.local_disposition, ap.Yield)
-        and candidate.proposal.label == 'sandbox_trial'
-        for candidate in candidates
-    )
     promoted_chances: set[str] = set()
     batch = ReadonlySalvageBatch(workspace, policy_config.get('max_batch_chars', 16000))
     dispositions: dict[str, ap.Disposition] = {}
@@ -249,7 +251,7 @@ def global_dispose(
         disposition = candidate.local_disposition or ap.Discard()
         if isinstance(disposition, ap.Promote):
             # Keep the first locally approved promotion for each Chance.
-            if preserve_trial or candidate.chance_id in promoted_chances:
+            if candidate.chance_id in promoted_chances:
                 disposition = ap.Discard()
             else:
                 promoted_chances.add(candidate.chance_id)
@@ -262,7 +264,7 @@ def global_dispose(
             # Includes notification-only results whose synthetic IDs have no candidate action.
             kept = batch.select(candidate, disposition.results)
             if isinstance(disposition, ap.Yield):
-                disposition = ap.Yield(results=kept)
+                disposition = replace(disposition, results=kept)
             else:
                 disposition = ap.Salvage(results=kept) if kept else ap.Discard()
         dispositions[candidate.branch_id] = disposition

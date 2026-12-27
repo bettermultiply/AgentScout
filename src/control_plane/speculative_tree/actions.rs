@@ -215,7 +215,7 @@ pub(super) struct CachedMatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum DeferredValidation {
     Match(Option<ValidationVersions>),
-    Yield { status: BranchStatus, turn_active: bool, result_count: usize },
+    Yield { status: BranchStatus, turn_active: bool, result_count: usize, #[serde(default)] authority_result_count: usize },
 }
 
 impl SpeculativeTree {
@@ -324,7 +324,18 @@ impl SpeculativeTree {
             status: branch.status,
             turn_active: branch.execution_state.turn_active,
             result_count,
+            authority_result_count: self.chance_parent(branch)
+                .filter(|parent| Some(*parent) == self.authority_branch_id.as_deref())
+                .and_then(|parent| self.branches.get(parent))
+                .filter(|parent| parent.status.is_live_authority())
+                .map_or(0, |parent| parent.action_facts.values().filter(|fact| Self::authority_sync_source(fact)).count()),
         }
+    }
+
+    fn authority_sync_source(fact: &ActionFinishedFact) -> bool {
+        fact.action_kind == ActionKind::ToolExecution
+            && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            && fact.result.is_some()
     }
 
     pub(crate) fn is_execution_stopped(branch: &BranchRecord) -> bool {
@@ -374,8 +385,17 @@ impl SpeculativeTree {
             _ => 0,
         };
         result_count > delivered
-            || (result_count > 0 && self.yield_candidate_stopped(&self.branches[candidate])
-                && previous.is_some_and(|saved| *saved != current))
+            || (self.yield_candidate_stopped(&self.branches[candidate])
+                && previous != Some(&current))
+    }
+
+    pub(super) fn authority_sync_due(&self, candidate: &str) -> bool {
+        let DeferredValidation::Yield { authority_result_count, .. } = self.yield_progress(candidate) else { unreachable!() };
+        let previous = match self.branches[candidate].deferred_validation {
+            Some(DeferredValidation::Yield { authority_result_count, .. }) => authority_result_count,
+            _ => 0,
+        };
+        authority_result_count > previous
     }
 
     fn collect_completed_yield(&mut self, branch: &str) {
@@ -807,7 +827,7 @@ impl SpeculativeTree {
     fn validation_versions(&self, id: &str) -> Option<ValidationVersions> {
         let candidate = self.branches.get(id)?;
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
-        let parent = self.branches.get(&chance.parent_branch_id)?;
+        let parent = self.branches.get(self.chance_parent(candidate)?)?;
         let reuse_boundary = self.tool_reuse_boundary(candidate).is_some();
         let reuse_pool = reuse_boundary.then(|| {
             use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1522,8 +1542,10 @@ impl SpeculativeTree {
             && chance.speculation_kind == Some(ActionKind::ModelInference)
             && !self.is_stopping()
             && !self.task_finishing()
-            && self.authority_branch_id.as_deref() == Some(chance.parent_branch_id.as_str())
-            && self.branches.get(&chance.parent_branch_id).is_some_and(|parent| parent.status.is_live_authority())
+            && self.chance_parent(branch).is_some_and(|parent| {
+                self.authority_branch_id.as_deref() == Some(parent)
+                    && self.branches.get(parent).is_some_and(|parent| parent.status.is_live_authority())
+            })
             && branch.yielded
     }
 
@@ -1533,7 +1555,9 @@ impl SpeculativeTree {
         let chance = self.chance(id)?.clone();
         for branch in &chance.branch_ids {
             if self.branches.get(branch).is_some_and(|b| {
-                b.status.is_live_candidate() && !self.preserve_yielded_candidate_on_failed_model(&chance, b, why)
+                b.status.is_live_candidate()
+                    && self.chance_parent(b) == Some(chance.parent_branch_id.as_str())
+                    && !self.preserve_yielded_candidate_on_failed_model(&chance, b, why)
             }) {
                 self.discard_candidate_and_release(branch, why, reason, actions)?;
             }
@@ -1679,9 +1703,9 @@ impl SpeculativeTree {
             outcomes.push((candidate, entry_result));
         }
 
-        // If a Promote winner is present, queue losing siblings' notification-only
-        // Salvage follow-ups and execute Promote first so they apply against
-        // the post-Promote authority.
+        // Preserve opted-in siblings before reserving the winner. Their
+        // retiring parent's gate must not be released as a side effect of Yield.
+        // Other notification-only Salvage is delivered after the handoff.
         let promote_idx = outcomes.iter().position(|(_, res)| {
             matches!(
                 res,
@@ -1693,6 +1717,20 @@ impl SpeculativeTree {
         });
         if let Some(winner_idx) = promote_idx {
             let (winner_id, winner_outcome) = outcomes.remove(winner_idx);
+            let winner = self.branch(&winner_id)?;
+            if !winner.yielded && !winner.reattached && self.candidate_due(&winner_id) {
+                let mut remaining = Vec::with_capacity(outcomes.len());
+                for (sibling, outcome) in outcomes {
+                    if matches!(&outcome, Ok(ValidationOutcome { intent: DispositionIntent::Yield(part, options), .. })
+                        if options.survive_promotion && *part == PartialDisposition::default())
+                    {
+                        self.apply_single_disposition(validation_id, sibling, outcome, true, actions)?;
+                    } else {
+                        remaining.push((sibling, outcome));
+                    }
+                }
+                outcomes = remaining;
+            }
             let mut followups = Vec::new();
             for (sibling_id, sibling_outcome) in &outcomes {
                 if !self.candidate_due(sibling_id) {
@@ -1722,6 +1760,7 @@ impl SpeculativeTree {
                 validation_id,
                 winner_id.clone(),
                 winner_outcome,
+                false,
                 actions,
             )?;
             let promoted_or_promoting = self.branches.get(&winner_id).is_some_and(|branch| {
@@ -1736,6 +1775,7 @@ impl SpeculativeTree {
                         validation_id,
                         sibling_id,
                         sibling_outcome,
+                        false,
                         actions,
                     )?;
                 }
@@ -1747,7 +1787,7 @@ impl SpeculativeTree {
         // Authority gate, and before a donor can discard its cached result.
         let donors: BTreeSet<_> = outcomes.iter().flat_map(|(candidate, result)| {
             let mappings = match result {
-                Ok(ValidationOutcome { intent: DispositionIntent::Salvage(part) | DispositionIntent::Yield(part), .. }) => part.reuse.as_deref().unwrap_or_default(),
+                Ok(ValidationOutcome { intent: DispositionIntent::Salvage(part) | DispositionIntent::Yield(part, _), .. }) => part.reuse.as_deref().unwrap_or_default(),
                 _ => &[],
             };
             mappings.iter().flat_map(|mapping| mapping.source_ids(candidate))
@@ -1755,13 +1795,13 @@ impl SpeculativeTree {
         }).collect();
         outcomes.sort_by_key(|(candidate, res)| match res {
             Ok(ValidationOutcome {
-                intent: DispositionIntent::Salvage(part) | DispositionIntent::Yield(part),
+                intent: DispositionIntent::Salvage(part) | DispositionIntent::Yield(part, _),
                 ..
             }) if part.reuse.is_some()
                 || part.model_output.is_some()
                 || part.results.iter().any(|r| !r.files.is_empty()) => 0u8,
             _ if donors.contains(candidate) => 3,
-            Ok(ValidationOutcome { intent: DispositionIntent::Salvage(_) | DispositionIntent::Yield(_), .. }) => 2,
+            Ok(ValidationOutcome { intent: DispositionIntent::Salvage(_) | DispositionIntent::Yield(..), .. }) => 2,
             _ => 1,
         });
         for (candidate, outcome) in outcomes {
@@ -1769,6 +1809,7 @@ impl SpeculativeTree {
                 validation_id,
                 candidate,
                 outcome,
+                false,
                 actions,
             )?;
         }
@@ -1780,6 +1821,7 @@ impl SpeculativeTree {
         validation_id: u64,
         candidate: String,
         result: Result<ValidationOutcome, String>,
+        preserve_for_promotion: bool,
         actions: &mut ControlActions,
     ) -> io::Result<()> {
         if let Ok(ValidationOutcome { audit: Some(audit), .. }) = &result {
@@ -1825,7 +1867,7 @@ impl SpeculativeTree {
             speculation.record_validation_duration(validation_duration_ms);
         }
         let branch = self.branch(&candidate)?;
-        if let DispositionIntent::Salvage(part) | DispositionIntent::Yield(part) = &mut intent {
+        if let DispositionIntent::Salvage(part) | DispositionIntent::Yield(part, _) = &mut intent {
             part.results.retain(|result| !branch.yielded_action_ids.contains(&result.id));
             if let Some(reuse) = &mut part.reuse {
                 reuse.retain(|mapping| !mapping.source_ids(&candidate).any(|(source, action)| {
@@ -1856,7 +1898,7 @@ impl SpeculativeTree {
         let yielded = branch.yielded;
         let preempted = branch.preempted;
         let unbound = branch.environment_id.is_none();
-        let compatible = compatible && !yielded && !preempted && self.can_promote_unclosed(branch);
+        let compatible = compatible && !preempted && self.can_promote_unclosed(branch);
         let stopped = self.candidate_execution_retired(branch);
         let mut record = ValidationRecord {
             validation_id,
@@ -1868,7 +1910,7 @@ impl SpeculativeTree {
             notification: None,
         };
         let delivery_start = actions.commands.len();
-        if let DispositionIntent::Yield(part) = &intent
+        if let DispositionIntent::Yield(part, options) = &intent
             && (!self.task_finishing() || yielded)
             && !preempted
             && (part.reuse.is_some() || part.results.iter().any(|result| !result.files.is_empty()))
@@ -1877,14 +1919,19 @@ impl SpeculativeTree {
         {
             record.accepted = false;
             return self.request_candidate_acceptance(candidate, &chance_id, None,
-                AcceptanceKind::Part(part.clone()), true, record, actions);
+                AcceptanceKind::Part(part.clone()), true, record, options.clone(), actions);
         }
-        if let DispositionIntent::Yield(part) = &intent
+        if let DispositionIntent::Yield(part, options) = &intent
             && (!self.task_finishing() || yielded)
             && !preempted
             && part.reuse.is_none() && part.results.iter().all(|result| result.files.is_empty())
-            && self.apply_partial_delivery(&candidate, &chance_id, part, true, true, actions)?
+            && (preserve_for_promotion || self.apply_partial_delivery(&candidate, &chance_id, part, true, true, actions)?)
         {
+            let mut options = options.clone();
+            if preserve_for_promotion {
+                options.authority_results.clear();
+                self.branch_mut(&candidate)?.yielded = true;
+            }
             if !yielded || !part.results.is_empty() {
                 let mut record = json!(record);
                 record["disposition"] = json!("Yield");
@@ -1892,10 +1939,11 @@ impl SpeculativeTree {
                 record_delivery_target(&mut record, &actions.commands[delivery_start..]);
                 actions.records.push(record);
             }
+            let resumed = self.apply_yield_options(&candidate, options, &mut actions.commands)?;
             let keep_stopped_assets = !self.task_finishing()
                 && !self.branches[&candidate].preempted
                 && self.has_reusable_tool_assets(&self.branches[&candidate]);
-            if self.task_finishing() || (stopped && !keep_stopped_assets) {
+            if self.task_finishing() || (stopped && !resumed && !keep_stopped_assets && !preserve_for_promotion) {
                 self.discard_candidate_and_release(
                     &candidate,
                     DiscardedReason::MatchRejected,
@@ -2005,11 +2053,10 @@ impl SpeculativeTree {
         let branch = self.branch(&candidate)?;
         let requested = match intent {
             // Reattachment changes arbitration, not the Runtime fork base or Pi history.
-            DispositionIntent::Promote { .. } if branch.reattached => None,
             DispositionIntent::Promote { notification } => Some((AcceptanceKind::Full, notification)),
             DispositionIntent::Salvage(part) if part.reuse.as_deref().is_none_or(|reuse| self.valid_tool_reuse(branch, reuse)) => Some((AcceptanceKind::Part(part), None)),
             DispositionIntent::Salvage(_) => None,
-            DispositionIntent::Wait | DispositionIntent::Discard | DispositionIntent::Yield(_) => None,
+            DispositionIntent::Wait | DispositionIntent::Discard | DispositionIntent::Yield(..) => None,
         };
         let ancestor_unresolved = salvage && self.ancestor_assumptions_unresolved(branch);
         if let Some((kind, notification)) = requested
@@ -2027,6 +2074,7 @@ impl SpeculativeTree {
                 kind,
                 false,
                 record,
+                YieldOptions::default(),
                 actions,
             );
         }
@@ -2046,6 +2094,7 @@ impl SpeculativeTree {
         kind: AcceptanceKind,
         keep_candidate: bool,
         record: ValidationRecord,
+        yield_options: YieldOptions,
         actions: &mut ControlActions,
     ) -> io::Result<()> {
         let branch = self.branch(&candidate)?;
@@ -2084,12 +2133,69 @@ impl SpeculativeTree {
             interrupted: false,
             reuse_source_branches,
             stage: AcceptanceStage::Parking {
-                request: Box::new(AcceptanceRequest { kind, previous_status, keep_candidate, record }),
+                request: Box::new(AcceptanceRequest {
+                    kind,
+                    previous_status,
+                    keep_candidate,
+                    record,
+                    yield_options,
+                }),
                 acknowledged: false,
             },
         });
         actions.commands.push(self.make_prepare_acceptance(&candidate, false, partial)?);
         Ok(())
+    }
+
+    pub(super) fn apply_yield_options(
+        &mut self,
+        candidate: &str,
+        options: YieldOptions,
+        commands: &mut Vec<AgentCommand>,
+    ) -> io::Result<bool> {
+        let branch = self.branch(candidate)?;
+        if self.is_stopping() || self.task_finishing() || branch.preempted || branch.environment_id.is_none() {
+            return Ok(false);
+        }
+        let generation = branch.generation;
+        let source = self.chance_parent(branch).filter(|source| {
+            Some(*source) == self.authority_branch_id.as_deref()
+                && self.branches.get(*source).is_some_and(|parent| parent.status.is_live_authority())
+        }).map(str::to_owned);
+        let branch = self.prediction_mut(candidate)?;
+        branch.survive_promotion = options.survive_promotion;
+        branch.candidate_policy_keys.extend(options.candidate_policy_state.keys().cloned());
+        branch.policy_state.extend(options.candidate_policy_state);
+        if let Some(source) = source {
+            let mut results = options.authority_results;
+            results.retain(|result| result.files.is_empty()
+                && self.branches[&source].action_facts.get(&result.id).is_some_and(Self::authority_sync_source));
+            let seen = &mut self.branch_mut(candidate)?.synced_authority_actions;
+            results.retain(|result| seen.insert((source.clone(), result.id.clone())));
+            if !results.is_empty() {
+                let command_id = self.register(candidate, CommandOperation::DeliverResults, None, generation)?;
+                commands.push(AgentCommand::DeliverResults {
+                    branch_id: candidate.into(), source_branch_id: source,
+                    command_id, results, generation,
+                });
+            }
+        }
+        let branch = self.branch(candidate)?;
+        let restarting = matches!(branch.status, BranchStatus::Finished) && !branch.execution_state.turn_active
+            || branch.status == BranchStatus::Blocked(BlockedReason::ExtentReached);
+        if !restarting || (options.model.is_none() && options.thinking.is_none() && options.candidate_guidance.is_none()) {
+            return Ok(false);
+        }
+        self.change_status(candidate, BranchStatus::Running, "Candidate continues after Yield")?;
+        let branch = self.branch_mut(candidate)?;
+        branch.execution_state.turn_active = true;
+        branch.progress.steps_completed = 0;
+        branch.progress.round_open = false;
+        commands.push(AgentCommand::ContinueCandidate {
+            branch_id: candidate.into(), generation, model: options.model,
+            thinking: options.thinking, candidate_guidance: options.candidate_guidance,
+        });
+        Ok(true)
     }
 
     fn discard_after_validation(
@@ -2138,7 +2244,7 @@ impl SpeculativeTree {
     ) -> io::Result<bool> {
         let branch = self.branch(candidate)?;
         let chance = self.chance(chance_id)?;
-        let parent = chance.parent_branch_id.clone();
+        let parent = self.chance_parent(branch).ok_or_else(|| io::Error::other("candidate parent missing"))?.to_owned();
         let target = self.branch(&parent)?;
         if !(target.status.is_live_authority() || target.is_decidable())
             || self.ancestor_assumptions_unresolved(branch)
@@ -2339,7 +2445,7 @@ impl SpeculativeTree {
         let ControlResult::Acceptance(outcome, access, reason) = result.map_err(io::Error::other)? else {
             return Err(io::Error::other("Runtime acceptance receipt missing"));
         };
-        let AcceptanceRequest { kind, previous_status, keep_candidate, record: metadata } = request;
+        let AcceptanceRequest { kind, previous_status, keep_candidate, record: metadata, yield_options } = request;
         let disposition = if keep_candidate { "Yield" } else { "Salvage" };
         let partial = match &kind {
             AcceptanceKind::Full => None,
@@ -2385,7 +2491,8 @@ impl SpeculativeTree {
                 Acceptance::Full => false,
             }).cloned().collect();
         let mut command = self.make_promote_command(&candidate, notification, part)?;
-        let kept_source_environment = !part && access.as_ref().is_some_and(|access| {
+        let kept_source_environment = matches!(command, AgentCommand::Promote { replace: true, .. })
+            || !part && access.as_ref().is_some_and(|access| {
             self.branches[&candidate].environment_id() == Some(&access.environment_id)
         });
         if let AgentCommand::Promote { command_id, parent_branch_id, execution_access, reuse_tool_result, results, .. } = &mut command {
@@ -2406,7 +2513,7 @@ impl SpeculativeTree {
         let reuse_source_branches = reuse.iter().flat_map(|mapping| mapping.source_ids(&candidate))
             .filter(|(source, _)| *source != candidate).map(|(source, _)| source.to_owned()).collect();
         self.pending_acceptance = Some(PendingAcceptance {
-            branch_id: candidate,
+            branch_id: candidate.clone(),
             interrupted: false,
             reuse_source_branches,
             stage: AcceptanceStage::Committing {
@@ -2418,6 +2525,7 @@ impl SpeculativeTree {
                 reuse,
                 model_output: (!keep_candidate).then(|| partial.and_then(|part| part.model_output.clone())).flatten(),
                 validation_id: metadata.validation_id,
+                yield_options,
             },
         });
         actions.commands.push(command);
@@ -2527,7 +2635,7 @@ impl SpeculativeTree {
     }
 
     fn progress_cohort_dispose(&mut self, actions: &mut ControlActions) {
-        let mut by_chance: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_chance: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
         for candidate in self.pending_candidates() {
             if self.work_operations().any(|work| work.validates_candidate(&candidate)) {
                 continue;
@@ -2538,13 +2646,14 @@ impl SpeculativeTree {
             {
                 continue;
             }
-            if let Some(chance_id) = self.branches[&candidate].chance_id.clone() {
-                by_chance.entry(chance_id).or_default().push(candidate);
+            let branch = &self.branches[&candidate];
+            if let (Some(parent), Some(chance_id)) = (self.chance_parent(branch), &branch.chance_id) {
+                by_chance.entry((parent.to_owned(), chance_id.clone())).or_default().push(candidate);
             }
         }
 
         let mut by_parent: BTreeMap<String, (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
-        for (chance_id, ready) in by_chance {
+        for ((parent, chance_id), ready) in by_chance {
             let Some(chance) = self.chances.get(&chance_id) else {
                 continue;
             };
@@ -2562,7 +2671,7 @@ impl SpeculativeTree {
                     let Some(branch) = self.branches.get(sibling) else {
                         return false;
                     };
-                    if !branch.is_pending_candidate() {
+                    if !branch.is_pending_candidate() || self.chance_parent(branch) != Some(parent.as_str()) {
                         return false;
                     }
                     if branch
@@ -2591,9 +2700,7 @@ impl SpeculativeTree {
             if ready.is_empty() {
                 continue;
             }
-            let entry = by_parent
-                .entry(chance.parent_branch_id.clone())
-                .or_default();
+            let entry = by_parent.entry(parent).or_default();
             entry.0.insert(chance_id);
             entry.1.extend(ready);
         }
@@ -2820,6 +2927,60 @@ mod cohort_tests {
     use super::*;
 
     #[test]
+    fn same_cohort_yield_survives_active_non_replacement_promotion() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        let chance = tree.admit_chance("authority", "model", "model", None, json!({}), None, Some(100)).unwrap();
+        let proposal = json!({"payload":{"kind":"predicted_tool_calls", "tool_calls":[{"name":"read"}]}});
+        let [winner, sibling] = std::array::from_fn(|_| {
+            let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate(&chance, None, &proposal).unwrap() else { unreachable!() };
+            let branch = tree.branch_mut(&branch_id).unwrap();
+            branch.status = BranchStatus::Finished;
+            branch.execution_state.agent = AgentExecutionState::Running;
+            branch.execution_state.turn_active = true;
+            branch.environment_id = Some(format!("env-{branch_id}"));
+            branch_id
+        });
+        let boundary = tree.chance_mut(&chance).unwrap();
+        boundary.speculation_kind = Some(ActionKind::ModelInference);
+        boundary.authority = AuthorityState::Arrived;
+        boundary.authority_outcome = Some(json!({"tool_calls":[]}));
+        tree.branch_mut("authority").unwrap().action_facts.insert("model".into(), ActionFinishedFact {
+            action_id: "model".into(), action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+            timestamp_ms: 100, started_at_ms: None, result: Some(json!({})), evidence: None, tool_calls: None,
+        });
+        let outcome = |branch_id, intent, compatible| BranchDispositionOutcome { branch_id, outcome: ValidationOutcome {
+            compatible, verdict: if compatible { "compatible" } else { "incompatible" }.into(),
+            validated_at_ms: None, validation_duration_ms: None, intent, audit: None, policy_error: None,
+        }};
+        let result = ControlResult::Dispositions(vec![
+            outcome(winner.clone(), DispositionIntent::Promote { notification: None }, true),
+            outcome(sibling.clone(), DispositionIntent::Yield(PartialDisposition::default(), YieldOptions {
+                survive_promotion: true, ..Default::default()
+            }), false),
+        ]);
+        let mut actions = ControlActions::default();
+        tree.complete_dispose(1, "authority".into(), vec![winner.clone(), sibling.clone()], Ok(result), &mut actions).unwrap();
+        assert!(tree.branch(&sibling).unwrap().survive_promotion);
+        assert!(!tree.chance(&chance).unwrap().continuation_released_by_yield);
+        assert_eq!(tree.pending_acceptance.as_ref().map(|pending| &pending.branch_id), Some(&winner));
+        let AgentCommand::Promote { replace: false, command_id, generation, .. } = tree.make_promote_command(&winner, None, false).unwrap() else { unreachable!() };
+        tree.pending_acceptance.as_mut().unwrap().stage = AcceptanceStage::Committing {
+            outcome: Acceptance::Full, kept_source_environment: false, previous_status: BranchStatus::Finished,
+            accepted: true, yielded: None, reuse: vec![], model_output: None, validation_id: 1,
+            yield_options: YieldOptions::default(),
+        };
+        tree.handle_message(AgentMessage::CommandResult {
+            branch_id: winner.clone(), command_id, generation, operation_id: None,
+            operation: CommandOperation::Promote, status: CommandStatus::Applied, reason: None,
+        }).unwrap();
+        let survivor = tree.branch(&sibling).unwrap();
+        assert!(survivor.is_pending_candidate() && survivor.reattached);
+        assert_eq!(tree.chance_parent(survivor), Some(winner.as_str()));
+    }
+
+    #[test]
     fn cohort_reserves_tool_reuse_before_empty_yield() {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.create_authority("authority", "").unwrap();
@@ -2851,7 +3012,7 @@ mod cohort_tests {
             validation_duration_ms: None, intent, audit: None, policy_error: None,
         }};
         let result = ControlResult::Dispositions(vec![
-            outcome(yielding.clone(), DispositionIntent::Yield(PartialDisposition { results: vec![], reuse: None, model_output: None })),
+            outcome(yielding.clone(), DispositionIntent::Yield(PartialDisposition::default(), YieldOptions::default())),
             outcome(salving.clone(), DispositionIntent::Salvage(PartialDisposition { results: vec![], reuse: Some(vec![reuse]), model_output: None })),
         ]);
         let mut actions = ControlActions::default();

@@ -36,7 +36,7 @@ export interface ProductDriver {
 
 type Options = { socketPath: string; agentId: string; taskId: string; serviceName?: string };
 type ReplayEntry<T> = { value: T; sequence?: number; settled: boolean };
-const commandOperations = new Set(['abort', 'prepare_acceptance', 'cancel_acceptance', 'promote', 'resolve_pending', 'discard', 'cleanup']);
+const commandOperations = new Set(['abort', 'prepare_acceptance', 'cancel_acceptance', 'promote', 'resolve_pending', 'deliver_results', 'discard', 'cleanup']);
 const immediateCommands = new Set(['ui_prompt_answer', 'prepare_acceptance']);
 const cancellationCommands = new Set(['abort', 'discard', 'cleanup']);
 const candidateTerminalEvents = new Set(['branch_failed', 'branch_released', 'agent_session_released']);

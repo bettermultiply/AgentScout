@@ -121,7 +121,7 @@ impl SpeculativeTree {
             let old_chance = branch.chance_id.as_deref().and_then(|cid| self.chances.get(cid));
             branch.yielded
                 && self.chance_parent(branch) == Some(parent)
-                && !self.yield_candidate_stopped(branch)
+                && (!self.yield_candidate_stopped(branch) || old_chance.is_some_and(|chance| chance.parent_branch_id != parent))
                 && old_chance.is_none_or(|chance| chance.authority != AuthorityState::Fetching)
         }).collect();
         for id in candidates {

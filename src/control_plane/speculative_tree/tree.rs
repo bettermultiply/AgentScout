@@ -196,6 +196,7 @@ impl SpeculativeTree {
         if status.is_discarded() {
             branch.startup_deadline = None;
             branch.policy_state.clear();
+            branch.candidate_policy_keys.clear();
         }
         if let Some(usage) = discard_usage {
             self.tree_usage.speculative_discarded.add_assign(&usage);
@@ -421,7 +422,9 @@ impl SpeculativeTree {
         let policy_state = parent_branch_id
             .as_ref()
             .and_then(|id| self.branches.get(id))
-            .map(|branch| branch.policy_state.clone())
+            .map(|branch| branch.policy_state.iter()
+                .filter(|(key, _)| !branch.candidate_policy_keys.contains(*key))
+                .map(|(key, value)| (key.clone(), value.clone())).collect())
             .unwrap_or_default();
         if role == BranchRole::Candidate {
             advance_version(&mut self.candidate_version);
@@ -444,6 +447,8 @@ impl SpeculativeTree {
                 usage_totals: Default::default(),
                 tool_finished_at_ms: Default::default(),
                 policy_state,
+                candidate_policy_keys: Default::default(),
+                synced_authority_actions: Default::default(),
                 yielded_results: Default::default(),
                 yield_boundary_results: Default::default(),
                 deferred_validation: Default::default(),
@@ -468,6 +473,7 @@ impl SpeculativeTree {
                 reused_source_actions: BTreeSet::new(),
                 yielded: false,
                 reattached: false,
+                survive_promotion: false,
                 preempted: false,
                 startup_deadline: None,
                 cleanup_state: CleanupState::NotNeeded,
@@ -627,7 +633,7 @@ impl SpeculativeTree {
         part: bool,
     ) -> io::Result<AgentCommand> {
         let branch = self.branch(branch_id)?;
-        if (branch.yielded || !self.can_promote_unclosed(branch)) && !part {
+        if !part && !self.can_promote_unclosed(branch) {
             return Err(invalid_input("Branch cannot be promoted"));
         }
         let parent_branch_id = self
@@ -635,10 +641,12 @@ impl SpeculativeTree {
             .ok_or_else(|| invalid_input("missing acceptance parent"))?
             .to_owned();
         let generation = branch.generation;
+        let replace = !part && (branch.yielded || branch.reattached);
         let command_id = self.register(branch_id, CommandOperation::Promote, None, generation)?;
         Ok(AgentCommand::Promote {
             branch_id: branch_id.to_string(),
             parent_branch_id,
+            replace,
             notification,
             execution_access: None,
             part,

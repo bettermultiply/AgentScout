@@ -185,6 +185,7 @@ impl Shared {
                 source_environment_id,
                 full,
                 part,
+                replace,
                 target_suspended,
             } => {
                 match self.runtime.accept_environment(
@@ -192,6 +193,7 @@ impl Shared {
                     source_environment_id,
                     *full,
                     part.as_ref(),
+                    *replace,
                     *target_suspended,
                 ) {
                     Ok((accepted, filesystem)) => {

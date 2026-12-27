@@ -217,6 +217,7 @@ impl SpeculativeTree {
         }
         if branch.yielded {
             return (branch.preempted && branch.is_decidable())
+                || (!branch.preempted && branch.status == BranchStatus::Running && self.authority_sync_due(candidate))
                 || self.cross_boundary_tool_reuse_due(branch)
                 || (branch.is_decidable()
                     || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
@@ -303,11 +304,11 @@ impl SpeculativeTree {
         else {
             return true;
         };
-        let Some(authority) = self.branches.get(&chance.parent_branch_id) else {
+        let Some(parent) = self.chance_parent(candidate) else {
             return true;
         };
         self.chances.values().any(|other| {
-            other.parent_branch_id == authority.branch_id
+            other.parent_branch_id == parent
                 && other.operation_id != chance.operation_id
                 && other.wait.is_some()
                 && other.speculation_kind != Some(ActionKind::ModelInference)
@@ -322,7 +323,7 @@ impl SpeculativeTree {
         else {
             return false;
         };
-        let parent = &chance.parent_branch_id;
+        let Some(parent) = self.chance_parent(candidate) else { return false; };
         let origin_finished = self
             .branches
             .get(parent)
@@ -356,20 +357,30 @@ impl SpeculativeTree {
                 })
     }
 
-    pub(crate) fn chance_parent(&self, candidate: &BranchRecord) -> Option<&str> {
+    pub(crate) fn chance_parent<'a>(&'a self, candidate: &'a BranchRecord) -> Option<&'a str> {
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
-        Some(&chance.parent_branch_id)
+        candidate.parent_branch_id.as_deref().or(Some(&chance.parent_branch_id))
     }
 
-    pub(crate) fn acceptance_target(&self, candidate: &BranchRecord) -> Option<&str> {
-        if candidate.yielded || !self.can_promote_unclosed(candidate) {
+    pub(crate) fn acceptance_target<'a>(&'a self, candidate: &'a BranchRecord) -> Option<&'a str> {
+        if !self.can_promote_unclosed(candidate) {
             return None;
+        }
+        if candidate.yielded || candidate.reattached {
+            let parent = self.chance_parent(candidate)?;
+            // A yielded candidate may take over the live Authority as a whole.
+            // Runtime replaces the Authority environment; it does not merge
+            // the Authority's uncommitted state into the candidate.
+            return (self.authority_branch_id.as_deref() == Some(parent)
+                && self.branches.get(parent)?.status.is_live_authority()
+                && !self.ancestor_assumptions_unresolved(candidate))
+                .then_some(parent);
         }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
         if chance.stage.is_terminal() || chance.continuation_released_by_yield {
             return None;
         }
-        let parent = self.branches.get(&chance.parent_branch_id)?;
+        let parent = self.branches.get(self.chance_parent(candidate)?)?;
         if self.authority_branch_id.as_ref() == Some(&parent.branch_id) {
             return (parent.status.is_live_authority()
                 && !self.ancestor_assumptions_unresolved(candidate))
@@ -417,7 +428,7 @@ impl SpeculativeTree {
             })
     }
 
-    pub(crate) fn transfer_target(&self, candidate: &BranchRecord, partial: bool) -> Option<&str> {
+    pub(crate) fn transfer_target<'a>(&'a self, candidate: &'a BranchRecord, partial: bool) -> Option<&'a str> {
         if !partial && !self.can_promote_after_fork(candidate) {
             return None;
         }
@@ -428,7 +439,9 @@ impl SpeculativeTree {
                 && self.branches.get(parent)?.status.is_live_authority()
                 && !self.ancestor_assumptions_unresolved(candidate)).then_some(parent);
         }
-        self.acceptance_target(candidate).filter(|_| self.acceptance_progress_compatible(candidate))
+        let target = self.acceptance_target(candidate)?;
+        (!partial && (candidate.yielded || candidate.reattached)
+            || self.acceptance_progress_compatible(candidate)).then_some(target)
     }
 
     pub(super) fn cross_boundary_tool_reuse_due(&self, candidate: &BranchRecord) -> bool {
@@ -465,6 +478,9 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn model_output_boundary(&self, candidate: &BranchRecord) -> Option<&str> {
+        if candidate.yielded || candidate.reattached {
+            return None;
+        }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
         let parent = self.transfer_target(candidate, false)?;
         if chance.speculation_kind != Some(ActionKind::ModelInference)

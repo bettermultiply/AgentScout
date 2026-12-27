@@ -635,6 +635,7 @@ class BranchView:
     blocked_reason: BlockedReason | str | None = None
     execution_position: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
     execution_state: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
+    policy_state: PolicyState = field(default_factory=PolicyState)
 
     @classmethod
     def _from_raw(cls, raw: Any) -> BranchView:
@@ -653,6 +654,7 @@ class BranchView:
             blocked_reason=_enum_opt(BlockedReason, raw.get('blocked_reason')),
             execution_position=_freeze_map(raw.get('execution_position')),
             execution_state=_freeze_map(raw.get('execution_state')),
+            policy_state=PolicyState(raw.get('policy_state')),
         )
 
 
@@ -1111,7 +1113,14 @@ def _disposition_from_raw(raw: Any) -> Disposition | None:
         else None
     )
     if intent == 'Yield':
-        return Yield(results=results, reuse_tool_result=reuses)
+        return Yield(results=results, reuse_tool_result=reuses,
+            model=raw.get('model'), thinking=raw.get('thinking'),
+            candidate_guidance=raw.get('candidate_guidance'),
+            candidate_policy_state=_freeze_map(raw.get('candidate_policy_state')) or None,
+            survive_promotion=raw.get('survive_promotion', False), authority_results=tuple(
+                DeliveredResult(id=str(item['id']), notification=str(item['notification']),
+                    files=tuple(item['files']) if item.get('files') is not None else None)
+                for item in (raw.get('authority_results') or ())))
     if intent == 'Salvage':
         mo_raw = raw.get('model_output')
         model_output: ModelOutput | None = None
@@ -1619,6 +1628,12 @@ class Salvage:
 class Yield:
     results: Sequence[DeliveredResult] = ()
     reuse_tool_result: Sequence[ToolReuse] | None = None
+    model: str | None = None
+    thinking: str | None = None
+    candidate_guidance: str | None = None
+    authority_results: Sequence[DeliveredResult] = ()
+    candidate_policy_state: Mapping[str, Any] | None = None
+    survive_promotion: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {'intent': 'Yield'}
@@ -1626,6 +1641,18 @@ class Yield:
             out['results'] = [r.to_dict() for r in self.results]
         if self.reuse_tool_result is not None:
             out['reuse_tool_result'] = [t.to_dict() for t in self.reuse_tool_result]
+        if self.model is not None:
+            out['model'] = self.model
+        if self.thinking is not None:
+            out['thinking'] = self.thinking
+        if self.candidate_guidance is not None:
+            out['candidate_guidance'] = self.candidate_guidance
+        if self.survive_promotion:
+            out['survive_promotion'] = True
+        if self.candidate_policy_state:
+            out['candidate_policy_state'] = dict(self.candidate_policy_state)
+        if self.authority_results:
+            out['authority_results'] = [r.to_dict() for r in self.authority_results]
         return out
 
 
