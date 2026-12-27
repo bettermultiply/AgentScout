@@ -47,6 +47,10 @@ def result(*, code=0, output='', action_id='source', timestamp_ms=10, command=CO
 
 
 class VerificationPrefixTest(unittest.TestCase):
+    def setUp(self):
+        cache = patch.dict(policy._INDEX_CACHE, clear=True)
+        cache.start()
+        self.addCleanup(cache.stop)
     def test_unset_noise_matches_plain_command(self):
         for prefix in ('env -u TMPDIR', 'env --unset=TMPDIR',
                        'env -u TMPDIR --unset=LC_ALL --'):
@@ -101,6 +105,24 @@ class VerificationPrefixTest(unittest.TestCase):
                 self.assertEqual(verification_pipe_filter(
                     candidate, f'{candidate} {suffix} 2>&1 | {grep}', '/ws', output_text='1 passed',
                 ), None if 'addopts' in suffix else grep)
+
+    def test_legacy_runner_detail_never_reuses_lower_verbosity(self):
+        from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
+
+        for command in ('python tests/runtests.py responses.test_cookie',
+                        'python -m unittest responses.test_cookie', 'python manage.py test responses'):
+            verbose = command + ' --verbosity=2'
+            for flag in ('-v 2', '-v2', '--verbosity 2', '--verbosity=2') + (('-v',) if 'unittest' in command else ()):
+                required = f'{command} {flag}'
+                pipe = required + ' 2>&1 | grep passed'
+                with self.subTest(required=required):
+                    for candidate in (command, command + ' -v 1'):
+                        self.assertFalse(covers_verification(candidate, required))
+                        self.assertFalse(verification_output_covers(candidate, required))
+                        self.assertIsNone(verification_pipe_filter(candidate, pipe, '/ws', output_text='...'))
+                        self.assertIsNone(DEFAULT_REGISTRY.match(CachedRun(candidate, '...', 0), pipe, '/ws'))
+                    self.assertTrue(covers_verification(verbose, required))
+                    self.assertEqual(verification_pipe_filter(verbose, pipe, '/ws', output_text='passed'), 'grep passed')
 
     def test_readonly_stream_filters(self):
         for suffix in (r"sed -n '/AssertionError\|E  /p' | head -40",
@@ -530,7 +552,7 @@ class TestAheadSalvageTest(unittest.TestCase):
         disp = self.disposition([bash('env -u TMPDIR ' + COMMAND)])
         self.assertIsInstance(disp, ap.Salvage)
         self.assertEqual(disp.reuse_tool_result[0].target_action_id, 'target')
-        self.assertNotIn('Fresh speculative verification', disp.results[0].notification)
+        self.assertFalse(disp.results)
 
     def test_failed_check_after_cd_can_be_reused(self):
         command = 'cd /ws && python -m pytest tests/test_self.py -q'
@@ -911,6 +933,11 @@ class TestAheadSalvageTest(unittest.TestCase):
 
 
 class TestAheadIntegrationRegression(unittest.TestCase):
+    def setUp(self):
+        cache = patch.dict(policy._INDEX_CACHE, clear=True)
+        cache.start()
+        self.addCleanup(cache.stop)
+
     def test_registry_reuses_pytest_in_pylint_compound_without_unrelated_source(self):
         workspace = '/ws'
         relevant = 'tests/config/test_config.py'
@@ -1022,6 +1049,12 @@ class TestAheadIntegrationRegression(unittest.TestCase):
                                  (['foo/tests/test_bar.py'], ['foo/tests/test_bar.py']))
             load.assert_not_called()
             build.assert_not_called()
+
+    def test_prediction_does_not_cache_missing_workspace(self):
+        with TemporaryDirectory() as directory, patch.object(policy.RepoProfile, 'load', side_effect=OSError):
+            workspace = str(Path(directory) / 'missing')
+            policy._prediction_candidates([], ['module.py'], workspace)
+            self.assertNotIn(workspace, policy._INDEX_CACHE)
 
     def test_prediction_reuses_index_and_updates_changed_files(self):
         with TemporaryDirectory() as workspace, patch.dict(policy._INDEX_CACHE), \
@@ -1227,4 +1260,4 @@ class TestAheadIntegrationRegression(unittest.TestCase):
         with patch('test_ahead._prediction_candidates', return_value=(['tests/test_app.py'],
                                                                        ['tests/test_app.py'])):
             prediction = policy.predict(history, writes, '/ws', state)
-        self.assertFalse(prediction.result.proposals)
+        self.assertIsInstance(prediction.result, ap.Abstain)

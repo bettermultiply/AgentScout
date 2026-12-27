@@ -73,7 +73,8 @@ def _prediction_candidates(history: ap.History, changed: Sequence[str], workspac
                 index = RepoTestIndex.build(workspace)
             except (OSError, ValueError, RuntimeError):
                 return [], []
-        _INDEX_CACHE[key] = index
+        if os.path.isdir(workspace):
+            _INDEX_CACHE[key] = index
     index.update(changed_paths=changed)
     ranked = index.affected_tests(changed)
     tests = index.test_files
@@ -292,7 +293,7 @@ def admit(
 
 def predict(
     history: ap.History, action_writes: ap.ActionWrites, workspace: str, policy_state: ap.PolicyState,
-) -> ap.WithState[ap.PredictBatch]:
+) -> ap.WithState[ap.PredictBatch | ap.Abstain]:
     epoch_id, already_ran = _edit_epoch(history, action_writes, workspace)
     prior_count = ((policy_state.get('test_ahead_epoch_count') or 0)
                    if policy_state.get('test_ahead_epoch_edit_id') == epoch_id else 0)
@@ -360,7 +361,9 @@ def predict(
     patch = {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1}
     if prior_targets or targets:
         patch['test_ahead_epoch_targets'] = [*prior_targets, *targets]
-    return ap.WithState(ap.PredictBatch(proposals), patch)
+    result = ap.PredictBatch(proposals) if proposals else ap.Abstain(
+        'No new verification proposal for this edit epoch.')
+    return ap.WithState(result, patch)
 
 
 def effect(effect: ap.EffectAction) -> ap.Effect:
@@ -586,9 +589,6 @@ def match(
                 {**details, 'partial_reuse': bool(remainder and contains_verification(remainder['arguments']['command']))},
                 reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id,
                                              **remainder)],
-                salvageable_results=[
-                    ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
-                ],
             )
 
     if not calls:

@@ -503,6 +503,7 @@ def _matches_verification_runner(words, *, skip_flags):
         args = _strip_python_flags(args)
         if args[:1] != ['-m']:
             return bool(args and (args[0].rsplit('/', 1)[-1] in _RUNNERS
+                                  or (posixpath.basename(args[0]) == 'manage.py' and args[1:2] == ['test'])
                                   or args[0].split('/')[-2:] == ['bin', 'test']))
         if len(args) < 2:
             return False
@@ -653,8 +654,11 @@ def _normalize(words, environment=()):
     if name == 'py.test':
         name = 'pytest'
     pytest = name == 'pytest' or name.startswith('/') and posixpath.basename(name) in ('pytest', 'py.test')
-    django = name == 'python' and args and posixpath.basename(args[0]) == 'runtests.py' or name in ('runtests.py', 'runtests')
-    if not pytest and not django:
+    verbosity = _legacy_verbosity([name, *args])
+    if verbosity is not None:
+        level, words = verbosity
+        return name, (*words[1:], f'--verbosity={level}'), None, frozenset(environment)
+    if not pytest:
         return name, tuple(args), None, frozenset(environment)
 
     options, targets = [], []
@@ -695,19 +699,10 @@ def _normalize(words, environment=()):
             if flag.startswith(('-k', '-m')) and not flag.startswith('--'):
                 options.append((arg[:2], arg[2:].removeprefix('=')))
                 continue
-        elif flag in {'--verbosity', '-v', '--parallel'}:
-            if not equal and flag == '--parallel':
-                if values and (values[-1].isdigit() or values[-1] == 'auto'):
-                    values.pop()
-            elif not equal and (not values or not values.pop()):
-                return None
-            continue
         if arg.startswith('-'):
             # An unrecognized option may take a value. Keep the argument order.
             return name, tuple(args), None, frozenset(environment)
         targets.append(_pytest_target(arg) if pytest else arg)
-    if django:
-        return name, tuple(targets), None, frozenset(environment)
     if maxfail:
         options.append(('--maxfail', str(maxfail)))
     return name, tuple(item for pair in sorted(options) for item in pair), frozenset(targets), frozenset(environment)
@@ -1392,8 +1387,61 @@ def workspace_verification(command: str | None, workspace: str | None = None) ->
     return bool(checks) and all(_directories_in_workspace(dirs, workspace) for dirs in checks)
 
 
+def _legacy_verbosity(words):
+    if not words:
+        return None
+    name = posixpath.basename(words[0])
+    start = 1
+    if re.fullmatch(_PYTHON, name):
+        args = _strip_python_flags(words[1:])
+        start = len(words) - len(args)
+        if not args:
+            return None
+        if args[:2] == ['-m', 'unittest']:
+            name, start = 'unittest', start + 2
+        elif posixpath.basename(args[0]) == 'manage.py' and args[1:2] == ['test']:
+            name, start = 'manage.py', start + 2
+        else:
+            name, start = posixpath.basename(args[0]), start + 1
+    if name not in {'runtests', 'runtests.py', 'manage.py', 'unittest'}:
+        return None
+    level, remaining = 1, list(words[:start])
+    args = list(reversed(words[start:]))
+    while args:
+        arg = args.pop()
+        if arg == '--':
+            remaining.extend((arg, *reversed(args)))
+            break
+        if arg in ('-v', '--verbosity'):
+            if arg == '-v' and name == 'unittest' and (not args or not args[-1].isdigit()):
+                value = '2'
+            else:
+                value = args.pop() if args else ''
+        elif (match := re.fullmatch(r'(?:-v|--verbosity=)([0-9])', arg)):
+            value = match[1]
+        elif name == 'unittest' and arg in ('-q', '--quiet', '--verbose'):
+            value = '2' if arg == '--verbose' else '0'
+        else:
+            remaining.append(arg)
+            continue
+        if not re.fullmatch(r'[0-9]', value):
+            return None
+        level = int(value)
+    return level, tuple(remaining)
+
+
+def _detail_covers(candidate, required):
+    required_detail = _legacy_verbosity(_verification_words(required, allow_setup=False))
+    if required_detail is None:
+        return True
+    candidate_detail = _legacy_verbosity(_verification_words(candidate, allow_setup=False))
+    return candidate_detail is not None and candidate_detail[0] >= required_detail[0]
+
+
 def verification_output_covers(candidate: str, required: str) -> bool:
     """Do not replace output with a differently filtered candidate stream."""
+    if not _detail_covers(candidate, required):
+        return False
     if candidate == required:
         return True
 
@@ -1420,6 +1468,8 @@ def verification_output_covers(candidate: str, required: str) -> bool:
 
 
 def covers_verification(previous: str, command: str, workspace: str | None = None) -> bool:
+    if not _detail_covers(previous, command):
+        return False
     if previous == command:
         return True
     candidate, required = _command(previous), _command(command)
@@ -1582,6 +1632,8 @@ def _unfiltered_check(command, workspace):
         return None
     # Keep environment prefixes intact; only unwrap a leading timeout.
     words = _unwrap_timeout(words)
+    if verbosity := _legacy_verbosity(words):
+        return _directory(directories, workspace), verbosity
     return (_directory(directories, workspace), _pytest_output_argv(words)) if words else None
 
 
