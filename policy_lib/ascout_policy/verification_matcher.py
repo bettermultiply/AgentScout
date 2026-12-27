@@ -1135,7 +1135,7 @@ def _runner_verbosity(spec, args):
 
 
 def _go_selectors(cwd, targets):
-    if not any(t.startswith('./') or t.endswith('/...') for t in targets):
+    if not any(t == '.' or t.startswith('./') or t.endswith('/...') for t in targets):
         return targets
     # Local recursive selectors are meaningful only within the current module;
     # recursive import selectors can also expand dependency packages.
@@ -1145,7 +1145,8 @@ def _go_selectors(cwd, targets):
         return None
     if not module or any(t.endswith('/...') and not t.startswith('./') for t in targets):
         return None
-    return tuple(posixpath.join(module[1], t[2:]) if t.startswith('./') else t for t in targets)
+    return tuple(module[1] if t in ('.', './') else posixpath.join(module[1], t[2:])
+                 if t.startswith('./') else t for t in targets)
 
 
 def _selector_covers(parent, child, separator):
@@ -1365,9 +1366,10 @@ def _render_report(rule, verbosity, units, elapsed):
     elif verbosity == 1:
         print(''.join({'ok': '.', 'FAIL': 'F', 'ERROR': 'E', 's': 's', 'expected failure': 'x',
                        'unexpected success': 'u'}[u.status] for u in units), file=out)
-    for unit in units:
-        if unit.traceback:
-            print(unit.traceback, end='\n\n', file=out)
+    for status in ('ERROR', 'FAIL', 'unexpected success'):
+        for unit in units:
+            if unit.status == status and unit.traceback:
+                print(unit.traceback, end='\n\n', file=out)
     footer, code = _unittest_footer(units)
     count = len(units)
     print(f'{_UNITTEST_RULE}\nRan {count} test{"" if count == 1 else "s"} in {elapsed:.3f}s\n\n{footer}', file=out)
@@ -1396,7 +1398,7 @@ def _report_replay(config):
             # synthesized complete report when the remainder wasn't attributable.
             code = _render_report(rule, verbosity, tuple(u for _, rows in selected.values() for u in rows.values()), elapsed)
             (sys.stderr if rule[4] else sys.stdout).write(process.stdout)
-            sys.exit((process.returncode if process.returncode >= 0 else 128 - process.returncode) or code or 1)
+            sys.exit((process.returncode if process.returncode >= 0 else 128 - process.returncode) or code)
         units, duration = fresh
         elapsed += duration
         for key, _ in remaining:
@@ -1535,7 +1537,8 @@ _UNITTEST_ROW = (r'(?P<unit>[\w.]+) \((?P<where>[\w.]+)\)(?:\n[^\n]+)? \.\.\. '
                  r'(?P<status>ok|FAIL|ERROR|skipped [^\n]+|expected failure|unexpected success)')
 _DJANGO_INFRA = (r"(?:Testing against Django installed in .+|Found \d+ test\(s\)\.|"
                  r"Skipping setup of unused database\(s\): .+|"
-                 r"(?:Creating|Destroying) test database for alias .+\.\.\.|"
+                 r"Importing application [\w.]+|"
+                 r"(?:Creating|Cloning|Destroying) test database for alias .+\.\.\.|"
                  r"System check identified no issues \(0 silenced\)\.|Operations to perform:|"
                  r"  (?:Synchronize unmigrated apps|Apply all migrations): .+|"
                  r"Synchronizing apps without migrations:|Running migrations:|"
@@ -1554,7 +1557,7 @@ _DECLARATIVE = tuple(DeclarativeRunnerAdapter(spec) for spec in (
     _UNITTEST_SPEC, *(replace(_DJANGO_SPEC, command_prefix=prefix) for prefix in (
         ('tests/runtests.py',), ('runtests.py',), ('manage.py', 'test'))),
     RunnerSpec(('go', 'test'), _GO_ROW, report='go', target_separator='/',
-               target_pattern=r'(?:\./\.\.\.|(?:\./)?[\w~+-]+(?:[./][\w~+-]+)*(?:/\.\.\.)?)'),
+               target_pattern=r'(?:\./?|\./\.\.\.|(?:\./)?[\w~+-]+(?:[./][\w~+-]+)*(?:/\.\.\.)?)'),
     RunnerSpec(('cargo', 'test'), _CARGO_ROW, report='cargo', target_pattern=r'[\w-]+',
                target_flag='--test', switch_flags=('--no-fail-fast',), partition_flag='--no-fail-fast'),
 ))

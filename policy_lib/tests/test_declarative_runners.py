@@ -91,6 +91,22 @@ class Case(unittest.TestCase):
         self.assertIn("... skipped 'not needed'", high.stdout)
         self.assertIsNone(self.match([CachedRun(verbose, original.stdout, 0)], verbose))
 
+    def test_accepts_django_verbose_setup_and_teardown_from_live_run(self):
+        setup = ("Testing against Django installed in '/workspace/django' with up to 8 processes\n"
+                 "Importing application responses\n"
+                 "Creating test database for alias 'default'...\n"
+                 "Cloning test database for alias 'default'...\n"
+                 "System check identified no issues (0 silenced).\n")
+        row = ('test_create_cookie_after_deleting_cookie (responses.test_cookie.SetCookieTests)\n'
+               'Setting a cookie after deletion clears the expiry date. ... ok')
+        output = setup + unittest_output(row) + "Destroying test database for alias 'default'...\n"
+        donor = CachedRun('python3 tests/runtests.py responses -v 2', output, 0)
+        prefix = f'cd {self.root} && python3 tests/runtests.py responses.test_cookie'
+        _, high = self.replay([donor], prefix + " -v 2 2>&1 | grep 'expiry date'")
+        _, low = self.replay([donor], prefix + ' -v 1 2>&1 | head -1')
+        self.assertEqual((high.returncode, high.stdout), (0, 'Setting a cookie after deletion clears the expiry date. ... ok\n'))
+        self.assertEqual((low.returncode, low.stdout), (0, '.\n'))
+
     def test_multisource_django_style_difference_runs_only_missing_selector(self):
         (self.root / 'tests').mkdir()
         for entry in ('tests/runtests.py', 'runtests.py', 'manage.py'):
