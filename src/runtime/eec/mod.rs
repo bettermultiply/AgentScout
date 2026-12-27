@@ -235,6 +235,14 @@ impl Coordinator {
         Ok(())
     }
 
+    pub(crate) fn can_replace(&self, target: &str) -> bool {
+        self.0.lock().unwrap().branches.get(target).is_none_or(|branch| match &branch.publication {
+            Publication::Open => true,
+            Publication::Releasing { .. } => false,
+            Publication::Finished(report) => report.committed_ops.is_empty() && report.error.is_none(),
+        })
+    }
+
     pub fn accept(&self, source: &str, target: &str) {
         if source == target {
             return;
@@ -559,4 +567,26 @@ fn adapter_invocation(invocation: &Invocation) -> Value {
         );
     }
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_rejects_published_or_uncertain_effects() {
+        let coordinator = Coordinator::default();
+        for (publication, allowed) in [
+            (Publication::Open, true),
+            (Publication::Finished(CommitReport::default()), true),
+            (Publication::Finished(CommitReport { committed_ops: vec!["released".into()], ..Default::default() }), false),
+            (Publication::Finished(CommitReport { error: Some("uncertain release".into()), ..Default::default() }), false),
+            (Publication::Releasing { plans: vec![], ops: Default::default(), report: Default::default(), pending: None }, false),
+        ] {
+            coordinator.0.lock().unwrap().branches.insert("target".into(), Branch {
+                id: "state".into(), touched: vec![], ops: vec![], cached_read: false, publication,
+            });
+            assert_eq!(coordinator.can_replace("target"), allowed);
+        }
+    }
 }

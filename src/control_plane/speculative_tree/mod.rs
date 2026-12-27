@@ -34,7 +34,7 @@ use crate::control_plane::policy::{Launch, LaunchMode};
 use acceptance::{AcceptanceStage, PendingAcceptance};
 pub use acceptance::{
     AcceptanceKind, AcceptanceRequest, BranchDispositionOutcome, DispositionIntent, MatchOutcome,
-    NotifiedResult, OutputPosition, PartialDisposition, PostPromoteFollowup, ToolReuse, ToolReuseSource, ValidationOutcome,
+    NotifiedResult, OutputPosition, PartialDisposition, PostPromoteFollowup, ToolReuse, ToolReuseSource, ValidationOutcome, YieldOptions,
     ValidationVerdict,
 };
 
@@ -370,6 +370,8 @@ pub struct BranchRecord {
     #[serde(default)]
     pub(crate) reattached: bool,
     #[serde(default)]
+    pub(crate) survive_promotion: bool,
+    #[serde(default)]
     pub(crate) preempted: bool,
     #[serde(default)]
     pub(crate) startup_deadline: Option<u64>,
@@ -394,6 +396,9 @@ pub struct BranchRecord {
     #[serde(skip)]
     pub(crate) policy_state: serde_json::Map<String, Value>,
     #[serde(skip)]
+    pub(super) candidate_policy_keys: BTreeSet<String>,
+    #[serde(skip)]
+    pub(super) synced_authority_actions: BTreeSet<(String, String)>,
     pub(crate) yielded_results: Vec<Value>,
     #[serde(skip)]
     pub(crate) yield_boundary_results: Option<BTreeSet<String>>,
@@ -952,6 +957,7 @@ fn operation_name(operation: CommandOperation) -> &'static str {
         CommandOperation::Abort => "abort",
         CommandOperation::Promote => "promote",
         CommandOperation::ResolvePending => "resolve",
+        CommandOperation::DeliverResults => "deliver-results",
         CommandOperation::Discard => "discard",
         CommandOperation::Cleanup => "cleanup",
     }

@@ -421,6 +421,7 @@ pub(super) fn extract_branch(tree: &SpeculativeTree, branch_id: Option<&str>) ->
         "assumption_depth": branch.assumption_set.len(),
         "steps_completed": progress.steps_completed,
         "tool_counts": counts,
+        "policy_state": branch.policy_state,
         "recent_actions": progress.recent_actions,
     })
 }
@@ -460,9 +461,9 @@ pub(crate) fn extract_authority_write_summary(
     use crate::control_plane::speculative_tree::conflict::AuthorityWriteSummary;
 
     let chance = chance_id.and_then(|id| tree.chances.get(id));
-    let parent = chance
-        .map(|c| c.parent_branch_id.as_str())
-        .or(parent_branch_id);
+    let candidate = candidate_id.and_then(|id| tree.branches.get(id));
+    let parent = candidate.and_then(|branch| tree.chance_parent(branch))
+        .or(parent_branch_id).or_else(|| chance.map(|c| c.parent_branch_id.as_str()));
     let fork_operation_id = chance.map(|c| c.operation_id.as_str());
     let start_ms = candidate_id
         .and_then(|id| tree.branches.get(id))
@@ -530,9 +531,9 @@ pub(crate) fn extract_authority_suffix(
     candidate_id: Option<&str>,
 ) -> Value {
     let chance = chance_id.and_then(|id| tree.chances.get(id));
-    let parent = chance
-        .map(|c| c.parent_branch_id.as_str())
-        .or(parent_branch_id);
+    let candidate = candidate_id.and_then(|id| tree.branches.get(id));
+    let parent = candidate.and_then(|branch| tree.chance_parent(branch))
+        .or(parent_branch_id).or_else(|| chance.map(|c| c.parent_branch_id.as_str()));
     let fork_operation_id = chance.map(|c| c.operation_id.as_str());
     let start_ms = candidate_id
         .and_then(|id| tree.branches.get(id))

@@ -269,6 +269,7 @@ const branchTasks = new Map();
 const parkedModels=new Set();
 const acceptanceInputs = new Map();
 const partialDeliveries = new Map();
+const restartingCandidates = new Set<string>();
 async function executionBoundary(branch, signal, scope) {
     await gate.waitUntilClear(branch, signal, scope, ['effect_gate']);
     if (cancelled.has(branch) || host.closing) throw Error('Branch execution interrupted');
@@ -340,8 +341,14 @@ async function stopSession(branch) {
     if(session?.extensionRunner?.hasHandlers('session_shutdown'))
         await session.extensionRunner.emit({type:'session_shutdown',reason:'quit'});
     await session?.waitForIdle?.();
-    if(session)await notifications.drain(session);
-    syncTranscript(branch);
+    try {
+        appendPartialResults(branch);
+        if (session) notifications.drain(session);
+        syncTranscript(branch);
+    } catch (error) {
+        await report({message:'adapter_capability_gap',branch_id:branch,capability:'notification',status:'failed',reason:String(error)})
+            .catch(() => {});
+    }
     session?.dispose();sessions.delete(branch);modelActions.delete(branch);
     transcriptScans.delete(branch);
     transcriptQueues.delete(branch);
@@ -921,6 +928,7 @@ function install(session,branch) {
         return previous;
     };
     session.subscribe(event=>{
+        if (event.type === 'agent_end') appendPartialResults(branch);
         if(event.type==='message_start'&&event.message.role==='assistant'){
             const action=modelActions.get(branch)?.find(action=>!action.seen_message);
             if(action)action.seen_message=true;
@@ -935,7 +943,10 @@ function install(session,branch) {
             }
             const queue=transcriptQueues.get(branch)??[];
             queue.push({message:event.message});transcriptQueues.set(branch,queue);
-            queueMicrotask(()=>syncTranscript(branch));
+            queueMicrotask(() => {
+                syncTranscript(branch);
+                if (event.message.role === 'toolResult') appendPartialResults(branch);
+            });
             if(event.message.role==='assistant'){
                 const pending=modelActions.get(branch),index=pending?.findIndex(action=>action.seen_message)??-1;
                 const action=index>=0?pending.splice(index,1)[0]:undefined;
@@ -1012,6 +1023,7 @@ function partialMessages(source, id) {
 
 function appendPartialResults(parent, command?, source?) {
     const session = sessions.get(parent);
+    if (!session) return;
     const queue = partialDeliveries.get(parent) ?? [];
     if (command) {
         const reused = new Set((command.reuse_tool_result ?? []).flatMap(mapping => reuseSourceIds(source, mapping))
@@ -1020,50 +1032,20 @@ function appendPartialResults(parent, command?, source?) {
             if (!reused.has(item.id)) queue.push({id:item.id, notification:item.notification,
                 messages:partialMessages(source, item.id), commandId:command.command_id, source});
         }
+        if (command.notification !== undefined) queue.push({notification:command.notification, commandId:command.command_id});
     }
     if (!queue.length) return;
-    const calls = new Set<string>(), completed = new Set<string>();
-    for (const message of session.messages) {
-        if (message.role === 'assistant') for (const part of message.content) {
-            if (part.type === 'toolCall') calls.add(part.id);
-        }
-        if (message.role === 'toolResult') completed.add(message.toolCallId);
-    }
-    // Do not insert messages inside an Authority tool call and result batch.
-    if ([...calls].some(id => !completed.has(id))) {
+    const deliveries = SessionTree.appendPartialResults(session, queue);
+    if (!deliveries) {
         partialDeliveries.set(parent, queue);
         return;
     }
     partialDeliveries.delete(parent);
-    const manager = session.sessionManager;
-    const deliveries = [];
-    for (const item of queue) {
-        const delivery = {channel:item.messages ? 'native_message' : 'notification',
-            command_id:item.commandId, action_id:item.id, source_branch_id:item.source};
-        const record = (message, entryId) => {
-            requestOrigins.set(message, delivery);
-            deliveries.push({message, entryId, origin:'salvage', delivery});
-        };
-        if (item.messages) {
-            const [assistant, tool] = item.messages;
-            if (tool) {
-                const call = assistant.content[0];
-                if (calls.has(call.id)) {
-                    let id = `ascout-${item.commandId}-${call.id}`;
-                    while (calls.has(id)) id += '-';
-                    call.id = tool.toolCallId = id;
-                }
-                calls.add(call.id);
-            }
-            for (const message of item.messages) record(message, manager.appendMessage(message));
-        } else {
-            const entryId = manager.appendCustomMessageEntry('notification', item.notification, false,
-                {command_id:item.commandId, action_id:item.id, ascoutDelivery:delivery});
-            record(manager.buildSessionContext().messages.at(-1), entryId);
-        }
+    for (const {message, delivery} of deliveries) {
+        if (delivery) requestOrigins.set(message, delivery);
     }
     const messages = deliveries.map(item => item.message);
-    SessionTree.persist(manager);
+    const manager = session.sessionManager;
     session.agent.state.messages = [...session.agent.state.messages, ...messages];
     const pending = actions.find(parent, 'model_inference');
     const checkpoint = pending === undefined ? undefined : checkpoints.get(key(parent, pending));
@@ -1224,6 +1206,7 @@ async function run(session,branch,operation,prompt) {
     } catch (error) {
         failure = String(error instanceof Error ? error.message : error);
     }
+    if (restartingCandidates.has(branch)) return;
     const last = session.messages.findLast(message => message.role === 'assistant');
     const nativeError = last?.stopReason === 'error' && !priorMessages.has(last);
     if (nativeError) failure = last.errorMessage ?? failure ?? 'Model failed';
@@ -1262,6 +1245,45 @@ async function handle(command) {
                 await session.setModel(resolved.model);model=resolved.model;
                 await report({message:'model_changed',branch_id:branch,model:command.model,error:null});
             } catch(error){await report({message:'model_changed',branch_id:branch,model:command.model,error:String(error.message)});}
+            return;
+        }
+        case 'continue_candidate': {
+            const session = sessions.get(branch);
+            if (branch === authority || !session || cancelled.has(branch)) throw Error('Candidate unavailable');
+            const resolved = command.model === undefined ? undefined : resolveCliModel({
+                cliModel:command.model, cliThinking:command.thinking ?? session.thinkingLevel, modelRuntime:session.modelRuntime,
+            });
+            if (resolved && (resolved.error || !resolved.model)) throw Error(resolved.error ?? 'Unknown model');
+            const running = branchTasks.get(branch);
+            if (running && gate.has(branch, 'extent_reached')) {
+                restartingCandidates.add(branch);
+                aborting.add(branch);
+                try {
+                    const stopped = session.abort();
+                    actions.cancel(branch);
+                    await stopped;
+                    await Promise.allSettled([...running]);
+                } finally {
+                    aborting.delete(branch);
+                    restartingCandidates.delete(branch);
+                }
+            } else if (running) {
+                await Promise.allSettled([...running]);
+            }
+            if (cancelled.has(branch) || host.closing) return;
+            if (resolved) await session.setModel(resolved.model);
+            if (command.thinking !== undefined) await session.setThinkingLevel(command.thinking);
+            const fork = modelForks.get(branch);
+            if (fork) {
+                fork.candidateModel = session.model;
+                fork.candidateThinking = session.thinkingLevel;
+                fork.candidateGuidance = undefined;
+                fork.operation_id = undefined;
+            }
+            gate.release(branch, 'extent_reached');
+            executeTurn(session, branch, () => command.candidate_guidance === undefined
+                ? continueSession(session)
+                : session.prompt(command.candidate_guidance, {streamingBehavior:'followUp'}));
             return;
         }
         case 'local_policy':
@@ -1452,6 +1474,11 @@ async function handle(command) {
         case 'pause':
         case 'resume':
             return;
+        case 'deliver_results':
+            if (branch === authority || cancelled.has(branch) || !sessions.has(branch)) throw Error('Candidate unavailable');
+            appendPartialResults(branch, command, command.source_branch_id);
+            syncTranscript(branch);
+            return;
         case 'resolve_pending': {
             if (['suspend', 'deny', 'reuse_model_output'].includes(command.outcome?.phase)) return;
             if(command.outcome===undefined)return;
@@ -1467,38 +1494,14 @@ async function handle(command) {
                     yieldCandidates.set(command.outcome.yield_candidate, branch);
                 }
                 if (command.outcome.results?.length) {
-                    appendPartialResults(branch, {...command.outcome, command_id:command.command_id}, command.outcome.source_branch_id);
+                    appendPartialResults(branch, {results:command.outcome.results, command_id:command.command_id}, command.outcome.source_branch_id);
                 }
                 if (command.outcome.notification) {
                     const notification = command.outcome.notification;
                     const pending = actions.find(branch, 'model_inference');
                     try {
-                        const session = sessions.get(branch);
-                        if (pending !== undefined) {
-                            const manager = session.sessionManager;
-                            if (!notifications.entry(manager, command.command_id)) {
-                                const details = {command_id:command.command_id};
-                                manager.appendCustomMessageEntry('notification', notification, false, details);
-                                SessionTree.persist(manager);
-                                const message = manager.buildSessionContext().messages.at(-1);
-                                session.agent.state.messages = [...session.agent.state.messages, message];
-                                const checkpoint = checkpoints.get(key(branch, pending));
-                                if (checkpoint) {
-                                    checkpoint.saved = Object.freeze([...checkpoint.saved, message]);
-                                    checkpoint.treeTail = manager.getLeafId();
-                                }
-                                const queue = transcriptQueues.get(branch) ?? [];
-                                queue.push({message});
-                                transcriptQueues.set(branch, queue);
-                            }
-                        } else {
-                            await notifications.accept(session, {...command, notification});
-                        }
-                        if (parkedModels.has(branch)) {
-                            const inputs = acceptanceInputs.get(branch) ?? [];
-                            acceptanceInputs.set(branch, [...inputs, notification]);
-                        }
-                        syncTranscript(branch);
+                        await notifications.accept(sessions.get(branch), {...command, notification},
+                            () => appendPartialResults(branch, {command_id:command.command_id, notification}));
                     } catch (error) {
                         await report({message:'adapter_capability_gap',branch_id:branch,capability:'notification',status:'failed',reason:`${command.command_id}: ${error}`});
                         if (pending !== undefined) {
@@ -1567,6 +1570,9 @@ async function handle(command) {
             if(cancelled.has(branch)||!sessions.has(branch))throw Error('Branch unavailable');
             const parent = command.parent_branch_id;
             if (typeof parent !== 'string' || !parent) throw Error('Promotion parent missing');
+            if (command.replace && (command.execution_access || command.part || parent !== authority || !gate.has(parent, 'acceptance'))) {
+                throw Error('Invalid full session replacement');
+            }
             if (command.part) {
                 if (!sessions.has(parent) || !gate.has(parent, 'acceptance')) throw Error('Target acceptance pause missing');
                 const targets = new Set<string>();
@@ -1577,16 +1583,12 @@ async function handle(command) {
                     return [target, prepareReusedToolResult(branch, parent, mapping, command.command_id)] as const;
                 });
                 for (const [id, reuse] of reused) reusedToolResults.set(id, reuse);
-                appendPartialResults(parent, command, branch);
+                appendPartialResults(parent, {...command, notification:undefined}, branch);
                 if (command.notification) {
                     try {
-                        await notifications.accept(sessions.get(parent), command);
-                        if (parkedModels.has(parent)) {
-                            // The held inference already captured its context before the notification arrived.
-                            const inputs = acceptanceInputs.get(parent) ?? [];
-                            acceptanceInputs.set(parent, [...inputs, command.notification]);
-                        }
-                        syncTranscript(parent);
+                        await notifications.accept(sessions.get(parent), command, () => appendPartialResults(parent, {
+                            command_id:command.command_id, notification:command.notification,
+                        }));
                     } catch (error) {
                         await report({message:'adapter_capability_gap',branch_id:parent,capability:'notification',status:'failed',reason:`${command.command_id}: ${error}`});
                     }
@@ -1596,17 +1598,19 @@ async function handle(command) {
             if (command.execution_access) {
                 if (!gate.has(branch, 'acceptance') || !gate.has(parent, 'acceptance')) throw Error('Full acceptance pause missing');
                 if (ascProxy.environmentId(parent) !== command.execution_access.environment_id) throw Error('Full acceptance target mismatch');
-                ascProxy.unbind(parent);
+            }
+            const replacesAuthority = parent === authority;
+            tree.accept(branch, parent, replacesAuthority, command.replace);
+            if (command.replace || command.execution_access) ascProxy.unbind(parent);
+            if (command.execution_access) {
                 ascProxy.bind(branch, command.execution_access);
                 const inputs = acceptanceInputs.get(parent);
                 if (inputs?.length) acceptanceInputs.set(branch, [...inputs, ...(acceptanceInputs.get(branch) ?? [])]);
                 acceptanceInputs.delete(parent);
             }
-            const replacesAuthority = parent === authority;
-            tree.accept(branch, parent, replacesAuthority);
             if (replacesAuthority) {
                 authority = branch;
-                replacePredictedResults(branch, sessions.get(branch).messages);
+                if (!command.replace) replacePredictedResults(branch, sessions.get(branch).messages);
                 const fork = modelForks.get(branch);
                 if (fork) {
                     modelForks.delete(branch);
@@ -1619,8 +1623,9 @@ async function handle(command) {
             host.promote(branch, parent, replacesAuthority);
             if(command.notification!==undefined){
                 try {
-                    await notifications.accept(sessions.get(branch),command);
-                    syncTranscript(branch);
+                    await notifications.accept(sessions.get(branch), command, () => appendPartialResults(branch, {
+                        command_id:command.command_id, notification:command.notification,
+                    }));
                 } catch(error) {
                     // Notification persistence cannot undo an applied Promote.
                     console.error(`Notification persistence failed for ${command.command_id}:`,error);

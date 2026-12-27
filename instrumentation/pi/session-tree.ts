@@ -55,6 +55,47 @@ export class SessionTree {
         renameSync(temporary,file);
     }
 
+    static appendPartialResults(session, queue) {
+        const calls = new Set<string>(), completed = new Set<string>();
+        for (const message of session.messages) {
+            if (message.role === 'assistant') for (const part of message.content) {
+                if (part.type === 'toolCall') calls.add(part.id);
+            }
+            if (message.role === 'toolResult') completed.add(message.toolCallId);
+        }
+        if ([...calls].some(id => !completed.has(id))) return;
+
+        const manager = session.sessionManager;
+        const deliveries = [];
+        for (const item of queue) {
+            const delivery = {channel:item.messages ? 'native_message' : 'notification',
+                command_id:item.commandId, action_id:item.id, source_branch_id:item.source};
+            const record = (message, entryId) => {
+                deliveries.push(item.id === undefined ? {message, entryId} : {message, entryId, origin:'salvage', delivery});
+            };
+            if (item.messages) {
+                const [assistant, tool] = item.messages;
+                if (tool) {
+                    const call = assistant.content[0];
+                    if (calls.has(call.id)) {
+                        let id = `ascout-${item.commandId}-${call.id}`;
+                        while (calls.has(id)) id += '-';
+                        call.id = tool.toolCallId = id;
+                    }
+                    calls.add(call.id);
+                }
+                for (const message of item.messages) record(message, manager.appendMessage(message));
+            } else {
+                const entryId = manager.appendCustomMessageEntry('notification', item.notification, false,
+                    item.id === undefined ? {command_id:item.commandId} :
+                        {command_id:item.commandId, action_id:item.id, ascoutDelivery:delivery});
+                record(manager.buildSessionContext().messages.at(-1), entryId);
+            }
+        }
+        SessionTree.persist(manager);
+        return deliveries;
+    }
+
     append(branchId,message) {
         const manager=this.branches.get(branchId)?.manager??this.manager;
         const tail=this.tails.get(branchId);
@@ -71,7 +112,15 @@ export class SessionTree {
         this.authority=branchId;
     }
 
-    accept(branchId, parent, global) {
+    accept(branchId, parent, global, replace = false) {
+        if (replace) {
+            if (!global || parent !== this.authority) throw Error('Replacement requires the current Authority');
+            const manager = this.branches.get(branchId)?.manager;
+            if (!manager) throw Error('Replacement session is missing');
+            if (!this.readOnlyUntilPrompt) SessionTree.persist(manager);
+            this.promote(branchId);
+            return;
+        }
         this.accepted ??= new Set();
         let inherited = branchId;
         const manager = this.branches.get(branchId)?.manager;

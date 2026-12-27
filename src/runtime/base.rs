@@ -9,6 +9,10 @@ use super::backend::{
     CancelHandle,
 };
 use super::backend_registry::{BackendInterface, BackendRegistry};
+
+#[cfg(test)]
+#[path = "base_replacement_tests.rs"]
+mod replacement_tests;
 use super::coordination::{ActionAdmission, Control, ControlAdmission, Coordination};
 use super::launch_plan::LaunchFragment;
 use super::lifecycle::{Lifecycle, OperationGuard};
@@ -511,6 +515,7 @@ impl BaseRuntime {
         source: &'a str,
         full: bool,
         part: Option<&crate::protocol::contract::PartSelection>,
+        replace: bool,
         target_suspended: bool,
     ) -> Result<(&'a str, FilesystemResult), BackendError> {
         use crate::protocol::contract::{Acceptance, PartSelection};
@@ -526,6 +531,12 @@ impl BaseRuntime {
             && !PartSelection::valid_results(results)
         {
             return Err(BackendError::new("invalid part result dependencies"));
+        }
+        if replace {
+            if !full || part.is_some() || !target_suspended || source == target.environment_id {
+                return Err(BackendError::new("replacement requires a distinct, suspended target and full acceptance"));
+            }
+            self.ensure_materialized(source)?;
         }
         let notification_only = part.filter(|selection| !full && selection.is_notification_only());
         let environments = std::iter::once(target.environment_id.as_str())
@@ -603,6 +614,9 @@ impl BaseRuntime {
             ));
         }
         let participants = participants.ok_or_else(|| BackendError::new("unknown target"))?;
+        if replace && !self.eec.can_replace(&target.environment_id) {
+            return Err(BackendError::new("replacement target has published or uncertain external effects"));
+        }
         let isolated: Vec<_> = self
             .connections
             .iter()
@@ -611,7 +625,7 @@ impl BaseRuntime {
                     && !connection.backend.acceptance_state_is_shared()
             })
             .collect();
-        if full
+        if replace || full
             && isolated
                 .iter()
                 .all(|c| !c.backend.supports_state_transfer())
@@ -745,10 +759,34 @@ impl BaseRuntime {
     }
 
     fn ensure_materialized(&self, environment_id: &str) -> Result<(), BackendError> {
+        if self.try_materialize(environment_id)?.is_some() {
+            return Err(BackendError::new("cannot materialize a branch while its parent is suspended"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_execution(&self, environment_id: &str, cancelled: impl Fn() -> bool) -> Result<(), BackendError> {
+        loop {
+            if cancelled() {
+                return Err(BackendError::interrupted());
+            }
+            let Some(parent) = self.try_materialize(environment_id)? else { return Ok(()); };
+            // Neither the parent's gate nor the child's materialization lock is held here.
+            self.coordination.wait_until(&parent, &cancelled, || self.state(&parent) != Some(EnvironmentState::Suspended))
+                .map_err(BackendError::new)?;
+        }
+    }
+
+    pub(super) fn wake_execution_waiters(&self) {
+        self.coordination.wake_waiters();
+    }
+
+    /// Returns the suspended ancestor that must resume before materialization.
+    fn try_materialize(&self, environment_id: &str) -> Result<Option<String>, BackendError> {
         let lock = {
             let lazy = self.lazy_environments.lock().unwrap();
             let Some(entry) = lazy.get(environment_id) else {
-                return Ok(());
+                return Ok(None);
             };
             Arc::clone(&entry.materialize_lock)
         };
@@ -756,7 +794,7 @@ impl BaseRuntime {
         let (parent_id, session_id, task_id, base_mark_id, agent_launch, effect_rules, state) = {
             let lazy = self.lazy_environments.lock().unwrap();
             let Some(entry) = lazy.get(environment_id) else {
-                return Ok(());
+                return Ok(None);
             };
             (
                 entry.parent_environment_id.clone(),
@@ -772,7 +810,9 @@ impl BaseRuntime {
             return Err(BackendError::new("Environment has been terminated"));
         }
         // Materialize parent first so the backend snapshot/overlay chain stays strictly intact.
-        self.ensure_materialized(&parent_id)?;
+        if let Some(suspended) = self.try_materialize(&parent_id)? {
+            return Ok(Some(suspended));
+        }
         let resolved_mark = base_mark_id.as_ref().and_then(|mark_id| {
             if mark_id == "initial"
                 || self
@@ -800,7 +840,12 @@ impl BaseRuntime {
             target_mount_namespace: None,
         };
         {
-            let _parent_control = self.control([parent_id.as_str()], Control::Exclusive)?;
+            let _operation = self.enter_operation().map_err(BackendError::new)?;
+            let Some(_parent_control) = self.coordination.control_if([parent_id.as_str()], Control::Exclusive,
+                || self.state(&parent_id) != Some(EnvironmentState::Suspended),
+            ).map_err(BackendError::new)? else {
+                return Ok(Some(parent_id));
+            };
             if let Err(error) = self.create_participants_inner(
                 &child_context,
                 BackendOperation::Branch,
@@ -824,7 +869,7 @@ impl BaseRuntime {
         if state == EnvironmentState::Suspended {
             self.execute_lifecycle_existing(&child_context, BackendOperation::Suspend)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn maybe_release_deferred_mark(&self, parent_id: &str, base_mark_id: Option<&str>) {
@@ -1543,6 +1588,7 @@ impl BaseRuntime {
         // ToolContext is a control-plane metadata query without a tool RPC generation.
         let generation =
             (!matches!(action, BackendAction::ToolContext { .. })).then_some(context.generation);
+        self.prepare_execution(&context.environment_id, || cancel.is_cancelled())?;
         let admission = self.admit_execution(context.clone(), generation, cancel)?;
         self.execute_admitted(admission, action)
     }

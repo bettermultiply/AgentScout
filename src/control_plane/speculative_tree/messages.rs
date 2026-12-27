@@ -1085,7 +1085,7 @@ impl SpeculativeTree {
                     }) =>
             {
                 let Some(PendingAcceptance {
-                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted, yielded, reuse, model_output, validation_id },
+                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted, yielded, reuse, model_output, validation_id, yield_options },
                     ..
                 }) = self.pending_acceptance.take() else {
                     return Err(io::Error::other("committed Runtime acceptance has no pending state"));
@@ -1144,11 +1144,12 @@ impl SpeculativeTree {
                     let chance_id = self.branch(branch_id)?.chance_id.clone().unwrap();
                     let mut actions = ControlActions::default();
                     self.apply_partial_delivery(branch_id, &chance_id, &delivered, true, false, &mut actions)?;
-                    let snapshot = self.yield_validation_snapshot(branch_id);
-                    self.branches.get_mut(branch_id).unwrap().deferred_validation = Some(snapshot);
                     if !self.is_stopping() {
                         actions.commands.extend([self.make_cancel_acceptance(&old)?, self.make_cancel_acceptance(branch_id)?]);
+                        self.apply_yield_options(branch_id, yield_options, &mut actions.commands)?;
                     }
+                    let snapshot = self.yield_validation_snapshot(branch_id);
+                    self.branches.get_mut(branch_id).unwrap().deferred_validation = Some(snapshot);
                     return Ok(actions.commands);
                 }
                 if part {
@@ -1213,7 +1214,8 @@ impl SpeculativeTree {
                     return Ok(commands);
                 }
                 let mut commands = if self.authority_branch_id.as_deref() == Some(&old) {
-                    self.apply_promote(branch_id)?
+                    let replace = self.branch(branch_id)?.yielded || self.branch(branch_id)?.reattached;
+                    self.apply_promote(branch_id, replace)?
                 } else {
                     self.apply_local_full_acceptance(branch_id, &old, previous_status)?
                 };
@@ -1314,7 +1316,7 @@ impl SpeculativeTree {
         }
         self.change_status(winner, status, "Full acceptance applied within speculative parent")?;
         self.transcripts.materialize(winner);
-        let mut commands = self.retire_acceptance_parent(winner, parent)?;
+        let mut commands = self.retire_acceptance_parent(winner, parent, false)?;
         let inner_operation_id = self
             .chances
             .get(&inner_chance)
@@ -1324,7 +1326,7 @@ impl SpeculativeTree {
         Ok(commands)
     }
 
-    fn apply_promote(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
+    fn apply_promote(&mut self, branch_id: &str, replace: bool) -> io::Result<Vec<AgentCommand>> {
         let old_authority = self
             .authority_branch_id
             .clone()
@@ -1343,7 +1345,9 @@ impl SpeculativeTree {
             self.finish_task();
         }
         self.record_accepted_chance(branch_id, "Promotion applied")?;
-        let mut commands = self.retire_acceptance_parent(branch_id, &old_authority)?;
+        let preserve_candidates = !replace && !self.is_stopping() && !self.task_finishing()
+            && self.queued_prompts.is_empty() && self.branch(branch_id)?.execution_state.turn_active;
+        let mut commands = self.retire_acceptance_parent(branch_id, &old_authority, preserve_candidates)?;
         let operation_id = self
             .branch(branch_id)?
             .chance_id
@@ -1419,19 +1423,27 @@ impl SpeculativeTree {
         &mut self,
         winner: &str,
         parent: &str,
+        preserve_candidates: bool,
     ) -> io::Result<Vec<AgentCommand>> {
         self.change_status(parent, BranchStatus::Discarded, "Parent continuation replaced")?;
         let mut commands = vec![self.make_discard_command(parent)?];
         let obsolete: Vec<_> = self
             .pending_candidates()
             .into_iter()
-            .filter(|id| {
-                id != winner
-                    && self.chance_parent(&self.branches[id]) == Some(parent)
-            })
+            .filter(|id| id != winner && self.chance_parent(&self.branches[id]) == Some(parent))
             .collect();
         for id in obsolete {
-            if self.pending_candidates().contains(&id) {
+            let branch = self.branch(&id)?;
+            if !branch.is_pending_candidate() {
+                continue;
+            }
+            if preserve_candidates && (branch.yielded || branch.reattached) && branch.survive_promotion {
+                let branch = self.prediction_mut(&id)?;
+                branch.parent_branch_id = Some(winner.into());
+                branch.yielded = true;
+                branch.reattached = true;
+                branch.deferred_validation = None;
+            } else {
                 commands.extend(self.discard_candidate(
                     &id,
                     DiscardedReason::AncestorInvalidated,
@@ -1452,7 +1464,8 @@ impl SpeculativeTree {
         commands: &mut Vec<AgentCommand>,
     ) -> io::Result<()> {
         let chance = self.chance(chance_id)?;
-        let parent = chance.parent_branch_id.clone();
+        let parent = self.chance_parent(self.branch(branch_id)?)
+            .ok_or_else(|| invalid_input("missing acceptance parent"))?.to_owned();
         let operation_id = chance.operation_id.clone();
         self.record_accepted_chance(branch_id, "Salvage applied")?;
         self.chance_mut(chance_id)?
@@ -1538,6 +1551,222 @@ mod delivery_tests {
             unreachable!()
         };
         branch_id
+    }
+
+    #[test]
+    fn authority_delivery_receipt_deserializes() {
+        let operation: CommandOperation = serde_json::from_str("\"deliver_results\"").unwrap();
+        assert_eq!(serde_json::to_string(&operation).unwrap(), "\"deliver_results\"");
+    }
+
+    #[test]
+    fn yield_appends_completed_authority_reads_once_without_stopping_candidate() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        let branch = candidate(&mut tree, "model");
+        let candidate_state = tree.branch_mut(&branch).unwrap();
+        candidate_state.environment_id = Some("candidate-env".into());
+        candidate_state.yielded = true;
+        candidate_state.execution_state.agent = AgentExecutionState::Running;
+        tree.branch_mut("authority").unwrap().action_facts.insert("inference".into(), ActionFinishedFact {
+            action_id: "inference".into(), action_kind: ActionKind::ModelInference,
+            status: ActionStatus::Succeeded, timestamp_ms: 150, started_at_ms: None,
+            result: Some(json!({"content":[{"type":"text", "text":"Not a tool result"}]})),
+            evidence: None, tool_calls: None,
+        });
+        assert!(!tree.candidate_due(&branch));
+        for (id, tool, arguments, status) in [
+            ("read-1", "read", json!({"path":"file"}), ActionStatus::Succeeded),
+            ("bash-1", "bash", json!({"command":"git status --short"}), ActionStatus::Failed),
+        ] {
+            tree.branch_mut("authority").unwrap().action_facts.insert(id.into(), ActionFinishedFact {
+                action_id: id.into(), action_kind: ActionKind::ToolExecution,
+                status, timestamp_ms: 200, started_at_ms: None,
+                result: Some(json!({"tool_name":tool,"arguments":arguments,"content":"complete result"})),
+                evidence: None, tool_calls: None,
+            });
+        }
+        assert!(tree.candidate_due(&branch));
+        let options = YieldOptions {
+            authority_results: ["read-1", "bash-1", "not-completed", "inference"].into_iter().map(|id| NotifiedResult {
+                id:id.into(), files:Vec::new(), notification:"Authority result".into(),
+            }).collect(),
+            ..Default::default()
+        };
+        let mut commands = Vec::new();
+        assert!(!tree.apply_yield_options(&branch, options.clone(), &mut commands).unwrap());
+        assert!(!tree.apply_yield_options(&branch, options, &mut commands).unwrap());
+        let [AgentCommand::DeliverResults { branch_id, source_branch_id, results, command_id, generation }] = commands.as_slice() else {
+            panic!("expected one delivery: {commands:?}");
+        };
+        assert_eq!(branch_id, &branch);
+        assert_eq!(source_branch_id, "authority");
+        assert_eq!(results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["read-1", "bash-1"]);
+        assert!(results.iter().all(|result| result.notification == "Authority result"));
+        assert!(tree.pending_commands.contains_key(command_id));
+        assert!(tree.handle_message(AgentMessage::CommandResult {
+            branch_id: branch.clone(), operation_id: None, command_id: command_id.clone(),
+            generation: *generation, operation: CommandOperation::DeliverResults,
+            status: CommandStatus::Applied, reason: None,
+        }).unwrap().is_empty());
+        assert!(!tree.pending_commands.contains_key(command_id));
+        assert!(tree.branch(&branch).unwrap().execution_state.turn_active);
+    }
+
+    #[test]
+    fn yield_restarts_stopped_candidate_without_promoting_it() {
+        for status in [BranchStatus::Finished, BranchStatus::Blocked(BlockedReason::ExtentReached)] {
+            let mut tree = SpeculativeTree::new("agent".into());
+            tree.create_authority("authority", "").unwrap();
+            tree.branch_mut("authority").unwrap().execution_state.turn_active = true;
+            let branch = candidate(&mut tree, "model");
+            let state = tree.branch_mut(&branch).unwrap();
+            state.environment_id = Some("candidate-env".into());
+            state.status = status;
+            state.execution_state.turn_active = status != BranchStatus::Finished;
+            state.progress.steps_completed = 8;
+            let mut commands = Vec::new();
+            let options = YieldOptions { model: Some("mock/strong".into()), thinking: Some("high".into()),
+                candidate_guidance: Some("Verify the current change".into()),
+                candidate_policy_state: serde_json::Map::from_iter([("phase".into(), json!("acceptance"))]),
+                ..Default::default() };
+            assert!(tree.apply_yield_options(&branch, options, &mut commands).unwrap());
+            let [AgentCommand::ContinueCandidate { branch_id, model: Some(model), candidate_guidance: Some(guidance), .. }] = commands.as_slice() else {
+                panic!("expected one atomic continuation command: {commands:?}");
+            };
+            assert_eq!(branch_id, &branch);
+            assert_eq!(model, "mock/strong");
+            assert_eq!(guidance, "Verify the current change");
+            let state = tree.branch(&branch).unwrap();
+            assert_eq!(state.status, BranchStatus::Running);
+            assert_eq!(state.role, BranchRole::Candidate);
+            assert_eq!(state.environment_id(), Some("candidate-env"));
+            assert!(state.execution_state.turn_active);
+            assert_eq!(state.progress.steps_completed, 0);
+            assert_eq!(state.policy_state["phase"], "acceptance");
+            assert!(!tree.branch("authority").unwrap().policy_state.contains_key("phase"));
+            assert_eq!(tree.authority_branch_id.as_deref(), Some("authority"));
+            assert!(tree.branch("authority").unwrap().execution_state.turn_active);
+        }
+    }
+
+    #[test]
+    fn promotion_only_retires_yielded_siblings_without_permission_or_on_replacement() {
+        for (replace, active, survive) in [(false, true, true), (false, true, false), (true, true, true), (false, false, true)] {
+            let mut tree = SpeculativeTree::new("agent".into());
+            tree.create_authority("authority", "").unwrap();
+            let winner = candidate(&mut tree, "winner-model");
+            let sibling = candidate(&mut tree, "trial-model");
+            let branch = tree.branch_mut(&sibling).unwrap();
+            branch.yielded = true;
+            branch.survive_promotion = survive;
+            branch.environment_id = Some("trial-env".into());
+            branch.execution_state.turn_active = true;
+            tree.branch_mut("authority").unwrap().policy_state.insert("trial-phase".into(), json!("acceptance"));
+            tree.branch_mut(&winner).unwrap().execution_state.turn_active = active;
+            tree.branch_mut(&winner).unwrap().environment_id = Some("winner-env".into());
+            if replace { tree.branch_mut(&winner).unwrap().yielded = true; }
+            tree.pending_acceptance = Some(PendingAcceptance { branch_id: winner.clone(), interrupted: false, reuse_source_branches: BTreeSet::new(),
+                stage: AcceptanceStage::Committing { outcome: Acceptance::Full, kept_source_environment: replace,
+                    previous_status: BranchStatus::Running, accepted: true, yielded: None, reuse: vec![],
+                    model_output: None, validation_id: 1, yield_options: Default::default() } });
+            let commands = tree.apply_command_result(&winner, "promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
+            for command in &commands {
+                if let AgentCommand::CancelAcceptance { branch_id, command_id, generation } = command {
+                    tree.handle_message(AgentMessage::CommandResult {
+                        branch_id: branch_id.clone(), command_id: command_id.clone(), generation: *generation,
+                        operation_id: None, operation: CommandOperation::CancelAcceptance,
+                        status: CommandStatus::Applied, reason: None,
+                    }).unwrap();
+                }
+            }
+            if !replace && active && survive {
+                let branch = tree.branch(&sibling).unwrap();
+                assert!(branch.status.is_live_candidate() && branch.yielded && branch.reattached && branch.survive_promotion);
+                assert_eq!(tree.chance_parent(branch), Some(winner.as_str()));
+                assert!(!tree.branch(&winner).unwrap().policy_state.contains_key("trial-phase"));
+                let old_chance = branch.chance_id.clone().unwrap();
+                let branch = tree.branch_mut(&sibling).unwrap();
+                branch.status = BranchStatus::Finished;
+                branch.execution_state.agent = AgentExecutionState::Running;
+                branch.execution_state.turn_active = false;
+                assert!(tree.candidate_due(&sibling));
+                let mut actions = ControlActions::default();
+                let part = PartialDisposition { results: vec![NotifiedResult {
+                    id: "observation".into(), notification: "Read-only observation".into(), files: vec![],
+                }], ..Default::default() };
+                assert!(tree.apply_partial_delivery(&sibling, &old_chance, &part, true, true, &mut actions).unwrap());
+                assert!(matches!(actions.commands.as_slice(), [AgentCommand::ResolvePending { branch_id, .. }] if branch_id == &winner));
+                assert_eq!(tree.transfer_target(tree.branch(&sibling).unwrap(), false), Some(winner.as_str()));
+                let next = tree.admit_chance(&winner, "next-model", "model", None, json!({}), None, Some(200)).unwrap();
+                assert_eq!(tree.branch(&sibling).unwrap().chance_id.as_deref(), Some(next.as_str()));
+                assert!(matches!(tree.make_promote_command(&sibling, None, false).unwrap(),
+                    AgentCommand::Promote { replace: true, parent_branch_id, .. } if parent_branch_id == winner));
+            } else {
+                assert!(commands.iter().any(|command| matches!(command, AgentCommand::Discard { branch_id, .. } if branch_id == &sibling)));
+                assert!(tree.branch(&sibling).unwrap().status.is_discarded());
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_receipt_keeps_winner_environment_and_retires_loser() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.branch_mut("authority").unwrap().environment_id = Some("loser-env".into());
+        let winner = candidate(&mut tree, "model");
+        let branch = tree.branch_mut(&winner).unwrap();
+        branch.environment_id = Some("winner-env".into());
+        branch.execution_state.turn_active = true;
+        branch.yielded = true;
+        tree.handle_message(AgentMessage::TurnCompleted { branch_id: winner.clone() }).unwrap();
+        let AgentCommand::Promote { replace: true, command_id, generation, .. } = tree.make_promote_command(&winner, None, false).unwrap() else {
+            panic!("expected replacement promotion");
+        };
+        tree.change_status(&winner, BranchStatus::Promoting, "test acceptance").unwrap();
+        tree.pending_acceptance = Some(PendingAcceptance { branch_id: winner.clone(), interrupted: false, reuse_source_branches: BTreeSet::new(),
+            stage: AcceptanceStage::Committing { outcome: Acceptance::Full, kept_source_environment:true,
+                previous_status: BranchStatus::Running, accepted:true, yielded:None, reuse:Vec::new(),
+                model_output:None, validation_id:1, yield_options:Default::default() } });
+        let commands = tree.handle_message(AgentMessage::CommandResult {
+            branch_id: winner.clone(), command_id, generation, operation_id: None,
+            operation: CommandOperation::Promote, status: CommandStatus::Applied, reason: None,
+        }).unwrap();
+        assert_eq!(tree.authority_branch_id.as_deref(), Some(winner.as_str()));
+        assert_eq!(tree.branch(&winner).unwrap().environment_id(), Some("winner-env"));
+        assert_eq!(tree.branch("authority").unwrap().environment_id(), Some("loser-env"));
+        assert!(commands.iter().any(|cmd| matches!(cmd, AgentCommand::Discard { branch_id, .. } if branch_id == "authority")));
+        assert!(tree.task_finishing());
+        assert!(tree.start_materialization().is_none(), "old Authority still needs to retire");
+        let discard = commands.iter().find(|cmd| matches!(cmd, AgentCommand::Discard { branch_id, .. } if branch_id == "authority")).unwrap();
+        let AgentCommand::Discard { command_id, generation, .. } = discard else { unreachable!() };
+        let cleanup = tree.handle_message(AgentMessage::CommandResult {
+            branch_id: "authority".into(), command_id: command_id.clone(), generation: *generation,
+            operation_id: None, operation: CommandOperation::Discard, status: CommandStatus::Applied,
+            reason: None,
+        }).unwrap();
+        let [AgentCommand::Cleanup { command_id, generation, .. }] = cleanup.as_slice() else {
+            panic!("expected retired Authority cleanup: {cleanup:?}");
+        };
+        tree.handle_message(AgentMessage::CommandResult {
+            branch_id: "authority".into(), command_id: command_id.clone(), generation: *generation,
+            operation_id: None, operation: CommandOperation::Cleanup, status: CommandStatus::Applied,
+            reason: None,
+        }).unwrap();
+        let loser = tree.branch_mut("authority").unwrap();
+        loser.execution_state.runtime = RuntimeExecutionState::Cleaned;
+        tree.refresh_cleanup("authority").unwrap();
+        let release = commands.iter().find_map(|cmd| match cmd {
+            AgentCommand::CancelAcceptance { command_id, generation, .. } => Some((command_id, generation)),
+            _ => None,
+        }).unwrap();
+        tree.handle_message(AgentMessage::CommandResult {
+            branch_id: winner.clone(), command_id: release.0.clone(), generation: *release.1,
+            operation_id: None, operation: CommandOperation::CancelAcceptance,
+            status: CommandStatus::Applied, reason: None,
+        }).unwrap();
+        assert!(tree.task_writers_drained());
+        assert_eq!(tree.start_materialization().map(|(env, _)| env).as_deref(), Some("winner-env"));
     }
 
     #[test]
@@ -1651,7 +1880,7 @@ mod delivery_tests {
             stage: AcceptanceStage::Committing {
                 outcome: Acceptance::PartResults { results: vec![] }, kept_source_environment: false,
                 previous_status: BranchStatus::Finished, accepted: false, yielded: None, reuse: vec![reuse.clone()],
-                model_output: None, validation_id: 19,
+                model_output: None, validation_id: 19, yield_options: Default::default(),
             },
         });
         let commands = tree.discard_candidate(&donor, DiscardedReason::NotSelected, "donor discarded").unwrap();
@@ -1870,7 +2099,7 @@ mod delivery_tests {
             stage: AcceptanceStage::Committing {
                 outcome: Acceptance::PartResults { results: vec!["file-action".into()] }, kept_source_environment: false,
                 previous_status: BranchStatus::Finished, accepted: true, yielded: None, reuse: vec![],
-                model_output: Some(output.clone()), validation_id: 18,
+                model_output: Some(output.clone()), validation_id: 18, yield_options: YieldOptions::default(),
             },
         });
         let commands = tree.apply_command_result(&source, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();

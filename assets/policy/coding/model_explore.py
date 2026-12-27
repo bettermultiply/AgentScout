@@ -13,7 +13,9 @@ import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import is_scratch_write, is_workspace_write, path_overlaps, workspace_shell_boundary
 from ascout_policy.info_match import _coverage, extract_info_set, is_readonly_action
-from ascout_policy.readonly_salvage import ReadonlySalvageBatch, collect_readonly_salvage
+from ascout_policy.verification import is_workspace_mutation, is_workspace_shell_mutation
+from ascout_policy.readonly_salvage import ReadonlySalvageBatch, _format_salvage, collect_readonly_salvage
+from sandbox_trial import sandbox_trial_effect, sandbox_trial_extent, sandbox_trial_verification
 
 
 def _normalize_path(path: str, workspace: str) -> str:
@@ -181,20 +183,94 @@ def admit(
     return _latest_read_shift(history, last_write_idx, reads_by_action, written_paths, workspace)
 
 
+def effect(effect: ap.EffectAction, policy_state: ap.PolicyState) -> ap.Effect:
+    if policy_state.get('phase') == 'acceptance':
+        return ap.Effect.deny('acceptance_no_tools')
+    return sandbox_trial_effect(effect)
+
+
+def _has_workspace_write(candidate_results, workspace: str) -> bool:
+    return any(is_workspace_mutation(entry, workspace) for entry in candidate_results)
+
+
 def extent(
     result_facts: ap.ResultFacts,
     semantic_facts: ap.SemanticFacts,
+    action_writes: ap.ActionWrites,
+    policy_state: ap.PolicyState,
 ) -> ap.Extent:
+    if policy_state.get('phase') == 'acceptance':
+        # The normal step limit still bounds the new turn; trial evidence cannot stop it.
+        return ap.Extent.CONTINUE
+    if action_writes.paths or action_writes.truncated or _has_workspace_write(result_facts.completed_tools, semantic_facts.workspace):
+        return sandbox_trial_extent(result_facts, semantic_facts, action_writes)
     completed = list(result_facts.completed_tools)
     if completed and should_stop_degraded(completed, semantic_facts.next_action)[0]:
         return ap.Extent.STOP
     return ap.Extent.CONTINUE
 
 
-def effect(effect: ap.EffectAction) -> ap.Effect:
-    if _readonly_action(effect.tool, effect.arguments):
-        return ap.Effect.allow()
-    return ap.Effect.deny('readonly_model_explore')
+def _authority_deliveries(
+    authority_observations: Sequence[ap.ToolRecord], config: Mapping[str, Any],
+) -> list[ap.DeliveredResult]:
+    entries = [
+        {'action_id': entry.action_id, 'tool_name': entry.tool_name, 'arguments': dict(entry.arguments),
+         'output': entry.output_text, 'content': entry.output_text}
+        for entry in authority_observations
+        if entry.source_branch_id is None and _readonly_action(entry.tool_name, entry.arguments)
+    ]
+    return _format_salvage(entries, config, set())
+
+
+def _authority_about_to_write(authority: ap.CandidateFacts | None) -> bool:
+    return authority is not None and any(
+        call.get('name') in ('edit', 'write') or call.get('name') == 'bash'
+        and is_workspace_shell_mutation((call.get('arguments') or {}).get('command'))
+        for call in authority.tool_calls
+    )
+
+def _authority_wrote(
+    authority_suffix: ap.AuthoritySuffix, history: Sequence[ap.ToolRecord], workspace: str,
+) -> bool:
+    if authority_suffix.action_writes is not None and (
+        authority_suffix.action_writes.truncated
+        or any(is_workspace_write(path, workspace) for path in authority_suffix.action_writes.paths)
+    ):
+        return True
+    return any(
+        entry.source_branch_id is None and is_workspace_mutation(entry, workspace)
+        for entry in (*history, *authority_suffix.completed_actions)
+    )
+
+
+def _last_verdict(candidate_results: Sequence[ap.ToolRecord]) -> tuple[str | None, ap.ToolRecord | None]:
+    for entry in reversed(candidate_results):
+        if entry.kind == 'model_inference':
+            lines = (entry.output_text or entry.content).strip().splitlines()
+            if lines:
+                for line in reversed(lines):
+                    line = line.strip().strip('*').strip()
+                    for verdict in ('PASS', 'FAIL'):
+                        if line.startswith(f'VERDICT: {verdict}'):
+                            return verdict, entry
+                return None, entry
+    return None, None
+
+
+def _failure_notice(entry: ap.ToolRecord) -> ap.DeliveredResult:
+    fields = dict.fromkeys(('CHANGE:', 'CHECK:', 'RULED_OUT:'))
+    for line in (entry.output_text or entry.content).splitlines():
+        line = line.strip()
+        if line.startswith('**'):
+            line = line[2:].removesuffix('**').strip()
+        label, colon, value = line.partition(':')
+        name = label + colon
+        if name in fields and fields[name] is None:
+            fields[name] = f'{name} {value.removeprefix("**").strip()}'.rstrip()
+    return ap.DeliveredResult(
+        id=f'model_explore:{entry.action_id}',
+        notification='\n'.join(line or f'{name} not stated' for name, line in fields.items()), files=(),
+    )
 
 
 def match(
@@ -206,29 +282,86 @@ def match(
     workspace: str,
     policy_config: Mapping[str, Any],
     policy_state: ap.PolicyState,
+    authority_suffix: ap.AuthoritySuffix | None = None,
+    action_writes: ap.ActionWrites | None = None,
+    authority: ap.CandidateFacts | None = None,
 ) -> ap.Match:
+    authority_suffix = authority_suffix or ap.AuthoritySuffix._from_raw({})
+    action_writes = action_writes or ap.ActionWrites()
+    phase = candidate.branch.policy_state.get('phase', 'explore')
+    if phase == 'acceptance':
+        verdict, answer = _last_verdict(candidate_results)
+        if verdict == 'PASS':
+            return ap.Match.compatible()
+        if verdict == 'FAIL' and answer is not None:
+            return ap.Match.incompatible({'verification_fail': True}, salvageable_results=[_failure_notice(answer)])
+        return ap.Match.incompatible()
+    if action_writes.paths or action_writes.truncated or _has_workspace_write(candidate_results, workspace):
+        return ap.Match.incompatible({
+            'verified_pass': sandbox_trial_verification(candidate_results, action_writes, workspace),
+            'authority_model': authority.model if authority is not None else None,
+        })
+    if (_authority_about_to_write(authority) or _authority_wrote(authority_suffix, (*history, *authority_observations), workspace)):
+        return ap.Match.incompatible({'authority_wrote': True})
     safe = collect_readonly_salvage(
-        candidate_results=candidate_results,
-        history=history,
-        candidate=candidate,
-        authority_observations=authority_observations,
-        action_freshness=action_freshness,
-        workspace=workspace,
-        config=policy_config,
-        policy_state=policy_state,
+        candidate_results=candidate_results, history=history, candidate=candidate,
+        authority_observations=authority_observations, action_freshness=action_freshness,
+        workspace=workspace, config=policy_config, policy_state=policy_state,
     )
-    return ap.Match.incompatible({'salvage_count': len(safe)}, salvageable_results=safe)
+    return ap.Match.incompatible(salvageable_results=safe)
+
 
 
 def dispose(
     candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
+    authority_observations: Sequence[ap.ToolRecord] = (),
+    user_task: ap.UserTask = ap.UserTask(()),
 ) -> ap.Dispose:
     batch = ReadonlySalvageBatch(workspace, policy_config.get('max_batch_chars', 16000))
     dispositions: dict[str, ap.Disposition] = {}
+    authority_model = str(policy_config.get('authority_model') or '')
     for cand in candidates:
         safe = batch.select(cand, cand.match.salvageable_results)
-        if not cand.is_finished:
-            dispositions[cand.branch_id] = ap.Yield(results=safe)
+        details = cand.match.details or {}
+        branch = cand.candidate.branch
+        phase = branch.policy_state.get('phase', 'explore')
+        if cand.match.verdict is ap.MatchVerdict.COMPATIBLE:
+            dispositions[cand.branch_id] = ap.Promote(notification='Independent verification passed.')
+            continue
+        verified_pass = bool(details.get('verified_pass'))
+        stopped = (
+            branch.status is ap.BranchStatusKind.BLOCKED and branch.blocked_reason is ap.BlockedReason.EXTENT_REACHED
+            or branch.status is ap.BranchStatusKind.FINISHED and not branch.execution_state.get('turn_active', False)
+        )
+        if stopped and verified_pass and phase != 'acceptance':
+            target = authority_model or details.get('authority_model') or cand.candidate.model
+            dispositions[cand.branch_id] = ap.Yield(
+                model=target or None,
+                thinking=str(policy_config.get('acceptance_thinking') or 'medium'),
+                candidate_guidance=(
+                    'Perform brief independent acceptance only. Do not call any tools, do not edit files, and do not run commands.\n\n'
+                    + ('Original task:\n' + '\n\n'.join(user_task.prompts) + '\n\n' if user_task.prompts else '')
+                    + 'Review the edits and test results already in the transcript against the original task:\n'
+                    '- Output VERDICT: FAIL ONLY if you identify a concrete defect: a missed requirement or edge case '
+                    'from the original task, a logic bug, or a real regression in an affected caller.\n'
+                    '- Output VERDICT: PASS if the edits soundly satisfy the original task and the core fix is verified, '
+                    'with no concrete defect found.\n'
+                    '- Do NOT fail solely because broader test suites were not run, no new regression test file was added, '
+                    'or docs/release notes were not updated (unless explicitly requested).\n\n'
+                    'Be concise. Output VERDICT: PASS or VERDICT: FAIL on its own line. For FAIL, also output exactly three short facts:\n'
+                    'CHANGE: what change was tried\nCHECK: what concrete defect, missed requirement, or regression was found\n'
+                    'RULED_OUT: which direction or assumption was ruled out'
+                ), candidate_policy_state={'phase': 'acceptance'}, survive_promotion=True,
+            )
+        elif verified_pass and not stopped:
+            dispositions[cand.branch_id] = ap.Yield(survive_promotion=True)
+        elif details.get('verification_fail'):
+            dispositions[cand.branch_id] = ap.Salvage(results=safe)
+        elif not cand.is_finished:
+            authority_results = ()
+            if phase != 'acceptance' and 'verified_pass' not in details and not details.get('authority_wrote'):
+                authority_results = _authority_deliveries(authority_observations, policy_config)
+            dispositions[cand.branch_id] = ap.Yield(results=safe, authority_results=authority_results, survive_promotion=True)
         else:
             dispositions[cand.branch_id] = ap.Salvage(results=safe) if safe else ap.Discard()
     return ap.Dispose(dispositions)

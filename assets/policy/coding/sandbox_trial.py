@@ -1,47 +1,16 @@
-"""Run an isolated repair trial and return a reference, never a promotion."""
+"""Verification evidence and effect rules for an isolated repair trial."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from posixpath import normpath
 import re
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import check_workspace_effect, is_workspace_write, record_wrote_workspace
-from ascout_policy.readonly_salvage import truncate_text
-from ascout_policy.shell_parse import split_shell_commands, strip_ansi
+from ascout_policy.guards import check_workspace_effect, is_workspace_write
+from ascout_policy.shell_parse import split_shell_commands
 from ascout_policy.verification import (
     _mutating_git_command, _python_source, verification_entry_outcome, verification_exit_code,
-    verification_tail,
 )
-
-_TRIAL_MAX_CHARS = 3000
-
-
-def sandbox_trial_admit(
-    user_task: ap.UserTask,
-    policy_state: ap.PolicyState,
-    branch: ap.BranchView,
-    runtime: ap.RuntimeView,
-    history: ap.History,
-    action_writes: ap.ActionWrites,
-    workspace: str,
-) -> bool:
-    if branch.is_candidate or not user_task.prompts:
-        return False
-    if 'filesystem' not in runtime.capabilities.get('backends', ()):
-        return False
-    if policy_state.get('sandbox_trial_prompt_count') == len(user_task.prompts):
-        return False
-    if any(entry.source_branch_id is None and entry.tool_name for entry in history):
-        return False
-    return not any(record_wrote_workspace(write, workspace) for write in action_writes.by_action)
-
-
-def sandbox_trial_predict(user_task: ap.UserTask) -> ap.WithState[ap.PredictBatch]:
-    proposal = ap.Proposal(provenance=ap.Provenance(source='rule', label='sandbox_trial'))
-    return ap.WithState(ap.PredictBatch([proposal]), {'sandbox_trial_prompt_count': len(user_task.prompts)})
-
 
 def _git_diff_spans(entry: ap.ToolRecord, lines: Sequence[str]):
     if entry.tool_name != 'bash' or entry.status is not ap.ActionStatus.SUCCEEDED:
@@ -87,23 +56,14 @@ def _git_diff_spans(entry: ap.ToolRecord, lines: Sequence[str]):
             yield start, i
 
 
-def _extract_git_diff(entry: ap.ToolRecord) -> str:
-    lines = entry.output_text.splitlines()
-    return '\n'.join(line for start, end in _git_diff_spans(entry, lines) for line in lines[start:end])
-
-
 def _entry_mutated(
     entry: ap.ToolRecord, writes_by_action: Mapping[str, ap.ActionWriteRecord], workspace: str,
-) -> tuple[bool, tuple[str, ...]]:
+) -> bool:
     record = writes_by_action.get(entry.action_id)
     if record is not None:
-        paths = tuple(path for path in record.published_paths if is_workspace_write(path, workspace))
-        return record.truncated or bool(paths), paths
-    if entry.tool_name in ('edit', 'write') and entry.status is ap.ActionStatus.SUCCEEDED:
-        path = entry.arguments.get('path')
-        if is_workspace_write(path, workspace):
-            return True, (path,)
-    return False, ()
+        return record.truncated or any(is_workspace_write(path, workspace) for path in record.published_paths)
+    return (entry.tool_name in ('edit', 'write') and entry.status is ap.ActionStatus.SUCCEEDED
+            and is_workspace_write(entry.arguments.get('path'), workspace))
 
 
 def _entry_failed(entry: ap.ToolRecord) -> bool:
@@ -126,13 +86,13 @@ def _is_inline_python(entry: ap.ToolRecord) -> bool:
                 and _python_source(statements[-1].source) is not None)
 
 
-def _passing_check(before_edit, after_edit) -> tuple[int, bool] | None:
+def _passing_check(before_edit, after_edit) -> int | None:
     checks = [(i, code) for i, entry in enumerate(after_edit)
               if (code := verification_entry_outcome(entry, compound=True)) is not None]
     if checks and checks[-1][1] == 0:
         i = checks[-1][0]
         if not any(_entry_failed(step) for step in after_edit[i + 1:]):
-            return i, False
+            return i
     if any(code == 0 for _, code in checks):
         return None  # Do not use the fallback to override an invalidated verification pass.
     if any(_entry_failed(step) and _is_inline_python(step) for step in before_edit):
@@ -142,28 +102,27 @@ def _passing_check(before_edit, after_edit) -> tuple[int, bool] | None:
             if _entry_failed(step):
                 break  # An earlier pass cannot survive this failure.
             if i not in failed_checks and step.status is ap.ActionStatus.SUCCEEDED and _is_inline_python(step):
-                return i, True
+                return i
     return None
 
 
 def sandbox_trial_extent(
-    progress: ap.Progress, result_facts: ap.ResultFacts, semantic_facts: ap.SemanticFacts,
+    result_facts: ap.ResultFacts, semantic_facts: ap.SemanticFacts,
     action_writes: ap.ActionWrites,
 ) -> ap.Extent:
     completed = result_facts.completed_tools
     writes_by_action = {write.action_id: write for write in action_writes.by_action}
     edits = [i for i, entry in enumerate(completed)
-             if _entry_mutated(entry, writes_by_action, semantic_facts.workspace)[0]]
+             if _entry_mutated(entry, writes_by_action, semantic_facts.workspace)]
     since_edit = completed[edits[-1] + 1:] if edits else completed
     if since_edit and should_stop_degraded(
         since_edit, semantic_facts.next_action, max_consecutive_errors=4, max_stagnant_steps=0,
     )[0]:
         return ap.Extent.STOP
 
-    if edits and (passing := _passing_check(completed[:edits[0]], since_edit)) is not None:
-        i, _ = passing
+    if edits and (i := _passing_check(completed[:edits[0]], since_edit)) is not None:
         # A clean follow-up can capture the diff; a failed one can invalidate the pass.
-        if len(since_edit) > i + 1 or _extract_git_diff(since_edit[i]):
+        if len(since_edit) > i + 1 or next(_git_diff_spans(since_edit[i], since_edit[i].output_text.splitlines()), None):
             return ap.Extent.STOP
     return ap.Extent.CONTINUE
 
@@ -174,83 +133,10 @@ def sandbox_trial_effect(effect: ap.EffectAction) -> ap.Effect:
     return check_workspace_effect(effect)
 
 
-def sandbox_trial_match(
-    candidate_results: Sequence[ap.ToolRecord],
-    history: ap.History,
-    authority_suffix: ap.AuthoritySuffix,
-    action_writes: ap.ActionWrites,
-    workspace: str,
-) -> ap.Match:
-    writes = authority_suffix.action_writes
-    if writes is not None:
-        authority_edited = record_wrote_workspace(writes, workspace)
-    else:
-        suffix_ids = {entry.action_id for entry in authority_suffix.completed_actions}
-        prefix = [entry for entry in history if entry.action_id not in suffix_ids]
-        authority_edited = any(
-            entry.source_branch_id is None and _entry_mutated(entry, {}, workspace)[0]
-            for entry in (*prefix, *authority_suffix.completed_actions)
-        )
-    if authority_edited:
-        return ap.Match.incompatible({'authority_already_edited': True})
-
+def sandbox_trial_verification(
+    candidate_results: Sequence[ap.ToolRecord], action_writes: ap.ActionWrites, workspace: str,
+) -> bool:
     writes_by_action = {write.action_id: write for write in action_writes.by_action}
-    edits = []
-    for i, entry in enumerate(candidate_results):
-        if entry.tool_name is not None:
-            mutated, paths = _entry_mutated(entry, writes_by_action, workspace)
-            if mutated:
-                edits.append((i, entry, paths))
-    if not edits:
-        return ap.Match.incompatible({'verified_pass': False})
-    after_edit = candidate_results[edits[-1][0] + 1:]
-    passing = _passing_check(candidate_results[:edits[0][0]], after_edit)
-    if passing is None:
-        return ap.Match.incompatible({'verified_pass': False})
-    i, inline = passing
-    entry = after_edit[i]
-
-    command = str(entry.arguments.get('command') or '')
-    output = strip_ansi(entry.output_text).splitlines()
-    for start, end in reversed(list(_git_diff_spans(entry, output))):
-        del output[start:end]
-
-    diff = next((diff for step in reversed(after_edit) if (diff := _extract_git_diff(step))), '')
-
-    paths, summaries = {}, []
-    workspace_prefix = normpath(workspace).rstrip('/') + '/' if workspace else ''
-    for _, edit, edited_paths in edits:
-        for path in edited_paths:
-            paths[normpath(path).removeprefix(workspace_prefix)] = None
-        summaries.append(f'{edit.tool_name}: {truncate_text(str(dict(edit.arguments)), 300)}')
-    for line in diff.splitlines():
-        if line.startswith(('+++ b/', '--- a/')) and is_workspace_write(line[6:], workspace):
-            paths[line[6:]] = None
-
-    changes = diff or '\n'.join(summaries) or 'not captured'
-    verification = command if inline else verification_tail(command) or command
-    notice = (
-        'Reference\nBackground sandbox trial (separate copy; authority workspace unchanged).\n'
-        f"Status: VERIFIED_PASS\nFiles: {truncate_text(', '.join(paths) or 'not captured', 180)}\n"
-        f"Diff:\n{truncate_text(changes, 1800)}\nVerification: {truncate_text(verification, 180)} -> exit 0\n"
-        + '\n'.join(output[-15:])[-700:]
-    )
-    result = ap.DeliveredResult(
-        f'sandbox_trial:{candidate_results[-1].action_id}', truncate_text(notice, _TRIAL_MAX_CHARS), files=(),
-    )
-    return ap.Match.incompatible({'verified_pass': True}, salvageable_results=[result])
-
-
-def sandbox_trial_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
-    dispositions = {}
-    for candidate in candidates:
-        if (candidate.match.details or {}).get('authority_already_edited'):
-            disposition = ap.Discard()
-        elif candidate.match.salvageable_results:
-            disposition = ap.Salvage(results=list(candidate.match.salvageable_results))
-        elif not candidate.is_finished:
-            disposition = ap.Yield()
-        else:
-            disposition = ap.Discard()
-        dispositions[candidate.branch_id] = disposition
-    return ap.Dispose(dispositions)
+    edits = [i for i, entry in enumerate(candidate_results)
+             if entry.tool_name is not None and _entry_mutated(entry, writes_by_action, workspace)]
+    return bool(edits) and _passing_check(candidate_results[:edits[0]], candidate_results[edits[-1] + 1:]) is not None

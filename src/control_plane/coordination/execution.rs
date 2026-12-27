@@ -1318,6 +1318,8 @@ fn queue_deliveries(
             AgentCommand::StartCandidate { .. }
                 | AgentCommand::StartBranch { .. }
                 | AgentCommand::Prompt { .. }
+                | AgentCommand::ContinueCandidate { .. }
+                | AgentCommand::DeliverResults { .. }
                 | AgentCommand::ResolvePending { .. }
                 | AgentCommand::ReleaseWriteResults { .. }
                 | AgentCommand::ActionEffectResolution { .. }

@@ -81,6 +81,7 @@ struct Table {
 type Entries = Mutex<Table>;
 
 pub struct Commands {
+    runtime: Arc<BaseRuntime>,
     directory: tempfile::TempDir,
     stopped: Arc<AtomicBool>,
     entries: Arc<Entries>,
@@ -114,13 +115,14 @@ impl Commands {
             Vec::<(UnixStream, std::thread::JoinHandle<()>)>::new(),
         ));
         let workers = connections.clone();
+        let serving_runtime = runtime.clone();
         let listener_thread = std::thread::spawn(move || {
             for connection in listener.incoming() {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
                 let Ok(connection) = connection else { break };
-                let runtime = runtime.clone();
+                let runtime = serving_runtime.clone();
                 let entries = entries.clone();
                 let stopped = stop.clone();
                 let Ok(control) = connection.try_clone() else {
@@ -146,6 +148,7 @@ impl Commands {
             }
         });
         Ok(Self {
+            runtime,
             directory,
             stopped,
             entries: active,
@@ -169,6 +172,7 @@ impl Commands {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.runtime.wake_execution_waiters();
         let _ = UnixStream::connect(self.directory.path().join("command.sock"));
         for entry in self.entries.lock().unwrap().entries.values() {
             entry.cancel.cancel();
@@ -380,6 +384,11 @@ fn serve(
                     .map(str::to_owned),
                 ..Default::default()
             };
+            // Lazy materialization may wait for a suspended parent to resume.
+            // Do not hold the command table while waiting.
+            if let Err(error) = runtime.prepare_execution(&context.environment_id, || stopped.load(Ordering::Acquire)) {
+                return reject(&mut stream, &error);
+            }
             let (entry, admission) = {
                 let mut table = entries.lock().unwrap();
                 if stopped.load(Ordering::Acquire) {
