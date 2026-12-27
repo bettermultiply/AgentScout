@@ -1612,20 +1612,56 @@ mod delivery_tests {
         let winner = candidate(&mut tree, "model");
         let branch = tree.branch_mut(&winner).unwrap();
         branch.environment_id = Some("winner-env".into());
+        branch.execution_state.turn_active = true;
         branch.yielded = true;
-        assert!(matches!(tree.make_promote_command(&winner, None, false).unwrap(), AgentCommand::Promote { replace:true, .. }));
+        tree.handle_message(AgentMessage::TurnCompleted { branch_id: winner.clone() }).unwrap();
+        let AgentCommand::Promote { replace: true, command_id, generation, .. } = tree.make_promote_command(&winner, None, false).unwrap() else {
+            panic!("expected replacement promotion");
+        };
         tree.change_status(&winner, BranchStatus::Promoting, "test acceptance").unwrap();
         tree.pending_acceptance = Some(PendingAcceptance { branch_id: winner.clone(), interrupted: false,
             stage: AcceptanceStage::Committing { outcome: Acceptance::Full, kept_source_environment:true,
                 previous_status: BranchStatus::Running, accepted:true, yielded:None, reuse:Vec::new(),
                 model_output:None, validation_id:1, yield_options:Default::default() } });
-        let commands = tree.apply_command_result(&winner, "replacement", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
+        let commands = tree.handle_message(AgentMessage::CommandResult {
+            branch_id: winner.clone(), command_id, generation, operation_id: None,
+            operation: CommandOperation::Promote, status: CommandStatus::Applied, reason: None,
+        }).unwrap();
         assert_eq!(tree.authority_branch_id.as_deref(), Some(winner.as_str()));
         assert_eq!(tree.branch(&winner).unwrap().environment_id(), Some("winner-env"));
         assert_eq!(tree.branch("authority").unwrap().environment_id(), Some("loser-env"));
         assert!(commands.iter().any(|cmd| matches!(cmd, AgentCommand::Discard { branch_id, .. } if branch_id == "authority")));
-        let cleanup = tree.apply_command_result("authority", "discard", CommandOperation::Discard, CommandStatus::Applied, None).unwrap();
-        assert!(cleanup.iter().any(|cmd| matches!(cmd, AgentCommand::Cleanup { branch_id, .. } if branch_id == "authority")));
+        assert!(tree.task_finishing());
+        assert!(tree.start_materialization().is_none(), "old Authority still needs to retire");
+        let discard = commands.iter().find(|cmd| matches!(cmd, AgentCommand::Discard { branch_id, .. } if branch_id == "authority")).unwrap();
+        let AgentCommand::Discard { command_id, generation, .. } = discard else { unreachable!() };
+        let cleanup = tree.handle_message(AgentMessage::CommandResult {
+            branch_id: "authority".into(), command_id: command_id.clone(), generation: *generation,
+            operation_id: None, operation: CommandOperation::Discard, status: CommandStatus::Applied,
+            reason: None,
+        }).unwrap();
+        let [AgentCommand::Cleanup { command_id, generation, .. }] = cleanup.as_slice() else {
+            panic!("expected retired Authority cleanup: {cleanup:?}");
+        };
+        tree.handle_message(AgentMessage::CommandResult {
+            branch_id: "authority".into(), command_id: command_id.clone(), generation: *generation,
+            operation_id: None, operation: CommandOperation::Cleanup, status: CommandStatus::Applied,
+            reason: None,
+        }).unwrap();
+        let loser = tree.branch_mut("authority").unwrap();
+        loser.execution_state.runtime = RuntimeExecutionState::Cleaned;
+        tree.refresh_cleanup("authority").unwrap();
+        let release = commands.iter().find_map(|cmd| match cmd {
+            AgentCommand::CancelAcceptance { command_id, generation, .. } => Some((command_id, generation)),
+            _ => None,
+        }).unwrap();
+        tree.handle_message(AgentMessage::CommandResult {
+            branch_id: winner.clone(), command_id: release.0.clone(), generation: *release.1,
+            operation_id: None, operation: CommandOperation::CancelAcceptance,
+            status: CommandStatus::Applied, reason: None,
+        }).unwrap();
+        assert!(tree.task_writers_drained());
+        assert_eq!(tree.start_materialization().map(|(env, _)| env).as_deref(), Some("winner-env"));
     }
 
     #[test]

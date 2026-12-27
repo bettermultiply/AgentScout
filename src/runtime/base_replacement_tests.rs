@@ -54,6 +54,18 @@ impl Backend for IsolatedFiles {
         Ok(())
     }
 
+    fn materialize(&self, context: &BackendContext, _: crate::protocol::contract::MaterializationResolution) -> Result<FilesystemResult, BackendError> {
+        let workspace = self.root.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        for file in fs::read_dir(self.root.join(&context.environment_id)).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), workspace.join(file.file_name())).unwrap();
+        }
+        let mut result = FilesystemResult::default();
+        result.confirmation.published = true;
+        Ok(result)
+    }
+
     fn state(&self, id: &str) -> Option<EnvironmentState> {
         self.states.lock().unwrap().get(id).copied()
     }
@@ -82,7 +94,9 @@ fn replacement_selects_whole_environment_and_discards_loser_files() {
     assert_eq!(run.state(&authority_id), Some(EnvironmentState::Suspended));
     run.cleanup_environment(&authority).unwrap();
     assert!(!temp.path().join(&authority_id).exists());
-    let workspace = temp.path().join(winner);
+    let result = run.materialize(&BackendContext::new(winner), crate::protocol::contract::MaterializationResolution::Check).unwrap();
+    assert!(result.confirmation.published);
+    let workspace = temp.path().join("workspace");
     assert_eq!(fs::read_to_string(workspace.join("base")).unwrap(), "fork baseline");
     assert_eq!(fs::read_to_string(workspace.join("B")).unwrap(), "verified candidate edit");
     assert!(!workspace.join("A").exists());

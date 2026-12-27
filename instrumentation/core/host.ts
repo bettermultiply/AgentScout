@@ -217,6 +217,11 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                         for (const result of results) if (result.status === 'rejected') throw result.reason;
                     } else {
                         await driver.handle(command);
+                        if (name === 'promote' && command.replace === true && command.parent_branch_id) {
+                            // The runtime has drained and frozen this retired environment.
+                            // Discard must stop the old session without sending a request to its frozen holder.
+                            ascProxy.unbind(command.parent_branch_id);
+                        }
                     }
                 } catch (error) {
                     if (name === 'start_branch' || name === 'start_candidate') ascProxy.unbind(branch);
