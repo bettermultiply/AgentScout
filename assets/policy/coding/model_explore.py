@@ -341,6 +341,7 @@ def match(
 def dispose(
     candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
     policy_state: ap.PolicyState | None = None,
+    user_task: ap.UserTask = ap.UserTask(()),
 ) -> ap.WithState[ap.Dispose]:
     updates: dict[str, Any] = {}
     policy_state = policy_state or {}
@@ -381,9 +382,11 @@ def dispose(
                 thinking=str(policy_config.get('acceptance_thinking') or 'medium'),
                 candidate_guidance=(
                     'Perform independent acceptance only. Do not edit files or add tests.\n'
-                    'First inspect the complete git diff and check every requirement and boundary condition '
-                    'from the original task description. Run read-only commands when needed and confirm the '
-                    'change is fully correct with no side effects before deciding.\n'
+                    + ('Original task:\n' + '\n\n'.join(user_task.prompts) + '\n\n' if user_task.prompts else '')
+                    + 'First inspect the complete git diff and check every requirement and boundary condition '
+                    'from the original task description. Search for other callers of the changed symbols '
+                    'and for related tests. Run read-only checks for those paths as well as the direct fix; '
+                    'do not pass a fix that misses an edge case or causes a regression in another caller.\n'
                     'Output exactly VERDICT: PASS or VERDICT: FAIL. For FAIL, output exactly three short facts:\n'
                     'CHANGE: what change was tried\nCHECK: which objective check failed\n'
                     'RULED_OUT: which direction was ruled out'

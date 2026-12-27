@@ -138,11 +138,12 @@ class ModelExploreLifecycleTest(unittest.TestCase):
                 'verified_pass': True, 'authority_model': 'strong/model'}},
             'candidate_results': [{'action_id': 'edit'}],
         })
-        out = model_explore.dispose([cand], '/workspace', {}, {})
+        task = ap.UserTask(('Keep existing fixtures working.', 'Hide only generated fixtures by default.'))
+        out = decisions.model_explore_dispose([cand], '/workspace', {}, {}, user_task=task)
         yielded = out.result.by_branch['candidate']
         self.assertEqual(yielded.thinking, 'medium')
-        for phrase in ('complete git diff', 'every requirement', 'boundary condition',
-                       'Do not edit files or add tests'):
+        for phrase in (*task.prompts, 'complete git diff', 'every requirement', 'boundary condition',
+                       'other callers', 'related tests', 'Do not edit files or add tests'):
             self.assertIn(phrase, yielded.candidate_guidance)
 
     def test_trial_requests_authority_model_for_acceptance(self):

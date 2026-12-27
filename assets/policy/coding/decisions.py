@@ -125,8 +125,9 @@ def model_explore_match(
 def model_explore_dispose(
     candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
     policy_state: ap.PolicyState | None = None,
+    user_task: ap.UserTask = ap.UserTask(()),
 ) -> ap.WithState[ap.Dispose]:
-    return model_explore.dispose(candidates, workspace, policy_config, policy_state)
+    return model_explore.dispose(candidates, workspace, policy_config, policy_state, user_task)
 
 
 def test_ahead_admit(
