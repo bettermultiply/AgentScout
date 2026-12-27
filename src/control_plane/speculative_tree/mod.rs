@@ -919,6 +919,7 @@ fn operation_name(operation: CommandOperation) -> &'static str {
         CommandOperation::Abort => "abort",
         CommandOperation::Promote => "promote",
         CommandOperation::ResolvePending => "resolve",
+        CommandOperation::DeliverResults => "deliver-results",
         CommandOperation::Discard => "discard",
         CommandOperation::Cleanup => "cleanup",
     }

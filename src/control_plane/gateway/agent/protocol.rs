@@ -30,6 +30,7 @@ pub enum CommandOperation {
     Abort,
     Promote,
     ResolvePending,
+    DeliverResults,
     Discard,
     Cleanup,
 }

@@ -1529,6 +1529,12 @@ mod delivery_tests {
     }
 
     #[test]
+    fn authority_delivery_receipt_deserializes() {
+        let operation: CommandOperation = serde_json::from_str("\"deliver_results\"").unwrap();
+        assert_eq!(serde_json::to_string(&operation).unwrap(), "\"deliver_results\"");
+    }
+
+    #[test]
     fn yield_appends_completed_authority_reads_once_without_stopping_candidate() {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.create_authority("authority", "").unwrap();
