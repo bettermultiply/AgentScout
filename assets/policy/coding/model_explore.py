@@ -216,7 +216,7 @@ def _authority_deliveries(
     entries = [
         {'action_id': entry.action_id, 'tool_name': entry.tool_name, 'arguments': dict(entry.arguments),
          'output': entry.output_text, 'content': entry.output_text}
-        for entry in reversed(authority_observations)
+        for entry in authority_observations
         if entry.source_branch_id is None and _readonly_action(entry.tool_name, entry.arguments)
     ]
     return _format_salvage(entries, config, set())
@@ -248,16 +248,28 @@ def _last_verdict(candidate_results: Sequence[ap.ToolRecord]) -> tuple[str | Non
         if entry.kind == 'model_inference':
             lines = (entry.output_text or entry.content).strip().splitlines()
             if lines:
-                return {'VERDICT: PASS': 'PASS', 'VERDICT: FAIL': 'FAIL'}.get(lines[0].strip()), entry
+                for line in reversed(lines):
+                    line = line.strip().strip('*').strip()
+                    for verdict in ('PASS', 'FAIL'):
+                        if line.startswith(f'VERDICT: {verdict}'):
+                            return verdict, entry
+                return None, entry
     return None, None
 
 
 def _failure_notice(entry: ap.ToolRecord) -> ap.DeliveredResult:
-    lines = (entry.output_text or entry.content).splitlines()
-    fields = [next((line.strip() for line in lines if line.strip().startswith(name)), f'{name} not stated')
-              for name in ('CHANGE:', 'CHECK:', 'RULED_OUT:')]
+    fields = dict.fromkeys(('CHANGE:', 'CHECK:', 'RULED_OUT:'))
+    for line in (entry.output_text or entry.content).splitlines():
+        line = line.strip()
+        if line.startswith('**'):
+            line = line[2:].removesuffix('**').strip()
+        label, colon, value = line.partition(':')
+        name = label + colon
+        if name in fields and fields[name] is None:
+            fields[name] = f'{name} {value.removeprefix("**").strip()}'.rstrip()
     return ap.DeliveredResult(
-        id=f'model_explore:{entry.action_id}', notification='\n'.join(fields), files=(),
+        id=f'model_explore:{entry.action_id}',
+        notification='\n'.join(line or f'{name} not stated' for name, line in fields.items()), files=(),
     )
 
 

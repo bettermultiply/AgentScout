@@ -58,6 +58,13 @@ class ModelExploreLifecycleTest(unittest.TestCase):
         self.assertNotIn('authority_results', match.details or {})
         self.assertTrue(action.survive_promotion)
 
+    def test_authority_deliveries_keep_latest_duplicate_in_chronological_order(self):
+        middle = tool('middle-read', 'read', {'path': 'src/middle.py'}, 'middle evidence')
+        latest = replace(AUTHORITY_READ, action_id='latest-read')
+        last = tool('last-read', 'read', {'path': 'src/last.py'}, 'last evidence')
+        results = model_explore._authority_deliveries([AUTHORITY_READ, middle, latest, last], {})
+        self.assertEqual([result.id for result in results], ['middle-read', 'latest-read', 'last-read'])
+
     def test_authority_writes_and_pending_mutations_stop_read_sync(self):
         candidate = facts()
         suffix = ap.AuthoritySuffix._from_raw({'action_writes': {'mounts': {'workspace': {
@@ -111,9 +118,18 @@ class ModelExploreLifecycleTest(unittest.TestCase):
     def test_acceptance_verdicts_promote_or_salvage(self):
         candidate = facts('acceptance', status='finished')
         failure = 'CHANGE: added a guard\nCHECK: empty input test failed\nRULED_OUT: this condition'
-        for verdict, expected in [('PASS', ap.Promote), ('FAIL\n' + failure, ap.Salvage)]:
-            with self.subTest(verdict=verdict):
-                answer = ap.ToolRecord._from_raw({'action_id': 'acceptance-model', 'kind': 'model_inference', 'content': f'VERDICT: {verdict}'})
+        cases = [
+            ('VERDICT: PASS', ap.Promote),
+            ('VERDICT: FAIL\n' + failure, ap.Salvage),
+            ('I reviewed the diff.\nVERDICT: PASS — checks passed.', ap.Promote),
+            ('I reviewed the diff.\n**VERDICT: PASS**', ap.Promote),
+            ('I reviewed the diff.\nVERDICT: PASS was tentative.\nVERDICT: FAIL\n'
+             '**CHANGE:** added a guard\n**CHECK: empty input test failed**\n**RULED_OUT:** this condition',
+             ap.Salvage),
+        ]
+        for content, expected in cases:
+            with self.subTest(content=content):
+                answer = ap.ToolRecord._from_raw({'action_id': 'acceptance-model', 'kind': 'model_inference', 'content': content})
                 action = dispose(candidate, evaluate(candidate, [EDIT, PASS, answer]))
                 self.assertIsInstance(action, expected)
                 if isinstance(action, ap.Salvage):
