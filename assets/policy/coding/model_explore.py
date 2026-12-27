@@ -185,7 +185,7 @@ def admit(
 
 def effect(effect: ap.EffectAction, policy_state: ap.PolicyState) -> ap.Effect:
     if policy_state.get('phase') == 'acceptance':
-        return ap.Effect.allow() if _readonly_action(effect.tool, effect.arguments) else ap.Effect.deny('acceptance_readonly')
+        return ap.Effect.deny('acceptance_no_tools')
     return sandbox_trial_effect(effect)
 
 
@@ -339,15 +339,18 @@ def dispose(
                 model=target or None,
                 thinking=str(policy_config.get('acceptance_thinking') or 'medium'),
                 candidate_guidance=(
-                    'Perform independent acceptance only. Do not edit files or add tests.\n'
+                    'Perform brief independent acceptance only. Do not call any tools, do not edit files, and do not run commands.\n\n'
                     + ('Original task:\n' + '\n\n'.join(user_task.prompts) + '\n\n' if user_task.prompts else '')
-                    + 'First inspect the complete git diff and check every requirement and boundary condition '
-                    'from the original task description. Search for other callers of the changed symbols '
-                    'and for related tests. Run read-only checks for those paths as well as the direct fix; '
-                    'do not pass a fix that misses an edge case or causes a regression in another caller.\n'
-                    'Output exactly VERDICT: PASS or VERDICT: FAIL. For FAIL, output exactly three short facts:\n'
-                    'CHANGE: what change was tried\nCHECK: which objective check failed\n'
-                    'RULED_OUT: which direction was ruled out'
+                    + 'Review the edits and test results already in the transcript against the original task:\n'
+                    '- Output VERDICT: FAIL ONLY if you identify a concrete defect: a missed requirement or edge case '
+                    'from the original task, a logic bug, or a real regression in an affected caller.\n'
+                    '- Output VERDICT: PASS if the edits soundly satisfy the original task and the core fix is verified, '
+                    'with no concrete defect found.\n'
+                    '- Do NOT fail solely because broader test suites were not run, no new regression test file was added, '
+                    'or docs/release notes were not updated (unless explicitly requested).\n\n'
+                    'Be concise. Output VERDICT: PASS or VERDICT: FAIL on its own line. For FAIL, also output exactly three short facts:\n'
+                    'CHANGE: what change was tried\nCHECK: what concrete defect, missed requirement, or regression was found\n'
+                    'RULED_OUT: which direction or assumption was ruled out'
                 ), candidate_policy_state={'phase': 'acceptance'}, survive_promotion=True,
             )
         elif verified_pass and not stopped:

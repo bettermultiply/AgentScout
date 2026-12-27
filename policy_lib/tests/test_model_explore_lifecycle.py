@@ -99,16 +99,18 @@ class ModelExploreLifecycleTest(unittest.TestCase):
                     self.assertEqual(action.model, 'mock/model')
                     self.assertEqual(action.thinking, 'medium')
                     self.assertEqual(action.candidate_policy_state, {'phase': 'acceptance'})
-                    for fragment in ('Preserve empty input behavior.', 'complete git diff', 'other callers', 'related tests',
-                                     'Do not edit files or add tests', 'VERDICT: PASS', 'VERDICT: FAIL'):
+                    for fragment in ('Original task:\nPreserve empty input behavior.', 'Do not call any tools',
+                                     'FAIL ONLY if you identify a concrete defect', 'a real regression in an affected caller',
+                                     'Do NOT fail solely because broader test suites were not run',
+                                     'VERDICT: PASS', 'VERDICT: FAIL', 'CHANGE:', 'CHECK:', 'RULED_OUT:'):
                         self.assertIn(fragment, action.candidate_guidance)
 
     def test_acceptance_effect_and_extent_use_own_state(self):
         state = facts('acceptance').branch.policy_state
-        effect = ap.EffectAction('tool', 'edit', {'path': 'src/main.py'})
-        self.assertEqual(decisions.model_explore_effect(effect, state), ap.Effect.deny('acceptance_readonly'))
-        read = ap.EffectAction('tool', 'bash', {'command': 'git diff'})
-        self.assertEqual(decisions.model_explore_effect(read, state), ap.Effect.allow())
+        for tool in (ap.EffectAction('tool', 'edit', {'path': 'src/main.py'}),
+                     ap.EffectAction('tool', 'bash', {'command': 'git diff'})):
+            with self.subTest(tool=tool):
+                self.assertEqual(decisions.model_explore_effect(tool, state), ap.Effect.deny('acceptance_no_tools'))
         with patch.object(model_explore, 'sandbox_trial_extent', return_value=ap.Extent.STOP) as stop:
             args = (ap.ResultFacts(EDIT, (EDIT, PASS)), ap.SemanticFacts._from_raw({'workspace': WORKSPACE}), ap.ActionWrites())
             self.assertIs(decisions.model_explore_extent(*args, state), ap.Extent.CONTINUE)

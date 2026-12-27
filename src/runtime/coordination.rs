@@ -91,10 +91,22 @@ impl Coordination {
         environments: impl IntoIterator<Item = &'a str>,
         control: Control,
     ) -> Result<ControlAdmission<'a>, &'static str> {
+        self.control_if(environments, control, || true).map(Option::unwrap)
+    }
+
+    pub(super) fn control_if<'a>(
+        &'a self,
+        environments: impl IntoIterator<Item = &'a str>,
+        control: Control,
+        ready: impl FnOnce() -> bool,
+    ) -> Result<Option<ControlAdmission<'a>>, &'static str> {
         let environments: BTreeSet<_> = environments.into_iter().collect();
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return Err("Runtime is shutting down");
+        }
+        if !ready() {
+            return Ok(None);
         }
         let wait_for_gate = |state: &State| {
             environments.iter().any(|id| {
@@ -162,7 +174,21 @@ impl Coordination {
                 environments.iter().any(|id| !state.environments[*id].actions.is_empty())
             }).unwrap());
         }
-        Ok(ControlAdmission { coordination: self, environments, control })
+        Ok(Some(ControlAdmission { coordination: self, environments, control }))
+    }
+
+    pub(super) fn wait_until(&self, id: &str, cancelled: impl Fn() -> bool, ready: impl Fn() -> bool) -> Result<(), &'static str> {
+        let state = self.drained.wait_while(self.state.lock().unwrap(), |state| {
+            !state.closed && !cancelled() && (state.environments.get(id).is_some_and(|env| {
+                env.control.is_some() || env.cancelling
+            }) || !ready())
+        }).unwrap();
+        if state.closed || cancelled() { Err("Runtime is shutting down") } else { Ok(()) }
+    }
+
+    pub(super) fn wake_waiters(&self) {
+        let _state = self.state.lock().unwrap();
+        self.drained.notify_all();
     }
 
     pub(super) fn close(&self) {
