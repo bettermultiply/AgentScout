@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
 from pathlib import Path
 import os
 import shlex
@@ -13,7 +12,7 @@ import ascout_policy as ap
 from ascout_policy.repo_profile import RepoProfile, detect_python_test_entry
 from ascout_policy.repo_test_index import RepoTestIndex
 from ascout_policy.verification_matcher import (
-    CachedRun, PytestAdapter, _join_continuations, registry_with_runner_specs,
+    CachedRun, _join_continuations, registry_with_runner_specs,
 )
 
 from ascout_policy.guards import check_workspace_effect, is_workspace_write, last_turn_authority_tools, record_wrote_workspace
@@ -29,7 +28,6 @@ from ascout_policy.verification import (
     is_verification_call,
     is_verification_entry,
     match_verification_calls,
-    tool_succeeded,
     verification_entry_outcome,
     verification_outcome,
     verification_output_covers,
@@ -37,7 +35,6 @@ from ascout_policy.verification import (
     verification_tail,
 )
 
-_PYTEST = PytestAdapter()
 _INDEX_CACHE: dict[str, RepoTestIndex] = {}
 _FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
 

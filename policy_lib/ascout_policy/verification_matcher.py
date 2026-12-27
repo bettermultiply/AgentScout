@@ -774,13 +774,6 @@ def _go_selectors(cwd, targets):
 
 
 class PylintAdapter:
-    def claims(self, command, workspace):
-        shell = _shell(_join_continuations(command), workspace)
-        return bool(shell and self._parse(shell))
-
-    def overlaps(self, source, command, workspace):
-        return _runner_overlap(self._parse, source, command, workspace)
-
     """Partition text diagnostics for file-local Pylint configurations.
 
     With the default evaluation and --fail-under=10 (the default), diagnostic
@@ -789,6 +782,14 @@ class PylintAdapter:
     use default discovery settings and disable checkers whose behavior depends
     on the partition, such as duplicate-code.
     """
+
+    def claims(self, command, workspace):
+        shell = _shell(_join_continuations(command), workspace)
+        return bool(shell and self._parse(shell))
+
+    def overlaps(self, source, command, workspace):
+        return _runner_overlap(self._parse, source, command, workspace)
+
     def prepare(self, command, workspace):
         return None
 

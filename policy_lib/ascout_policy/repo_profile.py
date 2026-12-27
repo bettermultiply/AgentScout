@@ -12,10 +12,10 @@ import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Mapping
 
 from .repo_test_index import RepoTestIndex
-from .runner_probe import copy_checkout, run_probe, verify_runner_spec
+from .runner_probe import verify_runner_spec
 from .verification_matcher import RunnerSpec, runner_spec_template
 
 
@@ -295,13 +295,3 @@ class RepoProfile:
         except (OSError, TypeError, ValueError, AttributeError, RuntimeError):
             pass
         return []
-
-    @property
-    def uncovered(self) -> tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]:
-        return tuple((tuple(row['argv']), tuple(row['flags'])) for row in self._uncovered)
-
-    def record_uncovered(self, argv: Sequence[str], *, flags: Sequence[str] = ()) -> None:
-        record = {'argv': list(argv), 'flags': sorted(set(flags))}
-        if record not in self._uncovered:
-            self._uncovered.append(record)
-            self._save()
