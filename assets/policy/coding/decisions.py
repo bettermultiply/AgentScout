@@ -132,7 +132,7 @@ def test_ahead_admit(
 
 def test_ahead_predict(
     history: ap.History, action_writes: ap.ActionWrites, workspace: str, policy_state: ap.PolicyState,
-) -> ap.WithState[ap.PredictBatch]:
+) -> ap.WithState[ap.PredictBatch | ap.Abstain]:
     return test_ahead.predict(history, action_writes, workspace, policy_state)
 
 
@@ -174,8 +174,8 @@ def test_ahead_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     return test_ahead.dispose(candidates)
 
 
-def verification_admit(op: ap.AdmitOp) -> bool | dict[str, Any]:
-    return verification.admit(op)
+def verification_admit(op: ap.AdmitOp, workspace: str = '') -> bool | dict[str, Any]:
+    return verification.admit(op, workspace)
 
 
 def verification_predict(

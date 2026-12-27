@@ -491,6 +491,10 @@ impl SpeculativeTree {
             .then(|| fact.task_end_summary(branch.active_actions.get(&action_id)));
         branch.action_facts.insert(action_id.clone(), fact);
         let active = branch.active_actions.contains_key(&action_id);
+        if active && action_kind == ActionKind::ToolExecution {
+            self.invalidate_session_tool_cache(&branch_id, &action_id);
+            self.update_session_tool_cache(&branch_id, &action_id);
+        }
         let arbitration_waiting = evidence.as_ref().and_then(|value| value["arbitration_waiting"].as_bool()) == Some(true);
         if let Some(summary) = authority_summary {
             let trace = self.task_end_trace.as_mut().unwrap();
@@ -517,7 +521,8 @@ impl SpeculativeTree {
                         .and_then(Value::as_array).cloned().unwrap_or_default();
                     self.pending_tool_reuse = Some(PendingToolReuse {
                         parent_branch_id: branch_id.clone(), model_action_id: action_id.clone(), tool_calls,
-                        claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(), release_needed: true,
+                        claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
+                        session_matched: false, release_needed: true,
                     });
                 }
                 self.handle_model_outcome(
@@ -1004,6 +1009,7 @@ impl SpeculativeTree {
                 self.pending_acceptance = Some(PendingAcceptance {
                     branch_id: branch.into(),
                     interrupted: false,
+                    reuse_source_branches: BTreeSet::new(),
                     stage: AcceptanceStage::ResumingTarget { parent_branch_id: authority_branch_id },
                 });
             } else {
@@ -1125,8 +1131,15 @@ impl SpeculativeTree {
                     pending.claimed_targets.extend(reuse.iter().filter(|mapping| mapping.model_action_id.as_deref() == Some(&pending.model_action_id))
                         .map(|mapping| mapping.target_action_id.clone()));
                 }
+                // Pi has copied the results into the Authority cache before acknowledging Promote.
+                for (source, action) in reuse.iter().flat_map(|mapping| mapping.source_ids(branch_id)) {
+                    if source != branch_id || yielded.is_some() {
+                        if let Some(source) = self.branches.get_mut(source) {
+                            source.reused_source_actions.insert(action.to_owned());
+                        }
+                    }
+                }
                 if let Some(delivered) = yielded {
-                    self.branch_mut(branch_id)?.reused_source_actions.extend(reuse.into_iter().map(|mapping| mapping.source_action_id));
                     self.change_status(branch_id, previous_status, "Candidate continues after Yield")?;
                     let chance_id = self.branch(branch_id)?.chance_id.clone().unwrap();
                     let mut actions = ControlActions::default();
@@ -1572,6 +1585,280 @@ mod delivery_tests {
         assert_eq!(record["validation_id"], 17);
     }
 
+    fn reuse_tree() -> (SpeculativeTree, String, String) {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        let selected = candidate(&mut tree, "old-model");
+        let donor = candidate(&mut tree, "older-model");
+        for (branch, actions) in [(&selected, &["a", "b"][..]), (&donor, &["a"][..])] {
+            let record = tree.branch_mut(branch).unwrap();
+            record.status = BranchStatus::Finished;
+            record.execution_state.agent = AgentExecutionState::Stopped;
+            record.yielded = true;
+            for &id in actions {
+                record.action_facts.insert(id.into(), ActionFinishedFact {
+                    action_id: id.into(), action_kind: ActionKind::ToolExecution,
+                    status: ActionStatus::Succeeded, timestamp_ms: 1, started_at_ms: None,
+                    result: Some(json!({"tool_name":"bash"})), evidence: None, tool_calls: None,
+                });
+            }
+        }
+        tree.pending_tool_reuse = Some(PendingToolReuse {
+            parent_branch_id: "authority".into(), model_action_id: "current".into(),
+            tool_calls: vec![json!({"id":"target", "name":"bash"})],
+            claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
+            session_matched: false, release_needed: false,
+        });
+        (tree, selected, donor)
+    }
+
+    #[test]
+    fn validates_legacy_local_and_cross_branch_reuse() {
+        let (mut tree, selected, donor) = reuse_tree();
+        let legacy = json!({"sources":[{"action_id":"a"}], "target_action_id":"target"});
+        let local = json!({"sources":[{"action_id":"a"},{"action_id":"b"}], "target_action_id":"target"});
+        let cross = json!({"sources":[{"action_id":"a"},{"branch_id":donor,"action_id":"a"}], "target_action_id":"target"});
+        let valid = |tree: &SpeculativeTree, raw: Value| {
+            let reuse = serde_json::from_value(raw).unwrap();
+            tree.valid_tool_reuse(tree.branch(&selected).unwrap(), &[reuse])
+        };
+        assert!(valid(&tree, legacy));
+        assert!(valid(&tree, local));
+        assert!(valid(&tree, cross.clone()));
+        assert_eq!(tree.sibling_tool_sources(tree.branch(&selected).unwrap()).next().unwrap().0, donor);
+        for sources in [json!([]), json!([{"action_id":"missing"}]),
+            json!([{"action_id":"a"},{"branch_id":selected,"action_id":"a"}]),
+            json!([{"branch_id":"other","action_id":"a"}])]
+        {
+            assert!(!valid(&tree, json!({"sources": sources, "target_action_id":"target"})));
+        }
+        let reuse: ToolReuse = serde_json::from_value(cross.clone()).unwrap();
+        assert!(!tree.valid_tool_reuse(tree.branch(&selected).unwrap(), &[reuse.clone(), reuse]));
+        tree.branch_mut(&donor).unwrap().action_facts.get_mut("a").unwrap().result = None;
+        assert!(!valid(&tree, cross));
+    }
+
+    #[test]
+    fn donor_cleanup_waits_for_authority_cache_handoff() {
+        let (mut tree, selected, donor) = reuse_tree();
+        let reuse: ToolReuse = serde_json::from_value(json!({
+            "sources":[{"branch_id":donor,"action_id":"a"}],
+            "model_action_id":"current", "target_action_id":"target"
+        })).unwrap();
+        tree.pending_acceptance = Some(PendingAcceptance {
+            branch_id: selected.clone(), interrupted: false, reuse_source_branches: BTreeSet::from([donor.clone()]),
+            stage: AcceptanceStage::Committing {
+                outcome: Acceptance::PartResults { results: vec![] }, kept_source_environment: false,
+                previous_status: BranchStatus::Finished, accepted: false, yielded: None, reuse: vec![reuse.clone()],
+                model_output: None, validation_id: 19,
+            },
+        });
+        let commands = tree.discard_candidate(&donor, DiscardedReason::NotSelected, "donor discarded").unwrap();
+        assert!(commands.is_empty());
+        assert!(tree.valid_tool_reuse(tree.branch(&selected).unwrap(), &[reuse]));
+        let caps = crate::protocol::contract::RuntimeCapabilities::default();
+        assert!(!tree.progress(&caps).unwrap().commands.iter().any(|cmd| cmd.branch_id() == donor));
+        tree.apply_command_result(&selected, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
+        assert!(tree.branch(&donor).unwrap().reused_source_actions.contains("a"));
+        assert!(tree.progress(&caps).unwrap().commands.iter().any(|cmd| matches!(cmd, AgentCommand::Cleanup { branch_id, .. } if branch_id == &donor)));
+    }
+
+    #[test]
+    fn no_live_candidate_releases_arbitration_immediately() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.pending_tool_reuse = Some(PendingToolReuse {
+            parent_branch_id: "authority".into(), model_action_id: "model".into(),
+            tool_calls: vec![json!({"id":"target","name":"bash"})],
+            claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
+            session_matched: false, release_needed: true,
+        });
+        let mut actions = ControlActions::default();
+        tree.flush_tool_reuse(&mut actions).unwrap();
+        assert!(actions.commands.iter().any(|command| matches!(command,
+            AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
+            if branch_id == "authority" && operation_id == "model" && outcome["phase"] == "continue")));
+    }
+
+    #[test]
+    fn session_cache_matches_after_source_release_and_releases_on_miss() {
+        let (mut tree, selected, donor) = reuse_tree();
+        tree.session_tool_reuse_enabled = true;
+        tree.discard_candidate(&donor, DiscardedReason::NotSelected, "old turn").unwrap();
+        tree.apply_cleanup(&donor).unwrap();
+        tree.discard_candidate(&selected, DiscardedReason::NotSelected, "old turn").unwrap();
+        tree.apply_cleanup(&selected).unwrap();
+        assert!(tree.pending_candidates().is_empty());
+        let other = candidate(&mut tree, "unrelated-model");
+        let branch = tree.branch_mut(&other).unwrap();
+        branch.rule_name = Some("sandbox_trial".into());
+        branch.status = BranchStatus::Finished;
+        branch.yielded = true;
+        assert!(tree.pending_candidates().contains(&other));
+        tree.session_reusable_tools.push_back(SessionReusableTool {
+            branch_id: donor.clone(), action_id: "a".into(), tool_name: "bash".into(),
+            arguments: json!({"command":"pytest"}), exit_code: Some(0), is_error: false,
+            output_text: "ok".into(), truncated: false,
+            action_reads: json!({"paths":["/work/a"],"truncated":true}),
+            read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(), reads_incomplete: true,
+        });
+        let pending = tree.pending_tool_reuse.as_mut().unwrap();
+        pending.release_needed = true;
+        for hit in [true, false] {
+            let mut tree = tree.clone();
+            let mut actions = ControlActions::default();
+            tree.flush_tool_reuse(&mut actions).unwrap();
+            let [(work, ControlOperation::SessionToolMatch(_, _))] = actions.operations.as_slice() else { panic!("expected session match") };
+            assert!(actions.commands.is_empty());
+            let mut repeated = ControlActions::default();
+            tree.flush_tool_reuse(&mut repeated).unwrap();
+            assert!(repeated.operations.is_empty() && repeated.commands.is_empty());
+            let mappings = if hit { json!([{"sources":[{"branch_id":donor,"action_id":"a"}], "target_action_id":"target"}]) } else { json!([]) };
+            let outcome = serde_json::from_value(json!({"verdict":"incompatible", "reusable_tools":mappings})).unwrap();
+            let actions = tree.complete_work(*work, Ok(ControlResult::Match(outcome))).unwrap();
+            assert!(tree.pending_tool_reuse.is_none());
+            assert!(actions.commands.iter().any(|command| matches!(command,
+                AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
+                if branch_id == "authority" && operation_id == "current" && outcome["phase"] == "continue"
+                    && outcome["reuse_tool_result"].as_array().map_or(0, Vec::len) == usize::from(hit))));
+            assert!(actions.operations.iter().all(|(_, work)| !matches!(work, ControlOperation::SessionToolMatch(..))));
+        }
+    }
+
+    #[test]
+    fn session_cache_admits_scratch_writes_but_rejects_and_invalidates_workspace_writes() {
+        use crate::control_plane::policy::PolicyMetric;
+        let root = "/var/tmp/ascout-live/work/output";
+        let workspace = format!("{root}/workspace");
+        let read = format!("{workspace}/test_app.py");
+        let mut tree = SpeculativeTree::with_workspace_path("agent", format!("{root}/run"), &workspace).unwrap();
+        tree.isolated_mounts = vec![MountSpec { target: workspace.clone(), publish: true }];
+        tree.metrics.extend([PolicyMetric::ActionReads, PolicyMetric::ActionWrites]);
+        tree.create_authority("authority", "").unwrap();
+        let parent = candidate(&mut tree, "old-model");
+        let inner = tree.admit_chance(&parent, "nested-model", "model", None, json!({}), None, Some(110)).unwrap();
+        let AgentCommand::StartCandidate { branch_id: donor, .. } = tree.create_candidate(&inner, None, &json!({"kind":"model_output"})).unwrap() else { unreachable!() };
+        let scratch_write = "/var/tmp/ascout-live/work/home/.cache/pylint/check.stats".to_owned();
+        let benchmarks = format!("{workspace}/.benchmarks");
+        let git_index = format!("{workspace}/.git/index");
+        for (branch, id, at, writes, truncated, retained) in [
+            ("authority", "pre-fork-edit", 20, vec![read.as_str()], false, vec![]),
+            (donor.as_str(), "test", 120, vec![scratch_write.as_str(), &benchmarks, &git_index], false, vec!["test"]),
+            ("authority", "disjoint", 140, vec!["/tmp/other", &format!("{workspace}/unrelated.py")], false, vec!["test"]),
+            ("authority", "state", 160, vec![&format!("{root}/run/state.json")], false, vec!["test", "state"]),
+            ("authority", "overlap", 180, vec![scratch_write.as_str(), read.as_str()], false, vec![]),
+            ("authority", "unknown", 200, vec![scratch_write.as_str()], true, vec![]),
+        ] {
+            let task_id = tree.execution_id.clone();
+            tree.handle_message(AgentMessage::ActionStarted {
+                task_id: task_id.clone(), branch_id: branch.into(), action_id: id.into(),
+                action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}),
+                parent_action_id: None, checkpoint: None, timestamp_ms: at - 5,
+            }).unwrap();
+            tree.handle_message(AgentMessage::ActionFinished {
+                task_id, branch_id: branch.into(), action_id: id.into(),
+                action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+                result: json!({"tool_name":"bash", "arguments":{"command":"python -m pytest"}, "exit_code":0}),
+                timestamp_ms: at, evidence: Some(json!({
+                    "action_reads":{"paths":[read], "truncated":false},
+                    "action_writes":{"paths":writes, "truncated":truncated},
+                })),
+            }).unwrap();
+            assert_eq!(tree.session_reusable_tools.iter().map(|tool| tool.action_id.as_str()).collect::<Vec<_>>(), retained, "{id}");
+        }
+    }
+
+    #[test]
+    fn session_cache_ignores_verification_artifact_writes() {
+        use crate::control_plane::policy::PolicyMetric;
+        let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
+        tree.metrics.extend([PolicyMetric::ActionReads, PolicyMetric::ActionWrites]);
+        tree.create_authority("authority", "").unwrap();
+        let artifacts = ["/work/.pytest_cache/v/cache/nodeids", "/work/.benchmarks/", "/work/.git/index", "/work/tests/a.pyc", "/work/.git/index/subpath"];
+        let full_reads = json!({"paths":["/work/tests/test_app.py", "/work/.git/index"], "truncated":false});
+        let capped_reads = json!({"paths":["/work/tests/test_app.py"], "truncated":true});
+        for (id, writes, reads, expected) in [
+            ("first", artifacts.as_slice(), full_reads, vec!["first"]),
+            ("second", artifacts.as_slice(), capped_reads, vec!["first", "second"]),
+            ("missing", artifacts.as_slice(), Value::Null, vec!["first", "second", "missing"]),
+            ("unrelated-edit", ["/work/unrelated.py"].as_slice(), Value::Null, vec!["first"]),
+            ("edit", ["/work/tests/test_app.py"].as_slice(), Value::Null, vec![]),
+        ] {
+            tree.handle_message(AgentMessage::ActionStarted {
+                task_id: String::new(), branch_id: "authority".into(), action_id: id.into(),
+                action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}),
+                parent_action_id: None, checkpoint: None, timestamp_ms: 10,
+            }).unwrap();
+            tree.handle_message(AgentMessage::ActionFinished {
+                task_id: String::new(), branch_id: "authority".into(), action_id: id.into(),
+                action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+                result: json!({"tool_name":"bash", "arguments":{"command":"python -m pytest"}}),
+                timestamp_ms: 20, evidence: Some(json!({
+                    "action_reads":reads,
+                    "reused_tool_result":id == "edit",
+                    "action_writes":{"paths":writes, "truncated":false},
+                })),
+            }).unwrap();
+            assert_eq!(tree.session_reusable_tools.iter().map(|tool| tool.action_id.as_str()).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn session_cache_preserves_proven_unchanged_workspace_only() {
+        for (flag, retained) in [(Some(json!(true)), true), (Some(json!(false)), false),
+                                  (Some(json!("true")), false), (None, false)] {
+            let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
+            tree.create_authority("authority", "").unwrap();
+            tree.session_reusable_tools.push_back(SessionReusableTool {
+                branch_id: "old".into(), action_id: "test".into(), tool_name: "bash".into(),
+                arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: String::new(),
+                truncated: false, action_reads: Value::Null, read_paths: BTreeSet::from(["/work/a".into()]),
+                read_dirs: BTreeSet::new(), reads_incomplete: false,
+            });
+            let mut evidence = json!({"action_writes":{"paths":["/work/a"],"truncated":true}});
+            if let Some(flag) = flag { evidence["workspace_unchanged"] = flag; }
+            tree.branch_mut("authority").unwrap().action_facts.insert("stash".into(), ActionFinishedFact {
+                action_id: "stash".into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+                timestamp_ms: 20, started_at_ms: None, result: None, tool_calls: None, evidence: Some(evidence),
+            });
+            tree.invalidate_session_tool_cache("authority", "stash");
+            assert_eq!(!tree.session_reusable_tools.is_empty(), retained);
+        }
+    }
+
+    #[test]
+    fn session_cache_evicts_intersecting_writes_but_keeps_disjoint_writes() {
+        let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
+        tree.session_reusable_tools.push_back(SessionReusableTool {
+            branch_id: "old".into(), action_id: "a".into(), tool_name: "bash".into(),
+            arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: "".into(),
+            truncated: false, action_reads: json!({}),
+            read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(), reads_incomplete: false,
+        });
+        tree.create_authority("authority", "").unwrap();
+        let metadata = candidate(&mut tree, "metadata-model");
+        let disjoint = candidate(&mut tree, "disjoint-model");
+        let overlap = candidate(&mut tree, "overlap-model");
+        let mut incomplete = tree.session_reusable_tools[0].clone();
+        incomplete.action_id = "pytest".into();
+        incomplete.reads_incomplete = true;
+        tree.session_reusable_tools.push_back(incomplete);
+        for (donor, path, retained) in [
+            (metadata, "/work/.benchmarks/", vec!["a", "pytest"]),
+            (disjoint, "/work/b", vec!["a"]),
+            (overlap, "/work/a", vec![]),
+        ] {
+            tree.branch_mut(&donor).unwrap().action_facts.insert(path.into(), ActionFinishedFact {
+                action_id: path.into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+                timestamp_ms: 20, started_at_ms: None, result: None, tool_calls: None,
+                evidence: Some(json!({"action_writes":{"paths":[path],"truncated":false}})),
+            });
+            tree.change_authority(&donor).unwrap();
+            assert_eq!(tree.session_reusable_tools.iter().map(|tool| tool.action_id.as_str()).collect::<Vec<_>>(), retained);
+        }
+    }
+
     #[test]
     fn mixed_salvage_records_model_command_after_agent_promote() {
         let mut tree = SpeculativeTree::new("agent".into());
@@ -1579,7 +1866,7 @@ mod delivery_tests {
         tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
         let source = candidate(&mut tree, "held-model-action");
         let output = json!({"kind":"text", "text":"answer"});
-        tree.pending_acceptance = Some(PendingAcceptance { branch_id: source.clone(), interrupted: false,
+        tree.pending_acceptance = Some(PendingAcceptance { branch_id: source.clone(), interrupted: false, reuse_source_branches: BTreeSet::new(),
             stage: AcceptanceStage::Committing {
                 outcome: Acceptance::PartResults { results: vec!["file-action".into()] }, kept_source_environment: false,
                 previous_status: BranchStatus::Finished, accepted: true, yielded: None, reuse: vec![],

@@ -21,9 +21,16 @@ from corpus import HERE, ROOT, dump, intent, jsonl, load, settled_metrics
 
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
 OFFLINE = ROOT/'src/control_plane/policy/offline.py'
-
-
 METRICS = ('matched', 'covers_stmt', 'safe_handoff')
+
+
+def reuse_pair(row):
+    if not isinstance(row, dict):
+        return None
+    sources = row.get('sources') or []
+    source = sources[0].get('action_id') if sources and isinstance(sources[0], dict) else row.get('source_action_id')
+    target = row.get('target_action_id')
+    return (source, target) if source and target else None
 
 
 def collect(run, p, ap):
@@ -49,7 +56,9 @@ def collect(run, p, ap):
                         removed[row['branch_id']].append((r['at_ms'], result.get('id'), result.get('notification'), False))
                     for reuse in data.get('reuse', []) or []:
                         if isinstance(reuse, dict):
-                            removed[row['branch_id']].append((r['at_ms'], reuse.get('source_action_id'), None, True))
+                            pair = reuse_pair(reuse)
+                            if pair:
+                                removed[row['branch_id']].append((r['at_ms'], pair[0], None, True))
     starts, forks = {}, {}
     tools, rounds, writes, transitions, all_tools = defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list), {}
     workspace = None

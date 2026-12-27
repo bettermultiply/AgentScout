@@ -138,7 +138,7 @@ class BaselineVerificationTest(unittest.TestCase):
         self.assertFalse(decisions.baseline_admit(*self.inputs(older_unchecked, equivalent, state=first)))
         second = decisions.baseline_predict(*self.inputs(bash('pytest tests/b.py', 1), state=first)).patch
         self.assertEqual(len(second['baseline_checked_keys']), 2)
-        self.assertFalse(decisions.baseline_admit(*self.inputs(bash('pytest tests/c.py', 1), state=second)))
+        self.assertTrue(decisions.baseline_admit(*self.inputs(bash('pytest tests/c.py', 1), state=second)))
         new_prompt = self.inputs(equivalent, state=second, prompts=2)
         self.assertTrue(decisions.baseline_admit(*new_prompt))
         self.assertEqual(decisions.baseline_predict(*new_prompt).patch, {**first, 'baseline_checked_prompt_count': 2})

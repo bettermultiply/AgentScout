@@ -111,9 +111,10 @@ function appendNotification(branch: LiveBranch, notification: unknown) {
 }
 
 function reusedToolResult(sourceBranch: LiveBranch, parentBranch: LiveBranch, mapping: ToolReuseMapping): ToolExecutionResult {
-    const { source_action_id, target_action_id, model_action_id } = mapping;
+    const source = mapping.sources[0]?.action_id;
+    const { target_action_id, model_action_id } = mapping;
     const source = sourceBranch.handle.agent.session.snapshotEvents().findLast(
-        (event): event is ToolResult => event.type === 'tool/result' && event.data.message.source.callId === source_action_id);
+        (event): event is ToolResult => event.type === 'tool/result' && event.data.message.source.callId === source);
     const lastAssistant = parentBranch.handle.agent.session.snapshotEvents().findLast(
         (event): event is AssistantEvent => event.type === 'assistant/message');
     const target = lastAssistant && toolCalls(lastAssistant.data.message.content).find(call => call.id === target_action_id);
@@ -154,7 +155,7 @@ function appendPartialResults(parent: LiveBranch, command?: Command, source?: Li
     const queue = partialDeliveries.get(parent.id) ?? [];
     if (command && source) {
         const mappings = (command.reuse_tool_result as ToolReuseMapping[] | undefined) ?? [];
-        const reused = new Set(mappings.map(mapping => mapping.source_action_id));
+        const reused = new Set(mappings.map(mapping => mapping.sources[0]?.action_id));
         const items = (command.results as { id: string; notification?: unknown }[] | undefined) ?? [];
         for (const item of items) {
             if (!reused.has(item.id)) {
@@ -600,8 +601,8 @@ const driver: ProductDriver = {
                     const reused = mappings.map(mapping => [
                         `${parent.id}:${mapping.target_action_id}`,
                         { source: reusedToolResult(branch, parent, mapping), remainder: mapping.arguments ? mapping : undefined,
-                            pipeInput: mapping.output_position === 'pipe' ? branch.checkpoints.get(mapping.source_action_id)?.pipeInput : undefined,
-                            origin: { command_id: command.command_id, source_branch_id: id, source_action_id: mapping.source_action_id } },
+                            pipeInput: mapping.output_position === 'pipe' ? branch.checkpoints.get(mapping.sources[0]?.action_id)?.pipeInput : undefined,
+                            origin: { command_id: command.command_id, source_branch_id: id, sources: mapping.sources } },
                     ] as const);
                     for (const [key, entry] of reused) boundaries.reusedToolResults.set(key, entry);
                     appendPartialResults(parent, command, branch);

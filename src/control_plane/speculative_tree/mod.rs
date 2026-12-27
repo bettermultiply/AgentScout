@@ -34,7 +34,7 @@ use crate::control_plane::policy::{Launch, LaunchMode};
 use acceptance::{AcceptanceStage, PendingAcceptance};
 pub use acceptance::{
     AcceptanceKind, AcceptanceRequest, BranchDispositionOutcome, DispositionIntent, MatchOutcome,
-    NotifiedResult, PartialDisposition, PostPromoteFollowup, ToolReuse, ValidationOutcome,
+    NotifiedResult, OutputPosition, PartialDisposition, PostPromoteFollowup, ToolReuse, ToolReuseSource, ValidationOutcome,
     ValidationVerdict,
 };
 
@@ -181,7 +181,34 @@ pub(super) struct PendingDeferredFork {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct PendingToolReuse {
+pub(crate) struct SessionReusableTool {
+    pub branch_id: String,
+    pub action_id: String,
+    pub tool_name: String,
+    pub arguments: Value,
+    pub exit_code: Option<i64>,
+    pub is_error: bool,
+    pub output_text: String,
+    pub truncated: bool,
+    pub action_reads: Value,
+    #[serde(skip)]
+    pub read_paths: BTreeSet<String>,
+    #[serde(skip)]
+    pub read_dirs: BTreeSet<String>,
+    #[serde(skip)]
+    pub reads_incomplete: bool,
+}
+
+impl SessionReusableTool {
+    fn conflicts_with(&self, writes: &BTreeSet<String>, truncated: bool) -> bool {
+        truncated || (!writes.is_empty() && self.reads_incomplete)
+            || conflict::paths_overlap(&self.read_paths, writes)
+            || conflict::dir_listings_overlap(&self.read_dirs, writes)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PendingToolReuse {
     pub parent_branch_id: String,
     pub model_action_id: String,
     pub tool_calls: Vec<Value>,
@@ -189,6 +216,8 @@ struct PendingToolReuse {
     pub claimed_targets: BTreeSet<String>,
     #[serde(default)]
     pub evaluated_candidates: BTreeSet<String>,
+    #[serde(default)]
+    pub session_matched: bool,
     #[serde(default)]
     pub release_needed: bool,
 }
@@ -675,6 +704,8 @@ pub struct SpeculativeTree {
     #[serde(skip)]
     pub(crate) ignore_globs: Vec<String>,
     #[serde(default)]
+    pub(crate) session_tool_reuse_enabled: bool,
+    #[serde(default)]
     execution_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_id: Option<String>,
@@ -715,7 +746,9 @@ pub struct SpeculativeTree {
     #[serde(default)]
     pending_model_admission: Option<(String, String, BeforeActionRequest)>,
     #[serde(default)]
-    pending_tool_reuse: Option<PendingToolReuse>,
+    pub(crate) pending_tool_reuse: Option<PendingToolReuse>,
+    #[serde(skip)]
+    pub(crate) session_reusable_tools: VecDeque<SessionReusableTool>,
     #[serde(default)]
     capability_revision: u64,
     #[serde(default)]
@@ -774,6 +807,7 @@ impl SpeculativeTree {
             task_end_trace: None,
             metrics: Vec::new(),
             ignore_globs: Vec::new(),
+            session_tool_reuse_enabled: false,
             execution_id: String::new(),
             run_id: None,
             history_root_branch_id: None,
@@ -795,6 +829,7 @@ impl SpeculativeTree {
             retained_source_environments: BTreeSet::new(),
             pending_model_admission: None,
             pending_tool_reuse: None,
+            session_reusable_tools: VecDeque::new(),
             capability_revision: 0,
             authority_version: 0,
             candidate_version: 0,

@@ -63,7 +63,7 @@ Policy Decision 是策略针对投机执行作出的九类可替换选择，定�
 3. **阶段三（控制面物理安全机械裁剪）**：按固定优先级（`Promote` > `Salvage(model_output)` > 带文件写或工具复用的 `Salvage`/`Yield` > 纯通知 `Salvage`/`Yield` > `Wait` > `Discard`，同级按规则声明序与分支代次决胜）兜底物理一致性：
    - **Single-Winner**：存在 `Promote` 赢家时，其余候选的 `Promote`/`Wait`/`model_output`/文件写/工具复用全部裁剪，仅保留与赢家写集无 WAW/RAW 冲突的显式 `files: []` 纯通知（于 `Promote` 生效后投递给新权威）。
    - **Single-Writer 与 WAW/RAW 剥离**：无 `Promote` 时至多一个分支写回文件，其余分支与该写集发生路径或目录列举 WAW/RAW 冲突的动作被精确剥离，无冲突纯通知保留。
-   - **`target_action_id` 唯一性**：同一父分支目标工具调用至多被一个源动作认领复用。
+   - **`target_action_id` 唯一性**：同一父分支目标工具调用至多接受一条复用映射；映射可引用一个或多个已完成的工具结果。
 
 五类处置意图：
 - **`Promote`**：全量合入增量环境并接管后续执行（可选附非空白 `notification`）；
@@ -76,6 +76,10 @@ Policy Decision 是策略针对投机执行作出的九类可替换选择，定�
 
 - **`select`（顶层必选）**：声明式配置（`max_active_candidates` + `shallowest_first | fifo`）由控制面直接计算名额（`active_candidate_count` 仅统计仍在执行/未停止的候选，已停止等待复用的候选不占名额），自定义函数返回有序无重 Chance 子集；Coordinator 仅复核硬约束，不篡改策略排序。
 - **`rebalance`（`false` 或自定义函数）**：对运行/暂停候选发出 `pause`、`resume` 或 `preempt`；`preempt` 立即暂停分支并释放并发名额供 `select` 使用，待父分支静止于动作边界时统一经 `match -> dispose`（`is_finished = true`）完成残余价值回收或丢弃。
+
+### 测试结果复用的信任边界
+
+`test_ahead` 优先使用内置适配器。未知运行器可以由调用方显式安装声明式适配器；模型只提供数据，不提供执行代码，也不参与日常匹配。安装要求可信探针在临时仓库副本中实际验证完整复用、只补跑缺失测试、拒绝不安全命令。副本用于避免误写真实工作区，不是执行不可信脚本的安全沙箱。通过验证的规格只在对应工作区和未变更的入口脚本上启用，并继续受原有工具结果复用的工作区及新鲜度检查约束。
 
 ## 3. 嵌套 `AssumptionSet` 与机制边界不变量
 

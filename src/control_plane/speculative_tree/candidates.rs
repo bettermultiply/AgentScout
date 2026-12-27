@@ -1,6 +1,38 @@
 
 use super::*;
 use serde_json::json;
+// The session cache tracks only workspace changes. Mount attribution is stricter:
+// an unmounted write can make that summary incomplete even with complete raw evidence.
+fn workspace_writes(workspace: &std::path::Path, fact: &ActionFinishedFact, ignore_globs: &[String]) -> (BTreeSet<String>, bool) {
+    let Some(writes) = fact.evidence.as_ref().and_then(|ev| ev.get("action_writes")) else {
+        // A pure replay executes nothing. A reused result with a shell remainder
+        // can still carry real writes, so always prefer the recorded write set.
+        let replayed = fact.evidence.as_ref().is_some_and(|ev| ev["reused_tool_result"] == true);
+        return (BTreeSet::new(), !replayed);
+    };
+    let Some(entries) = writes["paths"].as_array() else { return (BTreeSet::new(), true) };
+    let mut truncated = writes["truncated"].as_bool() != Some(false);
+    let paths = entries.iter().filter_map(|entry| {
+        let Some(path) = entry.as_str().filter(|path| metrics::valid_path(path, true)) else {
+            truncated = true;
+            return None;
+        };
+        let absolute = std::path::Path::new(path);
+        let Ok(relative) = absolute.strip_prefix(workspace) else {
+            // A folded directory prefix can hide writes inside the workspace.
+            truncated |= !workspace.is_absolute() || (path.ends_with('/') && workspace.starts_with(absolute));
+            return None;
+        };
+        let artifact = relative.starts_with(".git/index") || crate::control_plane::policy::path_matches_any_glob(path, ignore_globs) || relative.iter().any(|part| {
+            std::path::Path::new(part).extension().is_some_and(|ext| ext == "pyc")
+                || part.to_str().is_some_and(|part| matches!(part,
+                    ".pytest_cache" | "__pycache__" | ".benchmarks" | ".mypy_cache" | ".ruff_cache" | ".coverage" | ".pyc"))
+        });
+        (!artifact).then(|| path.to_owned())
+    }).collect();
+    (paths, truncated)
+}
+
 impl SpeculativeTree {
     #[cfg(test)]
     pub(crate) fn start_candidate(
@@ -408,7 +440,8 @@ impl SpeculativeTree {
             && !pending.evaluated_candidates.contains(&candidate.branch_id)
             && self.tool_reuse_boundary(candidate).is_some()
             && pending.tool_calls.iter().any(|call| call["id"].as_str().is_some_and(|id| !pending.claimed_targets.contains(id)))
-            && candidate.action_facts.values().any(|fact| Self::reusable_tool_source(candidate, fact))
+            && (candidate.action_facts.values().any(|fact| Self::reusable_tool_source(candidate, fact))
+                || self.sibling_tool_sources(candidate).next().is_some())
     }
 
     pub(crate) fn tool_reuse_boundary(&self, candidate: &BranchRecord) -> Option<(&str, &[Value])> {
@@ -458,18 +491,148 @@ impl SpeculativeTree {
             && !candidate.yielded_action_ids.contains(&fact.action_id)
     }
 
+    fn ready_tool_sibling(&self, candidate: &BranchRecord, source: &BranchRecord) -> bool {
+        source.is_pending_candidate() && source.is_decidable()
+            && self.chance_parent(candidate).is_some_and(|parent| self.chance_parent(source) == Some(parent))
+            && !matches!(source.execution_state.agent, AgentExecutionState::Released | AgentExecutionState::Failed)
+    }
+
+    fn unsafe_sibling_tool_sources(&self, source: &BranchRecord) -> BTreeSet<String> {
+        source.chance_id.as_deref()
+            .and_then(|id| self.deferred_fork_post_writes(id, &self.ignore_globs))
+            .map(|(paths, complete)| source.progress.deferred_reuse(&paths, complete).0)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn sibling_tool_sources<'a>(&'a self, candidate: &'a BranchRecord)
+        -> impl Iterator<Item = (&'a str, &'a ActionFinishedFact)> {
+        self.branches.values().filter(move |source| {
+            source.branch_id != candidate.branch_id && self.ready_tool_sibling(candidate, source)
+        }).flat_map(|source| {
+            let unsafe_sources = self.unsafe_sibling_tool_sources(source);
+            source.action_facts.values().filter(move |fact| {
+                !unsafe_sources.contains(&fact.action_id) && Self::reusable_tool_source(source, fact)
+            }).map(|fact| (source.branch_id.as_str(), fact))
+        })
+    }
+
+    pub(crate) fn update_session_tool_cache(&mut self, branch_id: &str, action_id: &str) {
+        let Some(branch) = self.branches.get(branch_id) else { return };
+        let Some(fact) = branch.action_facts.get(action_id) else { return };
+        if fact.action_kind != ActionKind::ToolExecution
+            || !matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            || fact.evidence.as_ref().is_some_and(|evidence| evidence["reused_tool_result"] == true)
+            || !matches!(branch.role, BranchRole::Authority | BranchRole::Candidate)
+        { return; }
+        let Some(result) = fact.result.as_ref() else { return };
+        let read = branch.progress.action_read_entries().into_iter().find(|entry| entry.action_id == action_id);
+        let reads_incomplete = read.as_ref().is_none_or(|read| read.truncated);
+        let (read_paths, read_dirs) = read.map(|read| (read.paths, read.dir_listings)).unwrap_or_default();
+        let workspace = self.workspace();
+        let (paths, truncated) = workspace_writes(&workspace, fact, &self.ignore_globs);
+        if truncated || !paths.is_empty() { return; }
+        if branch.role == BranchRole::Candidate {
+            let Some(authority) = self.authority_branch_id.as_ref().and_then(|id| self.branches.get(id)) else { return; };
+            let conflicts = |other: &ActionFinishedFact| {
+                let (paths, truncated) = workspace_writes(&workspace, other, &self.ignore_globs);
+                truncated || (!paths.is_empty() && reads_incomplete)
+                    || conflict::paths_overlap(&read_paths, &paths)
+                    || conflict::dir_listings_overlap(&read_dirs, &paths)
+            };
+            // Candidate ancestors' writes can differ from Authority. Authority
+            // writes completed before the outer fork are already in the snapshot.
+            let mut child = branch;
+            loop {
+                if child.action_facts.values().any(|other| other.action_kind == ActionKind::ToolExecution
+                    && (child.branch_id != branch_id || other.action_id != action_id) && conflicts(other))
+                { return; }
+                let Some(parent) = self.chance_parent(child).and_then(|id| self.branches.get(id)) else { return; };
+                if parent.branch_id == authority.branch_id {
+                    if authority.action_facts.values().any(|other| other.action_kind == ActionKind::ToolExecution
+                        && child.env_fork_started_at_ms.is_none_or(|fork| other.timestamp_ms >= fork) && conflicts(other))
+                    { return; }
+                    break;
+                }
+                child = parent;
+            }
+        }
+        let (output_text, truncated) = crate::control_plane::extract_output_text_with_truncated(
+            result.get("content").unwrap_or(&result["payload"]));
+        let truncated = truncated || [result, &result["details"], &result["payload"]].iter()
+            .any(|fields| fields["truncated"] == true);
+        let entry = SessionReusableTool {
+            branch_id: branch_id.to_owned(), action_id: action_id.to_owned(),
+            tool_name: result["tool_name"].as_str().unwrap_or_default().to_owned(),
+            arguments: result["arguments"].clone(),
+            exit_code: crate::control_plane::action_exit_code(result),
+            is_error: result["is_error"].as_bool().unwrap_or(fact.status == ActionStatus::Failed),
+            output_text, truncated, action_reads: fact.evidence.as_ref()
+                .and_then(|e| e.get("action_reads")).cloned().unwrap_or(Value::Null),
+            read_paths, read_dirs, reads_incomplete,
+        };
+        self.session_reusable_tools.retain(|old| !(old.branch_id == entry.branch_id && old.action_id == entry.action_id));
+        if self.session_reusable_tools.len() == 128 { self.session_reusable_tools.pop_front(); }
+        self.session_reusable_tools.push_back(entry);
+        let tool = self.session_reusable_tools.back().unwrap();
+        self.pending_records.push(json!({"message":"session_tool_cached", "branch_id":branch_id,
+            "action_id":action_id, "tool_name":tool.tool_name, "pool_size":self.session_reusable_tools.len()}));
+    }
+
+    pub(crate) fn invalidate_session_tool_cache(&mut self, branch_id: &str, action_id: &str) {
+        let Some(branch) = self.branches.get(branch_id) else { return };
+        if self.authority_branch_id.as_deref() != Some(branch_id) { return; }
+        let fact = branch.action_facts.get(action_id);
+        if fact.is_some_and(|fact| fact.action_kind == ActionKind::ToolExecution
+            && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            && fact.evidence.as_ref().is_some_and(|evidence| evidence["workspace_unchanged"] == true))
+        {
+            self.pending_records.push(json!({"message":"session_tool_cache_preserved", "branch_id":branch_id,
+                "action_id":action_id, "pool_size":self.session_reusable_tools.len()}));
+            return;
+        }
+        let (paths, truncated) = fact
+            .map_or_else(|| (BTreeSet::new(), true), |fact| workspace_writes(&self.workspace(), fact, &self.ignore_globs));
+        self.session_reusable_tools.retain(|tool| !tool.conflicts_with(&paths, truncated));
+    }
+
+    pub(super) fn invalidate_session_tool_cache_on_promote(&mut self, branch_id: &str) {
+        let workspace = self.workspace();
+        let (mut paths, mut truncated) = (BTreeSet::new(), false);
+        for fact in self.branches[branch_id].action_facts.values().filter(|fact| fact.action_kind == ActionKind::ToolExecution) {
+            let (writes, incomplete) = workspace_writes(&workspace, fact, &self.ignore_globs);
+            paths.extend(writes);
+            truncated |= incomplete;
+        }
+        self.session_reusable_tools.retain(|tool| !tool.conflicts_with(&paths, truncated));
+    }
+
+    pub(super) fn tool_source_pinned(&self, branch: &str) -> bool {
+        self.pending_acceptance.as_ref().is_some_and(|pending| pending.reuse_source_branches.contains(branch))
+    }
+
     pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &[ToolReuse]) -> bool {
         let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };
-        mappings.iter().all(|mapping| {
-            mapping.model_action_id.as_deref().is_none_or(|id| id == model_action_id)
+        let mut targets = BTreeSet::new();
+        !mappings.is_empty() && mappings.iter().all(|mapping| {
+            !mapping.target_action_id.trim().is_empty()
+                && targets.insert(&mapping.target_action_id)
+                && mapping.arguments.is_some() == mapping.output_position.is_some()
+                && mapping.model_action_id.as_deref().is_none_or(|id| id == model_action_id)
                 && self.tool_reuse_target_available(model_action_id, &mapping.target_action_id)
-                && candidate.action_facts.get(&mapping.source_action_id)
-                    .is_some_and(|fact| Self::reusable_tool_source(candidate, fact))
-                && calls
-                    .iter()
-                    .filter(|call| call["id"] == mapping.target_action_id)
-                    .count()
-                    == 1
+                && mapping.valid_sources(&candidate.branch_id)
+                && mapping.source_ids(&candidate.branch_id).all(|(branch, action)| {
+                    let pooled = self.session_reusable_tools.iter().any(|tool| tool.branch_id == branch && tool.action_id == *action);
+                    pooled || self.branches.get(branch).is_some_and(|source| {
+                        (branch == candidate.branch_id || self.ready_tool_sibling(candidate, source)
+                            || (source.status.is_discarded()
+                                && !matches!(source.execution_state.agent, AgentExecutionState::Released | AgentExecutionState::Failed)
+                                && self.pending_acceptance.as_ref().is_some_and(|pending| {
+                                    pending.branch_id == candidate.branch_id && pending.reuse_source_branches.contains(branch)
+                                }))) && (branch == candidate.branch_id || !self.unsafe_sibling_tool_sources(source).contains(action))
+                            && source.action_facts.get(action).is_some_and(|fact| Self::reusable_tool_source(source, fact))
+                    })
+                })
+                && calls.iter().filter(|call| call["id"] == mapping.target_action_id).count() == 1
         })
     }
 
@@ -603,7 +766,9 @@ impl SpeculativeTree {
             {
                 self.change_status(&id, BranchStatus::Discarded, reason)?;
                 self.branches.get_mut(&id).unwrap().deferred_validation = None;
-                commands.push(self.make_discard_command(&id)?);
+                if !self.tool_source_pinned(&id) {
+                    commands.push(self.make_discard_command(&id)?);
+                }
                 chance_ids.extend(self.branch(&id)?.chance_id.clone());
             }
         }

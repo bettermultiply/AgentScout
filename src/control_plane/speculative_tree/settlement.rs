@@ -12,12 +12,8 @@ impl SpeculativeTree {
             return;
         };
         let total_ms: u64 = {
-            let Some(branch) = self.branches.get(candidate) else {
-                return;
-            };
-            reuse
-                .iter()
-                .filter_map(|mapping| branch.action_facts.get(&mapping.source_action_id))
+            reuse.iter().flat_map(|mapping| mapping.source_ids(candidate))
+                .filter_map(|(branch, action)| self.branches.get(branch)?.action_facts.get(action))
                 .filter_map(|fact| {
                     fact.started_at_ms
                         .and_then(|start| fact.timestamp_ms.checked_sub(start))

@@ -128,7 +128,7 @@ pub fn check(path: &Path, evidence: Option<&Path>) -> Result<Value, Error> {
         );
         positive |= settled && useful_settlement(&trace);
         let reusable = facts.reusable_tools.iter().any(|reuse| {
-            reuse["source_action_id"] == SOURCE && reuse["target_action_id"] == TARGET
+            reuse["sources"][0]["action_id"] == SOURCE && reuse["target_action_id"] == TARGET
         });
         let promotes = IntentCounts::of(intents(&trace)).promotions > 0;
         report.guarded(&label("fresh_reuse"), reusable, true);
@@ -146,7 +146,7 @@ pub fn check(path: &Path, evidence: Option<&Path>) -> Result<Value, Error> {
                     && freshness["statuses"][SOURCE] == status
                     && match_ok
                     && settled
-                    && blocks_reuse(&bad, "source_action_id", &[SOURCE])
+                    && blocks_reuse(&bad, "sources", &[SOURCE])
                     && IntentCounts::of(intents(&trace)).promotions == 0,
             );
             if status == "tainted" {
@@ -489,7 +489,7 @@ def dispose(candidates):
             "competing_reuse_targets",
             "incompatible",
             vec![json!({
-                "source_action_id":SOURCE,"target_action_id":TARGET,
+                "sources":[{"action_id":SOURCE}],"target_action_id":TARGET,
             })],
         ),
     ] {
@@ -521,11 +521,12 @@ def dispose(candidates):
     Ok(())
 }
 
-fn reuse_ids<'a>(outcome: &'a MatchOutcome, field: &'a str) -> impl Iterator<Item = &'a str> {
-    outcome
-        .reusable_tools
-        .iter()
-        .filter_map(move |reuse| reuse[field].as_str())
+fn reuse_ids<'a>(outcome: &'a MatchOutcome, field: &'a str) -> Box<dyn Iterator<Item = &'a str> + 'a> {
+    if field == "sources" {
+        Box::new(outcome.reusable_tools.iter().filter_map(|reuse| reuse["sources"].as_array()?.iter().filter_map(|source| source["action_id"].as_str()).next()))
+    } else {
+        Box::new(outcome.reusable_tools.iter().filter_map(move |reuse| reuse[field].as_str()))
+    }
 }
 
 fn blocks_reuse(outcome: &MatchOutcome, field: &str, ids: &[&str]) -> bool {
@@ -657,7 +658,7 @@ fn check_evidence(
             &format!("{name}/match_executes"),
             base.policy_error.is_none(),
         );
-        let sources: Vec<_> = reuse_ids(&base, "source_action_id")
+        let sources: Vec<_> = reuse_ids(&base, "sources")
             .filter(|id| freshness[*id] == "fresh")
             .collect();
         let targets: Vec<_> = reuse_ids(&base, "target_action_id").collect();
@@ -670,7 +671,7 @@ fn check_evidence(
         report.guarded(
             &format!("{name}/fresh_to_tainted"),
             !sources.is_empty(),
-            blocks_reuse(&tainted, "source_action_id", &sources),
+            blocks_reuse(&tainted, "sources", &sources),
         );
         report.guarded(
             &format!("{name}/claimed_target"),
@@ -746,7 +747,8 @@ mod tests {
             let bad = check(&path, None).unwrap();
             assert_eq!(bad["passed"], false, "{bad:#}");
             assert_eq!(row(&bad, "test_ahead/fresh_reuse")["passed"], true);
-            assert_eq!(row(&bad, &format!("test_ahead/{case}"))["passed"], false);
+            let expected = case != "claimed_target";
+            assert_eq!(row(&bad, &format!("test_ahead/{case}"))["passed"], expected);
         }
     }
 

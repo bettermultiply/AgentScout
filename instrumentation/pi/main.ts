@@ -21,7 +21,10 @@ import { Notifications } from './notification.ts';
 import { realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {environmentTools} from './tools.ts';
+import {withWorkspaceFingerprint, workspaceFingerprintCommand, workspaceFingerprintOutput} from './workspace-fingerprint.ts';
 import { Interaction } from './interaction.ts';
+import { RetainedToolResults } from './retained-tool-results.ts';
+import { packReuseSources, reuseSourceIds, type ToolReuse } from './tool-reuse.ts';
 
 const root = process.env.ASCOUT_PI_ROOT;
 if (!root) throw Error('ASCOUT_PI_ROOT is required');
@@ -224,12 +227,8 @@ function clearToolBranches(branch: string) {
         else activeToolBranches.delete(operation);
     }
 }
-type ToolReuse = {
-    source_action_id: string;
-    target_action_id: string;
-    model_action_id: string;
-} & ({arguments: Record<string, unknown>; output_position: 'before' | 'after' | 'pipe'} | {arguments?: never; output_position?: never});
-const reusedToolResults = new Map<string, {source: ToolResultMessage; remainder?: ToolReuse; origin: object}>();
+const reusedToolResults = new Map<string, {source?: ToolResultMessage; packed?: string; remainder?: ToolReuse; origin: object}>();
+const retainedToolResults = new RetainedToolResults();
 let nextAction = 1;
 if (!socketPath) throw Error('usage: main.ts <socket> <agent> [--model provider/model] [--thinking level]');
 let modelPattern, modelsPath;
@@ -359,6 +358,7 @@ async function stopSession(branch) {
 function publishToolResult(resultKey: string, result: ToolResultMessage) {
     const checkpoint = checkpoints.get(resultKey);
     if (checkpoint) checkpoint.result = result;
+    retainedToolResults.set(resultKey, result);
     return checkpoint;
 }
 function abortContinuation(branch?: string) {
@@ -472,6 +472,17 @@ function predictionResult(call: ToolCall, prediction: unknown): ToolResultMessag
     return message;
 }
 const pendingForkTriggers = new Map();
+const workspaceOperations = new Map<string, {active: number; serial: number}>();
+async function inWorkspace<T>(branch: string, run: (state: {active: number; serial: number}) => Promise<T>) {
+    const state = workspaceOperations.get(branch) ?? {active: 0, serial: 0};
+    workspaceOperations.set(branch, state);
+    state.active++;
+    state.serial++;
+    try { return await run(state); }
+    finally {
+        if (--state.active === 0) workspaceOperations.delete(branch);
+    }
+}
 const managedExecution = {
     operation: async (...args) => {
         const [branch, operation, name] = args;
@@ -484,7 +495,28 @@ const managedExecution = {
                 callArgs[3] = { ...(callArgs[3] ?? {}), fork_trigger: trigger };
             }
         }
-        const run = () => toolContext(branch, operation, () => ascProxy.operation(...callArgs));
+        const run = () => toolContext(branch, operation, () => inWorkspace(branch, async state => {
+            const execute = () => ascProxy.operation(...callArgs);
+            if (name !== 'exec') return execute();
+            const serial = state.serial;
+            const sample = async () => {
+                if (state.active !== 1 || state.serial !== serial || callArgs[5]?.aborted) return null;
+                let output = '';
+                try {
+                    const result = await ascProxy.operation(branch, `workspace-sample-${randomUUID()}`, 'exec',
+                        {command: workspaceFingerprintCommand, timeout: 1.5}, callArgs[4], callArgs[5], event => {
+                            if (event.stream !== 'stderr' && event.bytes && output.length <= 65) {
+                                output += Buffer.from(event.bytes).toString('utf8');
+                            }
+                        });
+                    return state.active === 1 && state.serial === serial
+                        ? workspaceFingerprintOutput(output, result.exit_code) : null;
+                } catch { return null; }
+            };
+            return withWorkspaceFingerprint(callArgs[3]?.command, sample, execute, () => {
+                executionResults.mergeEvidence(branch, operation, {workspace_unchanged: true});
+            });
+        }));
         const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && WRITE_OPERATIONS.has(name);
         const watchReads = process.env.ASCOUT_ACTION_READS === '1' && READ_OPERATIONS.has(name);
         if (!watchWrites && !watchReads && name !== 'exec') return run();
@@ -508,7 +540,7 @@ function tools(branch) {
     const detect=bytes=>require(resolve(root,'packages/coding-agent/src/utils/mime.ts')).detectSupportedImageMimeType(bytes);
     const builtins=environmentTools(managedExecution,branch,detect,taskId);
     return [...builtins,...runtimeTools.map(spec=>({...spec,label:spec.name,parameters:Type.Unsafe(spec.parameters),execute:async(operation,args,signal,onUpdate)=>{
-        const value=await toolContext(branch,operation,()=>ascProxy.execute(branch,operation,spec.name,args,{task_id:taskId,tool_call_id:operation},signal,onUpdate));
+        const value=await toolContext(branch,operation,()=>inWorkspace(branch,()=>ascProxy.execute(branch,operation,spec.name,args,{task_id:taskId,tool_call_id:operation},signal,onUpdate)));
         executionResults.set(branch,operation,value);
         return value.result?.content?value.result:{content:[{type:'text',text:text(value.result)}],details:undefined};
     }}))];
@@ -760,16 +792,22 @@ function ensureToolWrapped(tool) {
         }
         const reuse = reusedToolResults.get(actionKey);
         if (!reuse) return rawExecute(operation, args, signal, onUpdate, ...rest);
-        const {source, remainder, origin} = reuse;
+        const {source, packed, remainder, origin} = reuse;
+        if (!source) return rawExecute(operation, args, signal, onUpdate, ...rest);
         const evidence = {reused_tool_result:true, reused_tool_origin:origin};
         if (!remainder) {
             executionResults.set(branch, operation, {evidence});
             return structuredClone(source);
         }
         if (remainder.output_position === 'pipe') {
-            const output = reusedToolText(source.content);
-            const footer = `\n\nCommand exited with code ${(source.details as {exitCode?: number} | undefined)?.exitCode}`;
-            const input = Buffer.from(source.isError && output.endsWith(footer) ? output.slice(0, -footer.length) : output);
+            let input: Buffer;
+            if (packed !== undefined) {
+                input = Buffer.from(packed);
+            } else {
+                const output = reusedToolText(source.content);
+                const footer = `\n\nCommand exited with code ${(source.details as {exitCode?: number} | undefined)?.exitCode}`;
+                input = Buffer.from(source.isError && output.endsWith(footer) ? output.slice(0, -footer.length) : output);
+            }
             if (input.byteLength > 32 * 1024 * 1024) return rawExecute(operation, args, signal, onUpdate, ...rest);
             const result = await rawExecute(operation, {...args, ...remainder.arguments, input}, signal, onUpdate, ...rest);
             executionResults.mergeEvidence(branch, operation, evidence);
@@ -815,7 +853,7 @@ function install(session,branch) {
             actionKind:'tool_execution',
             name:context.toolCall.name,
             arguments:args,
-            admit:()=>!reusedToolResults.has(hookKey) || reusedToolResults.get(hookKey)?.remainder != null,
+            admit:()=>!reusedToolResults.get(hookKey)?.source || reusedToolResults.get(hookKey)?.remainder != null,
             checkpoint:()=>{
                 const checkpoint = prepareCheckpoint();
                 Object.assign(checkpoints.get(hookKey), {toolAdmitted:true});
@@ -856,7 +894,8 @@ function install(session,branch) {
         unregisterToolBranch(context.toolCall.id, branch, signal);
         simulatedTools.delete(resultKey);
         pendingForkTriggers.delete(resultKey);
-        const previous=reusedToolResults.has(resultKey) ? undefined : await after?.(context,signal);
+        const reuse = reusedToolResults.get(resultKey);
+        const previous=reuse?.source ? undefined : await after?.(context,signal);
         const content=previous?.content??context.result.content,isError=previous?.isError??context.isError;
         const details=previous?.details??context.result.details;
         const result={role:'toolResult',toolCallId:context.toolCall.id,toolName:context.toolCall.name,content:structuredClone(content),details:structuredClone(details),isError,timestamp:Date.now()};
@@ -876,7 +915,7 @@ function install(session,branch) {
                 if (status !== 'cancelled' && checkpoint.toolAdmitted && !checkpoint.speculationSkipped) {
                     gate.block(branch, 'result_arbitration', context.toolCall.id, 'model');
                 }
-                await report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',status,result:actionResult,evidence:execution?.evidence,timestamp_ms:Date.now()});
+                await report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',status,result:actionResult,evidence:reuse ? {...execution?.evidence, reused_tool_result:true} : execution?.evidence,timestamp_ms:Date.now()});
             }
         }
         return previous;
@@ -916,7 +955,9 @@ function install(session,branch) {
                     const checkpoint = checkpoints.get(key(branch, action.action_id));
                     const hasLiveCandidate = branch === authority && tool_calls.length > 0
                         && [...sessions.keys()].some(id => id !== authority && !cancelled.has(id));
-                    const arbitration_waiting = Boolean((checkpoint?.model && !checkpoint.speculationSkipped) || hasLiveCandidate);
+                    const arbitration_waiting = Boolean((checkpoint?.model && !checkpoint.speculationSkipped)
+                        || hasLiveCandidate
+                        || (branch === authority && tool_calls.some(call => retainedToolResults.hasTool(call.name))));
                     if (arbitration_waiting) gate.block(branch, 'result_arbitration', action.action_id);
                     const evidence = {tool_calls, arbitration_waiting, ...(action.reusedModelOutput ? {reused_model_output: true} : {})};
                     void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status,result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence,timestamp_ms:Date.now()});
@@ -973,7 +1014,8 @@ function appendPartialResults(parent, command?, source?) {
     const session = sessions.get(parent);
     const queue = partialDeliveries.get(parent) ?? [];
     if (command) {
-        const reused = new Set((command.reuse_tool_result ?? []).map(mapping => mapping.source_action_id));
+        const reused = new Set((command.reuse_tool_result ?? []).flatMap(mapping => reuseSourceIds(source, mapping))
+            .filter(item => item.branch_id === source).map(item => item.action_id));
         for (const item of command.results ?? []) {
             if (!reused.has(item.id)) queue.push({id:item.id, notification:item.notification,
                 messages:partialMessages(source, item.id), commandId:command.command_id, source});
@@ -1036,19 +1078,42 @@ function appendPartialResults(parent, command?, source?) {
     syncTranscript(parent);
 }
 
-function reusedToolResult(branch, parent, mapping: ToolReuse): ToolResultMessage {
-    const {source_action_id, target_action_id, model_action_id} = mapping;
-    const source = checkpoints.get(key(branch, source_action_id))?.result
+function reusedToolResult(branch: string, action: string): ToolResultMessage | undefined {
+    return checkpoints.get(key(branch, action))?.result
         ?? sessions.get(branch)?.messages.findLast(
-            message => message.role === 'toolResult' && message.toolCallId === source_action_id);
+            message => message.role === 'toolResult' && message.toolCallId === action)
+        ?? retainedToolResults.get(key(branch, action));
+}
+
+function prepareReusedToolResult(branch: string, parent: string, mapping: ToolReuse, commandId: string) {
+    const {target_action_id, model_action_id} = mapping;
     const target = checkpoints.get(key(parent, model_action_id))?.assistant?.content.find(
         part => part.type === 'toolCall' && part.id === target_action_id);
-    if (!gate.has(parent, 'result_arbitration', model_action_id) || !source || !target
-        || (mapping.output_position === 'before' && source.isError)
+    if (!gate.has(parent, 'result_arbitration', model_action_id) || !target
         || (mapping.output_position === 'pipe' && (target.type !== 'toolCall' || target.name !== 'bash'))) {
         throw Error('Accepted tool result pairing unavailable');
     }
-    return source;
+    const ids = reuseSourceIds(branch, mapping);
+    const sources = ids.map(id => {
+        const result = reusedToolResult(id.branch_id, id.action_id);
+        if (!result || (mapping.output_position === 'before' && result.isError)) {
+            throw Error('Accepted tool result pairing unavailable');
+        }
+        return {...id, result};
+    });
+    const remainder = mapping.arguments ? mapping : undefined;
+    if (!mapping.arguments && ids.length === 1) {
+        return {source: {...structuredClone(sources[0].result), toolCallId: target_action_id}, remainder,
+            origin: {command_id:commandId, sources:ids}};
+    }
+    // Snapshot into the Authority cache before acknowledging Promote: donors can now be released.
+    const packed = packReuseSources(sources);
+    const {timestamp} = sources[0].result;
+    const source: ToolResultMessage | undefined = packed === undefined ? undefined : {
+        role:'toolResult', toolCallId:target_action_id, toolName:target.name, timestamp,
+        content:[{type:'text', text:packed}], isError:sources.some(item => item.result.isError),
+    };
+    return {source, packed, remainder, origin: {command_id:commandId, sources:ids}};
 }
 
 async function runBuiltIn(session, branch, name, argument) {
@@ -1443,7 +1508,23 @@ async function handle(command) {
                     }
                 }
                 if (command.outcome?.phase === 'continue') {
-                    gate.release(branch, 'result_arbitration', command.operation_id);
+                    try {
+                        const runner = sessions.get(branch)?.extensionRunner;
+                        if (!runner?.hasHandlers('tool_call') && !runner?.hasHandlers('tool_result')) {
+                            for (const mapping of command.outcome.reuse_tool_result ?? []) {
+                                try {
+                                    const reuse = prepareReusedToolResult(branch, branch, mapping, command.command_id);
+                                    if (reuse.source || reuse.packed !== undefined) {
+                                        reusedToolResults.set(key(branch, mapping.target_action_id), reuse);
+                                    }
+                                } catch {
+                                    // Pi may have evicted the source independently. Run the original call.
+                                }
+                            }
+                        }
+                    } finally {
+                        gate.release(branch, 'result_arbitration', command.operation_id);
+                    }
                 }
             }
             return;
@@ -1488,14 +1569,12 @@ async function handle(command) {
             if (typeof parent !== 'string' || !parent) throw Error('Promotion parent missing');
             if (command.part) {
                 if (!sessions.has(parent) || !gate.has(parent, 'acceptance')) throw Error('Target acceptance pause missing');
+                const targets = new Set<string>();
                 const reused = (command.reuse_tool_result ?? []).map((mapping: ToolReuse) => {
-                    const source = reusedToolResult(branch, parent, mapping);
-                    const target = mapping.target_action_id;
-                    return [key(parent, target), {
-                        source: {...structuredClone(source), toolCallId: target},
-                        remainder: mapping.arguments ? mapping : undefined,
-                        origin: {command_id:command.command_id, source_branch_id:branch, source_action_id:mapping.source_action_id},
-                    }] as const;
+                    const target = key(parent, mapping.target_action_id);
+                    if (targets.has(target) || reusedToolResults.has(target)) throw Error('Duplicate tool reuse target');
+                    targets.add(target);
+                    return [target, prepareReusedToolResult(branch, parent, mapping, command.command_id)] as const;
                 });
                 for (const [id, reuse] of reused) reusedToolResults.set(id, reuse);
                 appendPartialResults(parent, command, branch);

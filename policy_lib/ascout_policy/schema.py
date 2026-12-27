@@ -1001,12 +1001,7 @@ class MatchResult:
         if not isinstance(raw, Mapping):
             return cls(verdict=MatchVerdict.INCOMPATIBLE)
         reusable = tuple(
-            ToolReuse(
-                source_action_id=str(item['source_action_id']),
-                target_action_id=str(item['target_action_id']),
-                arguments=_freeze_map(item['arguments']) if item.get('arguments') is not None else None,
-                output_position=item.get('output_position'),
-            )
+            ToolReuse._from_raw(item)
             for item in (raw.get('reusable_tools') or ())
         )
         salvageable = tuple(
@@ -1049,6 +1044,8 @@ class CandidateFacts:
     round_boundary: bool = False
     arguments: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
     claimed_targets: tuple[str, ...] = ()
+    sibling_reusable_tools: tuple[Mapping[str, Any], ...] = ()
+    session_reusable_tools: tuple[Mapping[str, Any], ...] = ()
 
     @classmethod
     def _from_raw(cls, raw: Any) -> CandidateFacts:
@@ -1078,6 +1075,8 @@ class CandidateFacts:
             round_boundary=bool(raw.get('round_boundary', False)),
             arguments=_freeze_map(raw.get('arguments')),
             claimed_targets=tuple(raw.get('claimed_targets') or ()),
+            sibling_reusable_tools=tuple(_freeze_map(tool) for tool in (raw.get('sibling_reusable_tools') or ())),
+            session_reusable_tools=tuple(_freeze_map(tool) for tool in (raw.get('session_reusable_tools') or ())),
         )
 
 
@@ -1105,12 +1104,7 @@ def _disposition_from_raw(raw: Any) -> Disposition | None:
     )
     reuses = (
         tuple(
-            ToolReuse(
-                source_action_id=str(item['source_action_id']),
-                target_action_id=str(item['target_action_id']),
-                arguments=_freeze_map(item['arguments']) if item.get('arguments') is not None else None,
-                output_position=item.get('output_position'),
-            )
+            ToolReuse._from_raw(item)
             for item in raw['reuse_tool_result']
         )
         if raw.get('reuse_tool_result') is not None
@@ -1541,17 +1535,35 @@ class DeliveredResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ToolReuseSource:
+    action_id: str
+    branch_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out = {'action_id': self.action_id}
+        if self.branch_id is not None:
+            out['branch_id'] = self.branch_id
+        return out
+
+
+@dataclass(frozen=True, slots=True)
 class ToolReuse:
-    source_action_id: str
-    target_action_id: str
+    sources: Sequence[ToolReuseSource] = ()
+    target_action_id: str = ''
     arguments: Mapping[str, Any] | None = None
     output_position: str | None = None
 
+    @classmethod
+    def _from_raw(cls, item: Mapping[str, Any]) -> ToolReuse:
+        return cls(
+            sources=tuple(ToolReuseSource(**source) for source in item['sources']),
+            target_action_id=str(item['target_action_id']),
+            arguments=_freeze_map(item['arguments']) if item.get('arguments') is not None else None,
+            output_position=item.get('output_position'),
+        )
+
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            'source_action_id': self.source_action_id,
-            'target_action_id': self.target_action_id,
-        }
+        out: dict[str, Any] = {'sources': [source.to_dict() for source in self.sources], 'target_action_id': self.target_action_id}
         if self.arguments is not None:
             out['arguments'] = dict(self.arguments)
         if self.output_position is not None:

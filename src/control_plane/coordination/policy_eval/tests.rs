@@ -2,7 +2,7 @@ use super::*;
 use crate::control_plane::{
     gateway::agent::protocol::{ActionKind, ActionStatus, AgentCommand, AgentMessage},
     policy::{Decision, PolicyMetric},
-    speculative_tree::{BranchStatus, ControlActions},
+    speculative_tree::{BranchStatus, ControlActions, PendingToolReuse, SessionReusableTool},
 };
 use std::{fs, path::PathBuf};
 
@@ -788,10 +788,13 @@ fn reuse_claims_across_candidates_are_unique_and_duplicates_within_a_proposal_ar
             timestamp_ms: 120,
         })
         .unwrap();
+    }
+    // The sibling cache pool is part of the Match snapshot.
+    for id in &entries {
         let mut matched = MatchOutcome::failed("fixture".into());
         matched.policy_error = None;
         matched.reusable_tools =
-            vec![json!({"source_action_id":"read","target_action_id":"target"})];
+            vec![json!({"sources":[{"action_id":"read"}],"target_action_id":"target"})];
         tree.cache_match(id, matched);
     }
     let run = |policy| {
@@ -857,6 +860,64 @@ fn offline_worker_denies_file_writes_network_and_tool_execution() {
 }
 
 #[test]
+fn session_tool_match_validates_and_delivers_reuse_without_live_candidates() {
+    let engine = PolicyEngine::offline();
+    let policy = engine.compile(&coding()).unwrap();
+    let mut tree = tree();
+    tree.workspace_path = Some("/work".into());
+    tree.session_tool_reuse_enabled = true;
+    let command = "python -m pytest tests/test_cache.py -q";
+    tree.session_reusable_tools.push_back(SessionReusableTool {
+        branch_id: "released".into(),
+        action_id: "source".into(),
+        tool_name: "bash".into(),
+        arguments: json!({"command": command}),
+        exit_code: Some(0),
+        is_error: false,
+        output_text: "1 passed in 0.10s\n".into(),
+        truncated: false,
+        action_reads: json!({"paths": [], "truncated": true}),
+        read_paths: Default::default(),
+        read_dirs: Default::default(),
+        reads_incomplete: true,
+    });
+    tree.pending_tool_reuse = Some(PendingToolReuse {
+        parent_branch_id: "root".into(),
+        model_action_id: "model".into(),
+        tool_calls: vec![json!({"id": "target", "name": "bash", "arguments": {
+            "command": format!("{command} 2>&1 | tail -3")
+        }})],
+        claimed_targets: Default::default(),
+        evaluated_candidates: Default::default(),
+        session_matched: false,
+        release_needed: true,
+    });
+    assert!(tree.pending_candidates().is_empty());
+    let mut actions = ControlActions::default();
+    tree.flush_tool_reuse(&mut actions).unwrap();
+    let [(id, op @ ControlOperation::SessionToolMatch(..))] = actions.operations.as_slice() else {
+        panic!("expected session cache match");
+    };
+    let work = SpeculationCoordinator::prepare(&tree, &policy, &RuntimeCapabilities::default(), op, 200).unwrap();
+    // The offline engine runs test_ahead.match and validates its output against
+    // the actual dispatched input before the coordinator can deliver the mapping.
+    let (result, _) = settle(&policy, &engine, work);
+    let result = result.expect("session Match must pass policy contract validation");
+    if let ControlResult::Match(ref outcome) = result {
+        assert!(!outcome.reusable_tools.is_empty(), "session match must produce ToolReuse");
+    }
+    let actions = tree.complete_work(*id, Ok(result)).unwrap();
+    assert!(actions.commands.iter().any(|command| matches!(command,
+        AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
+        if branch_id == "root" && operation_id == "model" && outcome["phase"] == "continue"
+            && outcome["reuse_tool_result"][0]["sources"] == json!([{"branch_id":"released", "action_id":"source"}])
+            && outcome["reuse_tool_result"][0]["target_action_id"] == "target"
+            && outcome["reuse_tool_result"][0]["model_action_id"] == "model"
+            && outcome["reuse_tool_result"][0]["output_position"] == "pipe"
+    )));
+}
+
+#[test]
 fn test_ahead_claims_and_freshness_change_actual_assets() {
     let engine = PolicyEngine::offline();
     let policy = engine.compile(&coding()).unwrap();
@@ -881,8 +942,7 @@ fn test_ahead_claims_and_freshness_change_actual_assets() {
     };
     let (free, dispose) = evaluate(&input, true);
     assert_eq!(dispose["a"]["intent"], "Salvage");
-    assert_eq!(free["reusable_tools"][0]["target_action_id"], "target");
-    assert_eq!(dispose["a"]["results"][0]["id"], "source");
+    assert_eq!(free["reusable_tools"][0]["sources"][0]["action_id"], "source");
     input["context"]["authority"]["claimed_targets"] = json!(["target"]);
     let (claimed, dispose) = evaluate(&input, true);
     assert_eq!(dispose["a"]["intent"], "Yield");

@@ -245,6 +245,8 @@ pub(super) enum MatchBinding {
 #[serde(deny_unknown_fields)]
 pub(super) struct MatchOptions {
     pub(super) outcome: Option<String>,
+    #[serde(default)]
+    pub(super) session_tool_reuse: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1046,6 +1048,13 @@ impl CompiledPolicy {
             Binding::Match(MatchBinding::Exact { exact }) => Some(*exact),
             _ => None,
         }
+    }
+
+    pub(crate) fn session_tool_reuse_rule(&self) -> Option<&str> {
+        self.rules.iter().find_map(|rule| match &rule.decisions.get(&Decision::Match) {
+            Some(Binding::Match(MatchBinding::Python(binding))) if binding.options.session_tool_reuse => Some(rule.name.as_str()),
+            _ => None,
+        })
     }
 
     pub(crate) fn rule_names(&self) -> impl Iterator<Item = &str> {
