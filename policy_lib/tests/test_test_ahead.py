@@ -58,7 +58,7 @@ class VerificationPrefixTest(unittest.TestCase):
 
     def test_python_interpreter_flags_match_plain_verification_and_pipe(self):
         required = 'python -m pytest test_requests.py -q -p no:cacheprovider'
-        for flags in ('-W ignore', '-Wignore', '-u -B -W default', '-Bu -OO -Werror'):
+        for flags in ('-W ignore', '-Wignore', '-u -B -W default', '-Bu -Wonce'):
             with self.subTest(flags=flags):
                 check = f'python {flags} -m pytest test_requests.py -q'
                 self.assertTrue(covers_verification(required, check))
@@ -933,6 +933,25 @@ class TestAheadIntegrationRegression(unittest.TestCase):
                 if command != check:
                     self.assertIn(lint, reuse.arguments['command'])
                     self.assertTrue(reuse.arguments['command'].endswith('echo "--- diff ---"; git diff'))
+
+    def test_registry_matches_requests_with_python_warning_switch(self):
+        workspace = '/ws'
+        source = result(command='python -m pytest -v -p no:cacheprovider test_requests.py', action_id='source',
+                        output='rootdir: /ws\ntest_requests.py::test_content_length_with_body PASSED\n1 passed in 0.01s\n')
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
+        tail = '-m pytest test_requests.py -q -k "content_length or basic_building" 2>&1 | tail -5'
+        for flags in ('-W ignore', '-Wignore', '-B -u -W ignore'):
+            command = f'cd {workspace} && python {flags} {tail}'
+            with self.subTest(flags=flags):
+                match = policy._registry_match(candidate, [source], [bash(command)], set(), 'unmodified', workspace)
+                self.assertIsNotNone(match)
+                reuse, = match.reusable_tools
+                self.assertEqual(reuse.source_action_id, 'source')
+                self.assertTrue(reuse.arguments['command'].endswith('2>&1 | tail -5'))
+        for flags in ('-O', '-OO', '-S', '-I', '-E', '-s', '-c pass', '-W error', '--warnings ignore'):
+            with self.subTest(flags=flags):
+                self.assertIsNone(policy._registry_match(candidate, [source], [bash(f'python {flags} {tail}')],
+                                                         set(), 'unmodified', workspace))
 
     def test_registry_matches_requests_line_continuations(self):
         workspace = '/ws'

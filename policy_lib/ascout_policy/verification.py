@@ -20,7 +20,7 @@ _PYTHON = r'python(?:[23](?:\.\d+)?)?'
 _FRAMEWORKS = {'pytest', 'unittest'}
 _VARIABLE = r'\$(?:[A-Za-z_][A-Za-z_0-9]*|\{[A-Za-z_][A-Za-z_0-9]*\})'
 _ENV_VALUE = rf'''(?:[\w./:+,@%=-]|{_VARIABLE}|'[^'\n]*'|"(?:[^"\\$`\n]|{_VARIABLE})*")*'''
-_PYTHON_SHORT_FLAGS = r'-[BuO]+'
+_PYTHON_SHORT_FLAGS = r'-[Bu]+'
 _WARNING_ARG = r'''(?:[\w.:,]+|'[^'\n]+'|"[^"\\$`\n]+")'''
 _PYTHON_FLAGS = rf'(?:(?:{_PYTHON_SHORT_FLAGS}|-W[ \t]*{_WARNING_ARG})[ \t]+)*'
 _PYTHON_PREFIX = re.compile(rf'(?:[A-Za-z_][A-Za-z_0-9]*={_ENV_VALUE}[ \t]+)*'
@@ -33,11 +33,13 @@ def _strip_python_flags(args: Sequence[str]) -> list[str]:
     i = 0
     while i < len(args):
         arg = args[i]
-        if arg == '-W':
-            if i + 1 == len(args) or not args[i + 1] or args[i + 1].startswith('-'):
+        if arg == '-W' or arg.startswith('-W'):
+            spec = args[i + 1] if arg == '-W' and i + 1 < len(args) else arg[2:]
+            # Error filters can turn otherwise passing tests into failures.
+            if not re.fullmatch(r'(?:ignore|default|always|module|once)(?::[\w .:-]*)?', spec):
                 break
-            i += 2
-        elif arg.startswith('-W') or re.fullmatch(_PYTHON_SHORT_FLAGS, arg):
+            i += 2 if arg == '-W' else 1
+        elif re.fullmatch(_PYTHON_SHORT_FLAGS, arg):
             i += 1
         else:
             break

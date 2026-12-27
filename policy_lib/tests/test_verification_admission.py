@@ -109,7 +109,7 @@ class VerificationAdmissionTest(unittest.TestCase):
                 self.assertEqual(verification_outcome(command, outcome, compound=True), expected)
 
     def test_python_interpreter_flags_admit_verification(self):
-        for flags in ('-W ignore', '-Wignore', '-u -B -W default', '-Bu -OO -W error::DeprecationWarning'):
+        for flags in ('-W ignore', '-Wignore', '-u -B -W default', '-Bu -W ignore::DeprecationWarning'):
             with self.subTest(flags=flags):
                 command = f'python {flags} -m pytest test_requests.py -q 2>&1 | tail -3'
                 self.assertIs(admit_verification(command), True)

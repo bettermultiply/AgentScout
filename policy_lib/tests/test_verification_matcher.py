@@ -20,6 +20,19 @@ OUTPUT = "============================== 1 passed in 0.01s =====================
 
 
 class CompoundReplayTests(unittest.TestCase):
+    def test_pylint_matches_safe_python_flags_and_rejects_semantic_flags(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            Path(workspace, 'sample.py').touch()
+            source = CachedRun('python -m pylint --reports=n --score=n sample.py', '', 0)
+            for flags in ('-B -u -W ignore', '-Wignore'):
+                command = f'python {flags} -m pylint --reports=n --score=n sample.py'
+                plan = DEFAULT_REGISTRY.match(source, command, workspace)
+                self.assertIsNotNone(plan)
+                self.assertEqual(plan.category, 'overlap')
+            for flags in ('-O', '-S', '-Werror', '--warnings ignore'):
+                command = f'python {flags} -m pylint --reports=n --score=n sample.py'
+                self.assertIsNone(DEFAULT_REGISTRY.match(source, command, workspace))
+
     def test_continuation_normalization_preserves_quoted_literal_and_escaped_backslash(self):
         join = verification_matcher._join_continuations
         self.assertEqual(join('pyte\\\nst "test_\\\r\nsample.py"'), 'pytest "test_sample.py"')

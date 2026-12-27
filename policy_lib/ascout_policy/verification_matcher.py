@@ -455,6 +455,15 @@ def _temporary_redirect(command):
     return command[:match.start()].rstrip(), command[match.start():]
 
 
+def _module_argv(argv):
+    from .verification import _strip_python_flags, _unwrap_timeout
+
+    args = tuple(_unwrap_timeout(argv))
+    if args and re.fullmatch(r'python(?:[23](?:\.\d+)?)?', posixpath.basename(args[0])):
+        return (args[0], *_strip_python_flags(args[1:]))
+    return args
+
+
 def _parse(command, workspace):
     clean, redirect = _temporary_redirect(_join_continuations(command))
     command = clean
@@ -474,8 +483,7 @@ def _parse(command, workspace):
         shell = replace(shell, suffix=redirect)
     elif '>' in shell.suffix.replace('2>&1', ''):
         return None
-    from .verification import _unwrap_timeout
-    argv = tuple(_unwrap_timeout(shell.argv))
+    argv = _module_argv(shell.argv)
     if argv and posixpath.basename(argv[0]) == 'pytest':
         runner = argv[:1]
     elif len(argv) >= 3 and re.fullmatch(r'python(?:[23](?:\.\d+)?)?', posixpath.basename(argv[0])) and argv[1:3] == ('-m', 'pytest'):
@@ -1044,8 +1052,7 @@ class PylintAdapter:
         return None
 
     def _parse(self, shell):
-        from .verification import _unwrap_timeout
-        argv = tuple(_unwrap_timeout(shell.argv))
+        argv = _module_argv(shell.argv)
         if not argv:
             return None
         if posixpath.basename(argv[0]) == 'pylint':
@@ -1110,7 +1117,13 @@ def _target_plan(parse, cached, command, workspace):
     # Normalize only for matching: the actual remainder must retain the
     # authority command's timeout wrapper and its options.
     from .verification import _unwrap_timeout
-    wrapper = shell.argv[:len(shell.argv) - len(_unwrap_timeout(shell.argv))] if rule[0] == 'pylint' else ()
+    wrapper = ()
+    if rule[0] == 'pylint':
+        original = tuple(_unwrap_timeout(shell.argv))
+        wrapper = shell.argv[:len(shell.argv) - len(original)]
+        if base[1:3] == ('-m', 'pylint'):
+            flag_count = len(original) - len(_module_argv(shell.argv))
+            base = (base[0], *original[1:1 + flag_count], *base[1:])
     used = tuple(i for i, source in enumerate(sources) if source is not None)
     config = ([sources[i] for i in used], [candidates[i] for i in used], shell.argv,
               (*wrapper, *base, *selection), flag, equals, targets, rule)
