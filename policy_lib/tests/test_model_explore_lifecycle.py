@@ -43,6 +43,66 @@ class ModelExploreLifecycleTest(unittest.TestCase):
         self.assertEqual(out.salvageable_results, ())
         self.assertEqual(out.details.get('authority_results'), [])
 
+    def test_authority_write_stops_sync_but_allows_independent_acceptance(self):
+        authority = ap.CandidateFacts._from_raw({'model': 'strong/model'})
+        authority_read = self._read('authority-read')
+        authority_suffix = ap.AuthoritySuffix._from_raw({'action_writes': {'mounts': {
+            'workspace': {'paths': ['/workspace/src/main.py']},
+        }}})
+        candidate_read = self._read('candidate-read')
+        edit = ap.ToolRecord._from_raw({
+            'action_id': 'edit', 'name': 'edit', 'status': 'succeeded',
+            'arguments': {'path': '/workspace/src/main.py'},
+        })
+        check = ap.ToolRecord._from_raw({
+            'action_id': 'check', 'name': 'bash', 'status': 'succeeded',
+            'arguments': {'command': 'python -m pytest tests -q'},
+            'result': {'exit_code': 0, 'content': '23 passed'},
+        })
+        trial = [candidate_read, edit, check]
+
+        def match(results, state, model='fast/model'):
+            return model_explore.match(
+                self._candidate(model), results, [], [authority_read],
+                ap.ActionFreshness._from_raw({}), '/workspace', {}, state,
+                authority_suffix=authority_suffix, authority=authority,
+            )
+
+        def dispose(matched, results, state):
+            candidate = ap.DisposeCandidate._from_raw({
+                'branch_id': 'candidate', 'is_finished': True,
+                'candidate': {'branch': {'status': 'finished'}},
+                'match': matched.to_dict(),
+                'candidate_results': [{'action_id': result.action_id} for result in results],
+            })
+            return model_explore.dispose([candidate], '/workspace', {}, state)
+
+        readonly = match([candidate_read], {})
+        self.assertEqual(readonly.details['authority_results'], [])
+        self.assertFalse(readonly.salvageable_results)
+        matched = match(trial, {})
+        self.assertEqual(matched.details['authority_results'], [])
+        self.assertTrue(matched.details.get('verified_pass'), matched.details)
+        continuation = dispose(matched, trial, {})
+        yielded = continuation.result.by_branch['candidate']
+        self.assertIsInstance(yielded, ap.Yield)
+        self.assertEqual(yielded.results, ())
+        self.assertEqual(yielded.authority_results, ())
+        self.assertEqual(yielded.model, 'strong/model')
+        self.assertIn('Perform independent acceptance', yielded.candidate_guidance)
+        self.assertEqual(continuation.patch['model_explore:candidate'], 'acceptance')
+
+        verdict = ap.ToolRecord._from_raw({
+            'action_id': 'acceptance', 'kind': 'model_inference', 'status': 'succeeded',
+            'content': 'VERDICT: PASS',
+        })
+        accepted = match([*trial, verdict], continuation.patch, 'strong/model')
+        self.assertEqual(accepted.details['authority_results'], [])
+        self.assertIsInstance(
+            dispose(accepted, [*trial, verdict], continuation.patch).result.by_branch['candidate'],
+            ap.Promote,
+        )
+
     def test_trial_requests_authority_model_for_acceptance(self):
         cand = ap.DisposeCandidate._from_raw({
             'branch_id': 'candidate', 'is_finished': True, 'candidate': {'model': 'fast/model'},

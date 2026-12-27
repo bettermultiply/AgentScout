@@ -15,7 +15,7 @@ from ascout_policy.guards import is_scratch_write, is_workspace_write, path_over
 from ascout_policy.info_match import _coverage, extract_info_set, is_readonly_action
 from ascout_policy.verification import is_workspace_mutation
 from ascout_policy.readonly_salvage import ReadonlySalvageBatch, _format_salvage, collect_readonly_salvage
-from sandbox_trial import sandbox_trial_effect, sandbox_trial_extent, sandbox_trial_match
+from sandbox_trial import sandbox_trial_effect, sandbox_trial_extent, sandbox_trial_verification
 
 
 def _normalize_path(path: str, workspace: str) -> str:
@@ -311,7 +311,7 @@ def match(
             )
         return ap.Match.incompatible({'authority_results': _delivery_dicts(authority_results)})
     if candidate_wrote:
-        trial = sandbox_trial_match(candidate_results, history, authority_suffix, action_writes, workspace)
+        trial = sandbox_trial_verification(candidate_results, action_writes, workspace)
         details = dict(trial.details or {})
         details['authority_results'] = _delivery_dicts(authority_results)
         details['authority_model'] = policy_config.get('authority_model') or authority.model

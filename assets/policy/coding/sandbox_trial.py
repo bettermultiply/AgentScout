@@ -194,6 +194,14 @@ def sandbox_trial_match(
     if authority_edited:
         return ap.Match.incompatible({'authority_already_edited': True})
 
+    return sandbox_trial_verification(candidate_results, action_writes, workspace)
+
+
+def sandbox_trial_verification(
+    candidate_results: Sequence[ap.ToolRecord],
+    action_writes: ap.ActionWrites,
+    workspace: str,
+) -> ap.Match:
     writes_by_action = {write.action_id: write for write in action_writes.by_action}
     edits = []
     for i, entry in enumerate(candidate_results):
@@ -230,7 +238,7 @@ def sandbox_trial_match(
     changes = diff or '\n'.join(summaries) or 'not captured'
     verification = command if inline else verification_tail(command) or command
     notice = (
-        'Reference\nBackground sandbox trial (separate copy; authority workspace unchanged).\n'
+        'Reference\nBackground sandbox trial (separate copy; these changes were not applied to the authority workspace).\n'
         f"Status: VERIFIED_PASS\nFiles: {truncate_text(', '.join(paths) or 'not captured', 180)}\n"
         f"Diff:\n{truncate_text(changes, 1800)}\nVerification: {truncate_text(verification, 180)} -> exit 0\n"
         + '\n'.join(output[-15:])[-700:]
