@@ -558,6 +558,7 @@ pub(super) fn validate_data(
                 | ContextField::InferenceLoad
                 | ContextField::UserTask
                 | ContextField::PolicyState
+                | ContextField::ParentPolicyState
                 | ContextField::AuthoritySuffix
                 | ContextField::ActionFreshness
         ) {

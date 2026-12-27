@@ -195,7 +195,12 @@ def extent(
     result_facts: ap.ResultFacts,
     semantic_facts: ap.SemanticFacts,
     action_writes: ap.ActionWrites,
+    branch: ap.BranchView,
+    parent_policy_state: ap.PolicyState,
 ) -> ap.Extent:
+    if parent_policy_state.get(f'model_explore:{branch.branch_id}') == 'acceptance':
+        # The normal step limit still bounds the new turn; trial evidence cannot stop it.
+        return ap.Extent.CONTINUE
     if _has_workspace_write(result_facts.completed_tools, semantic_facts.workspace):
         return sandbox_trial_extent(
             ap.Progress._from_raw({}), result_facts, semantic_facts, action_writes,
@@ -351,7 +356,13 @@ def dispose(
             dispositions[cand.branch_id] = ap.Promote(notification='Independent verification passed.')
             continue
         verified_pass = bool(details.get('verified_pass'))
-        if verified_pass and phase != 'acceptance':
+        branch = cand.candidate.branch
+        stopped = (
+            branch.status is ap.BranchStatusKind.BLOCKED and branch.blocked_reason is ap.BlockedReason.EXTENT_REACHED
+            or (branch.status is ap.BranchStatusKind.FINISHED or (branch.status is None and cand.is_finished))
+            and not branch.execution_state.get('turn_active', False)
+        )
+        if stopped and verified_pass and phase != 'acceptance':
             updates[phase_key] = 'acceptance'
             updates[f'{phase_key}:trial_last_action'] = (
                 cand.candidate_results[-1].action_id if cand.candidate_results else ''
@@ -366,6 +377,8 @@ def dispose(
                     'RULED_OUT: which direction was ruled out'
                 ), authority_results=authority_results,
             )
+        elif verified_pass and not stopped:
+            dispositions[cand.branch_id] = ap.Yield()
         elif details.get('verification_fail'):
             dispositions[cand.branch_id] = ap.Salvage(results=safe)
         elif not cand.is_finished:

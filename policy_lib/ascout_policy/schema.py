@@ -1681,6 +1681,7 @@ _UNPACKERS: dict[str, Any] = {
     'branch': lambda val: BranchView._from_raw(val),
     'runtime': lambda val: RuntimeView._from_raw(val),
     'policy_state': lambda val: PolicyState(val),
+    'parent_policy_state': lambda val: PolicyState(val),
     'history': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
     'authority_suffix': lambda val: AuthoritySuffix._from_raw(val),
     'candidate_results': lambda val: _LazySeq(val or (), ToolRecord._from_raw),

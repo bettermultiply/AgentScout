@@ -89,8 +89,10 @@ def model_explore_extent(
     result_facts: ap.ResultFacts,
     semantic_facts: ap.SemanticFacts,
     action_writes: ap.ActionWrites,
+    branch: ap.BranchView,
+    parent_policy_state: ap.PolicyState,
 ) -> ap.Extent:
-    return model_explore.extent(result_facts, semantic_facts, action_writes)
+    return model_explore.extent(result_facts, semantic_facts, action_writes, branch, parent_policy_state)
 
 
 def model_explore_effect(effect: ap.EffectAction) -> ap.Effect:

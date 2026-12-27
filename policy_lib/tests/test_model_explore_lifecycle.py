@@ -88,7 +88,34 @@ class ModelExploreLifecycleTest(unittest.TestCase):
         self.assertEqual(yielded.thinking, 'high')
         self.assertEqual(yielded.candidate_guidance, 'accept only')
 
+    def test_running_candidate_cannot_enter_acceptance(self):
+        cand = ap.DisposeCandidate._from_raw({
+            'branch_id': 'candidate', 'candidate': {'branch': {'status': 'running'}},
+            'match': {'verdict': 'incompatible', 'details': {
+                'verified_pass': True, 'authority_model': 'strong/model'}},
+        })
+        out = decisions.model_explore_dispose([cand], '/workspace', {}, ap.PolicyState())
+        self.assertEqual(out.result.by_branch['candidate'], ap.Yield())
+        self.assertEqual(out.patch, {})
 
+    def test_acceptance_extent_ignores_trial_stop(self):
+        edit = ap.ToolRecord._from_raw({'name': 'edit', 'status': 'succeeded',
+                                       'arguments': {'path': 'src/main.py'}})
+        facts = ap.ResultFacts(edit, [edit])
+        semantic = ap.SemanticFacts._from_raw({'workspace': '/workspace'})
+        branch = ap.BranchView._from_raw({'branch_id': 'candidate'})
+        with patch.object(model_explore, 'sandbox_trial_extent', return_value=ap.Extent.STOP) as stop:
+            self.assertEqual(decisions.model_explore_extent(
+                facts, semantic, ap.ActionWrites(), branch, ap.PolicyState(),
+            ), ap.Extent.STOP)
+            stop.reset_mock()
+            self.assertEqual(decisions.model_explore_extent(
+                facts, semantic, ap.ActionWrites(), branch,
+                ap.PolicyState({'model_explore:candidate': 'acceptance'}),
+            ), ap.Extent.CONTINUE)
+            stop.assert_not_called()
+
+    def test_acceptance_fail_salvages_three_facts_without_files(self):
         failure = ap.DeliveredResult('fail', 'CHANGE: edit\nCHECK: test failed\nRULED_OUT: typo', files=())
         cand = ap.DisposeCandidate._from_raw({
             'branch_id': 'candidate', 'is_finished': True,

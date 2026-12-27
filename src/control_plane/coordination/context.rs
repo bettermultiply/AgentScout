@@ -65,9 +65,13 @@ impl ContextBuilder {
                         extract_runtime(scope.tree, scope.runtime_capabilities),
                     );
                 }
-                ContextField::PolicyState => {
-                    let state = scope
-                        .branch_id
+                ContextField::PolicyState | ContextField::ParentPolicyState => {
+                    let branch_id = if field == ContextField::ParentPolicyState {
+                        scope.parent_branch_id
+                    } else {
+                        scope.branch_id
+                    };
+                    let state = branch_id
                         .and_then(|id| scope.tree.branches.get(id))
                         .map(|record| record.policy_state.clone())
                         .unwrap_or_default();
