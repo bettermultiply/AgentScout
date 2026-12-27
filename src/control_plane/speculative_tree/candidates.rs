@@ -581,7 +581,16 @@ impl SpeculativeTree {
     pub(crate) fn invalidate_session_tool_cache(&mut self, branch_id: &str, action_id: &str) {
         let Some(branch) = self.branches.get(branch_id) else { return };
         if self.authority_branch_id.as_deref() != Some(branch_id) { return; }
-        let (paths, truncated) = branch.action_facts.get(action_id)
+        let fact = branch.action_facts.get(action_id);
+        if fact.is_some_and(|fact| fact.action_kind == ActionKind::ToolExecution
+            && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            && fact.evidence.as_ref().is_some_and(|evidence| evidence["workspace_unchanged"] == true))
+        {
+            self.pending_records.push(json!({"message":"session_tool_cache_preserved", "branch_id":branch_id,
+                "action_id":action_id, "pool_size":self.session_reusable_tools.len()}));
+            return;
+        }
+        let (paths, truncated) = fact
             .map_or_else(|| (BTreeSet::new(), true), |fact| workspace_writes(&self.workspace(), fact));
         self.session_reusable_tools.retain(|tool| !tool.conflicts_with(&paths, truncated));
     }

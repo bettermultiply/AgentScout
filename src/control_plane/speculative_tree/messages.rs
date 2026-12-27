@@ -1804,6 +1804,29 @@ mod delivery_tests {
     }
 
     #[test]
+    fn session_cache_preserves_proven_unchanged_workspace_only() {
+        for (flag, retained) in [(Some(json!(true)), true), (Some(json!(false)), false),
+                                  (Some(json!("true")), false), (None, false)] {
+            let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
+            tree.create_authority("authority", "").unwrap();
+            tree.session_reusable_tools.push_back(SessionReusableTool {
+                branch_id: "old".into(), action_id: "test".into(), tool_name: "bash".into(),
+                arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: String::new(),
+                truncated: false, action_reads: Value::Null, read_paths: BTreeSet::from(["/work/a".into()]),
+                read_dirs: BTreeSet::new(), reads_incomplete: false,
+            });
+            let mut evidence = json!({"action_writes":{"paths":["/work/a"],"truncated":true}});
+            if let Some(flag) = flag { evidence["workspace_unchanged"] = flag; }
+            tree.branch_mut("authority").unwrap().action_facts.insert("stash".into(), ActionFinishedFact {
+                action_id: "stash".into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+                timestamp_ms: 20, started_at_ms: None, result: None, tool_calls: None, evidence: Some(evidence),
+            });
+            tree.invalidate_session_tool_cache("authority", "stash");
+            assert_eq!(!tree.session_reusable_tools.is_empty(), retained);
+        }
+    }
+
+    #[test]
     fn session_cache_evicts_intersecting_writes_but_keeps_disjoint_writes() {
         let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
         tree.session_reusable_tools.push_back(SessionReusableTool {

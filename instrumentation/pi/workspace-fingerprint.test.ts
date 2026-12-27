@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test from 'node:test';
+import {fingerprintWorkspace, withWorkspaceFingerprint, workspaceFingerprintCommand, workspaceFingerprintOutput} from './workspace-fingerprint.ts';
+
+function repo(t) {
+    const cwd = mkdtempSync(join(tmpdir(), 'ascout-fingerprint-'));
+    t.after(() => rmSync(cwd, {recursive: true, force: true}));
+    const git = (...args: string[]) => execFileSync('git', args, {cwd, encoding: 'utf8'});
+    const put = (path: string, text: string | Buffer) => writeFileSync(join(cwd, path), text);
+    git('init', '-q');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.test');
+    put('a', 'base\n'); put('b', 'base\n'); put('.gitignore', 'ignored*\n');
+    git('add', '.'); git('commit', '-qm', 'initial');
+    const shell = (command: string) => spawnSync('bash', ['-c', command], {cwd, encoding: 'utf8'});
+    const observed = async (command: string) => {
+        let unchanged = false;
+        const result = await withWorkspaceFingerprint(command, async () => {
+            const sampled = shell(workspaceFingerprintCommand);
+            return workspaceFingerprintOutput(sampled.stdout, sampled.status ?? -1);
+        }, async () => shell(command), () => { unchanged = true; });
+        assert.equal(result.status, 0, result.stderr);
+        return unchanged;
+    };
+    return {cwd, git, put, observed};
+}
+
+test('stash round trip retains unstaged contents even though Git touched the index', async t => {
+    const {put, observed} = repo(t);
+    put('a', 'unstaged\n');
+    assert.equal(await observed('git stash push -q -- a && test "$(cat a)" = base; git stash pop -q'), true);
+});
+
+test('stash pop without --index does not preserve staged state', async t => {
+    const {git, put, observed} = repo(t);
+    put('a', 'staged\n'); git('add', 'a');
+    assert.match(git('status', '--porcelain'), /^M  a/m);
+    assert.equal(await observed('git stash push -q && git stash pop -q'), false);
+    assert.match(git('status', '--porcelain'), /^ M a/m);
+});
+
+test('ignored and untracked content changes are checked, but tool artifacts are excluded', async t => {
+    const {cwd, put, observed} = repo(t);
+    put('a', 'unstaged\n'); put('ignored-config', Buffer.from([0, 1]));
+    put('untracked', 'one');
+    mkdirSync(join(cwd, '.pytest_cache'));
+    assert.equal(await observed('git stash push -q && printf cache > .pytest_cache/test; git stash pop -q'), true);
+    assert.equal(await observed('git stash push -q && printf "\\000\\002" > ignored-config; git stash pop -q'), false);
+    assert.equal(await observed('git stash push -q && printf two > untracked; git stash pop -q'), false);
+});
+
+test('a no-op path stash followed by pop of an older stash changes the snapshot', async t => {
+    const {git, put, observed} = repo(t);
+    put('b', 'old stash\n'); git('stash', 'push', '-q', '--', 'b');
+    assert.equal(await observed('git stash push -q -- a && git stash pop -q'), false);
+});
+
+test('unpaired stash and a checkout that changes HEAD are not unchanged', async t => {
+    const {git, put, observed} = repo(t);
+    git('branch', 'old');
+    put('a', 'new commit\n'); git('add', 'a'); git('commit', '-qm', 'new commit');
+    put('a', 'unstaged\n');
+    assert.equal(await observed('git stash push -q'), false);
+    assert.equal(await observed('git checkout -q old'), false);
+});
+
+test('ignored files count towards limits, symlinks fail closed, and normal commands do not sample', async t => {
+    const {cwd, put} = repo(t);
+    for (let i = 0; i < 257; i++) put(`ignored-${i}`, '');
+    assert.equal(fingerprintWorkspace(cwd), null);
+    rmSync(join(cwd, 'ignored-256'));
+    assert.match(fingerprintWorkspace(cwd) ?? '', /^[a-f0-9]{64}$/);
+    put('ignored-0', Buffer.alloc(8 * 1024 * 1024 + 1));
+    assert.equal(fingerprintWorkspace(cwd), null);
+    rmSync(join(cwd, 'ignored-0'));
+    symlinkSync('a', join(cwd, 'ignored-symlink'));
+    assert.equal(fingerprintWorkspace(cwd), null);
+    assert.equal(await withWorkspaceFingerprint('git status', async () => { assert.fail('unexpected sample'); },
+        async () => 42, () => assert.fail('unexpected evidence')), 42);
+});

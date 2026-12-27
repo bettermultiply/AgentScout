@@ -21,6 +21,7 @@ import { Notifications } from './notification.ts';
 import { realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {environmentTools} from './tools.ts';
+import {withWorkspaceFingerprint, workspaceFingerprintCommand, workspaceFingerprintOutput} from './workspace-fingerprint.ts';
 import { Interaction } from './interaction.ts';
 import { RetainedToolResults } from './retained-tool-results.ts';
 import { packReuseSources, reuseSourceIds, type ToolReuse } from './tool-reuse.ts';
@@ -471,6 +472,17 @@ function predictionResult(call: ToolCall, prediction: unknown): ToolResultMessag
     return message;
 }
 const pendingForkTriggers = new Map();
+const workspaceOperations = new Map<string, {active: number; serial: number}>();
+async function inWorkspace<T>(branch: string, run: (state: {active: number; serial: number}) => Promise<T>) {
+    const state = workspaceOperations.get(branch) ?? {active: 0, serial: 0};
+    workspaceOperations.set(branch, state);
+    state.active++;
+    state.serial++;
+    try { return await run(state); }
+    finally {
+        if (--state.active === 0) workspaceOperations.delete(branch);
+    }
+}
 const managedExecution = {
     operation: async (...args) => {
         const [branch, operation, name] = args;
@@ -483,7 +495,28 @@ const managedExecution = {
                 callArgs[3] = { ...(callArgs[3] ?? {}), fork_trigger: trigger };
             }
         }
-        const run = () => toolContext(branch, operation, () => ascProxy.operation(...callArgs));
+        const run = () => toolContext(branch, operation, () => inWorkspace(branch, async state => {
+            const execute = () => ascProxy.operation(...callArgs);
+            if (name !== 'exec') return execute();
+            const serial = state.serial;
+            const sample = async () => {
+                if (state.active !== 1 || state.serial !== serial || callArgs[5]?.aborted) return null;
+                let output = '';
+                try {
+                    const result = await ascProxy.operation(branch, `workspace-sample-${randomUUID()}`, 'exec',
+                        {command: workspaceFingerprintCommand, timeout: 1.5}, callArgs[4], callArgs[5], event => {
+                            if (event.stream !== 'stderr' && event.bytes && output.length <= 65) {
+                                output += Buffer.from(event.bytes).toString('utf8');
+                            }
+                        });
+                    return state.active === 1 && state.serial === serial
+                        ? workspaceFingerprintOutput(output, result.exit_code) : null;
+                } catch { return null; }
+            };
+            return withWorkspaceFingerprint(callArgs[3]?.command, sample, execute, () => {
+                executionResults.mergeEvidence(branch, operation, {workspace_unchanged: true});
+            });
+        }));
         const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && WRITE_OPERATIONS.has(name);
         const watchReads = process.env.ASCOUT_ACTION_READS === '1' && READ_OPERATIONS.has(name);
         if (!watchWrites && !watchReads && name !== 'exec') return run();
@@ -507,7 +540,7 @@ function tools(branch) {
     const detect=bytes=>require(resolve(root,'packages/coding-agent/src/utils/mime.ts')).detectSupportedImageMimeType(bytes);
     const builtins=environmentTools(managedExecution,branch,detect,taskId);
     return [...builtins,...runtimeTools.map(spec=>({...spec,label:spec.name,parameters:Type.Unsafe(spec.parameters),execute:async(operation,args,signal,onUpdate)=>{
-        const value=await toolContext(branch,operation,()=>ascProxy.execute(branch,operation,spec.name,args,{task_id:taskId,tool_call_id:operation},signal,onUpdate));
+        const value=await toolContext(branch,operation,()=>inWorkspace(branch,()=>ascProxy.execute(branch,operation,spec.name,args,{task_id:taskId,tool_call_id:operation},signal,onUpdate)));
         executionResults.set(branch,operation,value);
         return value.result?.content?value.result:{content:[{type:'text',text:text(value.result)}],details:undefined};
     }}))];
