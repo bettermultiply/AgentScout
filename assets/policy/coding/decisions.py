@@ -105,6 +105,7 @@ def model_explore_match(
     workspace: str,
     policy_config: Mapping[str, Any],
     policy_state: ap.PolicyState,
+    authority_suffix: ap.AuthoritySuffix | None = None,
 ) -> ap.Match:
     return model_explore.match(
         candidate,
@@ -115,6 +116,7 @@ def model_explore_match(
         workspace,
         policy_config,
         policy_state,
+        authority_suffix,
     )
 
 

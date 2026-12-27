@@ -90,7 +90,7 @@ class ModelExploreTest(unittest.TestCase):
                 }))
 
         turn()
-        self.assertTrue(admit())
+        self.assertFalse(admit())
         turn(('read', {'path': 'src/main.py', 'offset': 1, 'limit': 10}),
              ('read', {'path': 'src/main.py', 'offset': 11, 'limit': 10}))
         self.assertTrue(admit())
@@ -255,6 +255,27 @@ class ModelExploreTest(unittest.TestCase):
                     workspace='/repo', policy_config={}, policy_state=state,
                 )
                 self.assertEqual(bool(result.salvageable_results), novel)
+
+    def test_match_delivers_only_complete_tool_pairs_before_authority_edit(self):
+        records = [
+            {'action_id': 'good', 'name': 'read', 'arguments': {'path': 'good.py'},
+             'status': 'succeeded', 'output_text': 'whole output'},
+            {'action_id': 'pending', 'name': 'read', 'arguments': {'path': 'pending.py'}},
+            {'action_id': 'shortened', 'name': 'read', 'arguments': {'path': 'large.py'},
+             'status': 'succeeded', 'output_text': 'x' * 500},
+            {'action_id': 'thinking', 'kind': 'model_inference', 'status': 'succeeded',
+             'output_text': 'private model draft'},
+        ]
+        inputs = dict(candidate=ap.CandidateFacts._from_raw({}),
+                      candidate_results=[ap.ToolRecord._from_raw(raw) for raw in records],
+                      history=[], authority_observations=[], action_freshness=ap.ActionFreshness._from_raw(None),
+                      workspace='/repo', policy_config={'max_notification_chars': 100}, policy_state=ap.PolicyState())
+        result = decisions.model_explore_match(**inputs)
+        self.assertEqual([item.id for item in result.salvageable_results], ['good'])
+        edited = ap.AuthoritySuffix._from_raw({'action_writes': {'mounts': {'workspace': {'paths': ['other.py']}}}})
+        result = decisions.model_explore_match(**inputs, authority_suffix=edited)
+        self.assertFalse(result.salvageable_results)
+        self.assertTrue(result.details['authority_already_edited'])
 
     def test_shared_dispose_filters_overlap_and_budget_without_rewriting(self):
         candidates = [candidate('first', 1, '123456'), candidate('overlap', 6, 'overlap'),

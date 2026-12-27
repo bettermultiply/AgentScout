@@ -11,11 +11,16 @@ from ascout_policy.guards import check_workspace_effect, is_workspace_write, rec
 from ascout_policy.readonly_salvage import truncate_text
 from ascout_policy.shell_parse import split_shell_commands, strip_ansi
 from ascout_policy.verification import (
-    _mutating_git_command, _python_source, verification_entry_outcome, verification_exit_code,
-    verification_tail,
+    _mutating_git_command, _OUTPUT_TRUNCATION, _python_source, has_verification_stage,
+    tool_succeeded, verification_entry_outcome, verification_exit_code, verification_tail,
 )
 
 _TRIAL_MAX_CHARS = 3000
+_NO_FRESH_TESTS = re.compile(
+    r'\b(?:no tests (?:ran|collected|to run)|(?:ran|collected) 0 tests?|0 tests? (?:ran|collected))\b|'
+    r'\(cached\)|\b(?:FROM-CACHE|UP-TO-DATE)\s*$', re.I | re.M,
+)
+_CACHE_SELECTION = re.compile(r'(?<!\S)(?:--lf|--last-failed|--sw|--stepwise)(?=\s|$)')
 
 
 def sandbox_trial_admit(
@@ -44,7 +49,7 @@ def sandbox_trial_predict(user_task: ap.UserTask) -> ap.WithState[ap.PredictBatc
 
 
 def _git_diff_spans(entry: ap.ToolRecord, lines: Sequence[str]):
-    if entry.tool_name != 'bash' or entry.status is not ap.ActionStatus.SUCCEEDED:
+    if entry.tool_name != 'bash' or not tool_succeeded(entry) or _entry_failed(entry) or _incomplete(entry):
         return
     statements = split_shell_commands(str(entry.arguments.get('command') or '')) or []
     for i, statement in enumerate(statements):
@@ -83,6 +88,8 @@ def _git_diff_spans(entry: ap.ToolRecord, lines: Sequence[str]):
                 old -= marker != '+'
                 new -= marker != '-'
                 i += 1
+            if old or new:
+                return  # Never present a cut-off hunk as a complete change.
         if i > start + 1:
             yield start, i
 
@@ -126,24 +133,42 @@ def _is_inline_python(entry: ap.ToolRecord) -> bool:
                 and _python_source(statements[-1].source) is not None)
 
 
+def _incomplete(entry: ap.ToolRecord) -> bool:
+    result = entry.result if isinstance(entry.result, Mapping) else {}
+    details = result.get('details')
+    if not isinstance(details, Mapping):
+        details = {}
+    return bool(
+        result.get('truncated') or result.get('output_truncated') or result.get('subcommands_truncated')
+        or result.get('cached') or details.get('truncation') or details.get('subcommandsTruncated')
+        or details.get('cached') or _OUTPUT_TRUNCATION.search(entry.output_text)
+    )
+
+
 def _passing_check(before_edit, after_edit) -> tuple[int, bool] | None:
-    checks = [(i, code) for i, entry in enumerate(after_edit)
-              if (code := verification_entry_outcome(entry, compound=True)) is not None]
-    if checks and checks[-1][1] == 0:
-        i = checks[-1][0]
-        if not any(_entry_failed(step) for step in after_edit[i + 1:]):
-            return i, False
-    if any(code == 0 for _, code in checks):
-        return None  # Do not use the fallback to override an invalidated verification pass.
-    if any(_entry_failed(step) and _is_inline_python(step) for step in before_edit):
-        failed_checks = {i for i, _ in checks}
-        for i in reversed(range(len(after_edit))):
-            step = after_edit[i]
-            if _entry_failed(step):
-                break  # An earlier pass cannot survive this failure.
-            if i not in failed_checks and step.status is ap.ActionStatus.SUCCEEDED and _is_inline_python(step):
-                return i, True
-    return None
+    failed_repros = {step.arguments.get('command') for step in before_edit
+                     if _entry_failed(step) and _is_inline_python(step) and not _incomplete(step)}
+    inline = None
+    for i in reversed(range(len(after_edit))):
+        entry = after_edit[i]
+        if not entry.tool_name:
+            continue
+        if not tool_succeeded(entry) or _entry_failed(entry) or _incomplete(entry):
+            return inline
+        command = entry.arguments.get('command')
+        code = verification_entry_outcome(entry, compound=True)
+        if code is not None or (entry.tool_name == 'bash' and has_verification_stage(command)):
+            if (code != 0 or _NO_FRESH_TESTS.search(strip_ansi(entry.output_text))
+                    or isinstance(command, str) and _CACHE_SELECTION.search(command)):
+                return None
+            return (i, False) if inline is None else inline
+        if inline is None and _is_inline_python(entry) and command in failed_repros and entry.exit_code == 0:
+            # An inline repro supplements a check, but cannot override an earlier pass
+            # invalidated by a later failed action.
+            if any(verification_entry_outcome(step, compound=True) == 0 for step in after_edit[:i]):
+                continue
+            inline = i, True
+    return inline
 
 
 def sandbox_trial_extent(
@@ -201,7 +226,8 @@ def sandbox_trial_match(
             mutated, paths = _entry_mutated(entry, writes_by_action, workspace)
             if mutated:
                 edits.append((i, entry, paths))
-    if not edits:
+    if (not edits or action_writes.truncated or not edits[-1][2] or not tool_succeeded(edits[-1][1])
+            or any(record.truncated for record in writes_by_action.values())):
         return ap.Match.incompatible({'verified_pass': False})
     after_edit = candidate_results[edits[-1][0] + 1:]
     passing = _passing_check(candidate_results[:edits[0][0]], after_edit)
