@@ -6,6 +6,7 @@ must be independent and safe to run as a subset. Supply complete combined output
 and the exit status of the inner process, not shell/filter status or annotations.
 """
 
+from base64 import b64encode
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import time
 from typing import Protocol
+import zlib
 
 
 @dataclass(frozen=True)
@@ -128,7 +130,7 @@ class AdapterRegistry:
         source_arg = runs[0] if isinstance(cached, CachedRun) else runs
         plan = next((result for adapter in self.adapters
                      if (result := adapter.match(source_arg, command, workspace))), None)
-        if plan is None:
+        if plan is None and not uses_declarative_report(command, workspace):
             # Preserve the established command-level matcher as a conservative
             # compatibility floor. New adapters may add stricter attribution,
             # but they must not reject a reuse the old matcher already proved.
@@ -207,9 +209,11 @@ def _script_source():
 
 
 def _script(shell, function, config):
-    # The executor need not have the Python package installed.
-    source = _script_source()
-    inner = shlex.join((sys.executable, '-c', source + f'\n{function}({config!r})'))
+    # Embed the runner for executors without the package. Compound replay puts
+    # several copies in one Bash argument, which Linux caps at 128 KiB.
+    packed = b64encode(zlib.compress(_script_source().encode())).decode('ascii')
+    code = f'import base64,zlib; exec(zlib.decompress(base64.b64decode({packed!r}))); {function}({config!r})'
+    inner = shlex.join((sys.executable, '-c', code))
     return shell.prefix + inner + shell.suffix
 
 
@@ -793,6 +797,8 @@ class _GenericAdapter:
         return None
 
     def match(self, cached, command, workspace):
+        if uses_declarative_report(command, workspace):
+            return None
         result = _legacy_command(command, workspace)
         if result is None:
             return None
@@ -846,9 +852,21 @@ class RunnerSpec:
     passing: tuple[str, ...] = ('PASS',)
     failing: tuple[str, ...] = ('FAIL',)
     target_equals: bool = False
+    python: bool = False
+    report: str = 'rows'
+    target_separator: str = ''
+    target_pattern: str = ''
+    verbosity_flags: tuple[str, ...] = ()
+    default_verbosity: int = 1
+    bare_v_verbosity: int | None = None
+    numeric_verbosity: bool = True
+    fixed_verbosity: tuple[tuple[str, int], ...] = ()
+    report_preamble: str = ''
+    report_stderr: bool = False
+    partition_flag: str = ''
 
 
-def _target_args(args, values, switches, target_flag=None, exclusions=()):
+def _target_args(args, values, switches, target_flag=None, exclusions=(), *, unique=False):
     options, targets, excluded = [], [], []
     args = iter(args)
     for arg in args:
@@ -872,6 +890,8 @@ def _target_args(args, values, switches, target_flag=None, exclusions=()):
         else:
             return None
     if not isinstance(target_flag, str) and any(unit.startswith('-') or not unit for unit in targets):
+        return None
+    if unique and len(targets) != len(set(targets)):
         return None
     return tuple(options), tuple(dict.fromkeys(targets)), tuple(excluded)
 
@@ -1021,22 +1041,402 @@ class DeclarativeRunnerAdapter:
     def prepare(self, command, workspace):
         return None
 
+    def _prefix(self, shell):
+        from .verification import _unwrap_timeout
+
+        inner = tuple(_unwrap_timeout(shell.argv))
+        argv = _module_argv(shell.argv) if self.spec.python else inner
+        if not argv:
+            return None
+        prefix = self.spec.command_prefix
+        if self.spec.python:
+            if not re.fullmatch(r'python(?:3(?:\.\d+)?)?', posixpath.basename(argv[0])):
+                return None
+            prefix = (argv[0], *prefix)
+        n = len(prefix)
+        args = argv[n:]
+        if argv[:n] == prefix and (not self.spec.target_flag or self.spec.report == 'rows'
+                                   or any(a.partition('=')[0] == self.spec.target_flag for a in args)):
+            return prefix, shell.argv[:len(shell.argv) - len(argv) + n], args
+        return None
+
     def _parse(self, shell):
         spec = self.spec
-        n = len(spec.command_prefix)
-        if shell.argv[:n] != spec.command_prefix:
+        if (prefix := self._prefix(shell)) is None:
             return None
-        parsed = _target_args(shell.argv[n:], spec.value_flags, spec.switch_flags, spec.target_flag,
+        key, original, args = prefix
+        if spec.report != 'rows':
+            return self._parse_report(shell, key, original, args)
+        parsed = _target_args(args, spec.value_flags, spec.switch_flags, spec.target_flag,
                               (spec.exclude_flag,) if spec.exclude_flag else ())
         if parsed is None:
             return None
         options, targets, excluded = parsed
         targets = tuple(unit for unit in targets if all(unit != item for _, item in excluded))
-        base = (*spec.command_prefix, *(word for flag, val in options for word in ((flag,) if val is None else (flag, val))))
-        return base, targets, spec.target_flag, spec.target_equals, ('rows', spec.unit_pattern, spec.passing, spec.failing), ()
+        words = tuple(word for flag, val in options for word in ((flag,) if val is None else (flag, val)))
+        return (*key, *words), targets, spec.target_flag, spec.target_equals, ('rows', spec.unit_pattern, spec.passing, spec.failing), ()
+
+    def _parse_report(self, shell, key, original, args):
+        spec = self.spec
+        verbosity, flags, rest = _runner_verbosity(spec, args)
+        if verbosity is None or (parsed := _target_args(rest, spec.value_flags, spec.switch_flags,
+                                                         spec.target_flag, unique=True)) is None:
+            return None
+        options, targets, _ = parsed
+        if not targets or any(not re.fullmatch(spec.target_pattern, t) for t in targets):
+            return None
+        # Deduplication or overlapping selectors can change test counts and order.
+        option_words = tuple(word for flag, val in options for word in ((flag,) if val is None else (flag, val)))
+        if spec.partition_flag and len(targets) > 1 and (spec.partition_flag, None) not in options:
+            return None
+        keys = targets
+        if spec.report == 'go':
+            keys = _go_selectors(shell.cwd, targets)
+        if not keys or any(a != b and _selector_covers(a, b, spec.target_separator)
+                           for a in keys for b in keys):
+            return None
+        return (key, options), (*original, *option_words, *flags), tuple(zip(keys, targets)), verbosity
 
     def match(self, cached, command, workspace):
+        if self.spec.report != 'rows':
+            return _report_plan(self, cached, command, workspace)
         return _target_plan(self._parse, cached, command, workspace)
+
+
+def _runner_verbosity(spec, args):
+    level, kept, flags = spec.default_verbosity, [], []
+    fixed = dict(spec.fixed_verbosity)
+    args = iter(args)
+    for arg in args:
+        flag, sep, value = arg.partition('=')
+        if flag in fixed and not sep:
+            level = fixed[flag]
+        elif flag in spec.verbosity_flags:
+            if spec.numeric_verbosity:
+                if not sep:
+                    value = next(args, '')
+                    if value:
+                        flags.append(arg)
+                        arg = value
+                if not re.fullmatch(r'[0-3]', value):
+                    return None, (), ()
+                level = int(value)
+            elif sep or flag != '-v' or spec.bare_v_verbosity is None:
+                return None, (), ()
+            else:
+                level = spec.bare_v_verbosity
+        elif (short := re.fullmatch(r'-v([0-3])', arg)) and spec.numeric_verbosity and '-v' in spec.verbosity_flags:
+            level = int(short[1])
+        else:
+            kept.append(arg)
+            continue
+        flags.append(arg)
+    return level, tuple(flags), tuple(kept)
+
+
+def _go_selectors(cwd, targets):
+    if not any(t.startswith('./') or t.endswith('/...') for t in targets):
+        return targets
+    # Local recursive selectors are meaningful only within the current module;
+    # recursive import selectors can also expand dependency packages.
+    try:
+        module = re.search(r'(?m)^module\s+([\w./~+-]+)[ \t]*$', Path(cwd, 'go.mod').read_text())
+    except (OSError, UnicodeError):
+        return None
+    if not module or any(t.endswith('/...') and not t.startswith('./') for t in targets):
+        return None
+    return tuple(posixpath.join(module[1], t[2:]) if t.startswith('./') else t for t in targets)
+
+
+def _selector_covers(parent, child, separator):
+    if parent == child:
+        return True
+    if separator == '/':
+        return parent.endswith('/...') and (child == parent[:-4] or child.startswith(parent[:-3]))
+    return bool(separator and child.startswith(parent + separator))
+
+
+_UNITTEST_SUMMARY = re.compile(r'Ran (\d+) tests? in (\d+(?:\.\d+)?)s')
+_UNITTEST_DIVIDER = '=' * 70
+_UNITTEST_RULE = '-' * 70
+_UNITTEST_STATS = {'FAIL': 'failures', 'ERROR': 'errors', 's': 'skipped',
+                   'expected failure': 'expected failures', 'unexpected success': 'unexpected successes'}
+
+
+def _unittest_footer(units):
+    counts = Counter(unit.status for unit in units)
+    stats = ', '.join(f'{label}={counts[status]}' for status, label in _UNITTEST_STATS.items() if counts[status])
+    failed = any(counts[status] for status in ('FAIL', 'ERROR', 'unexpected success'))
+    return ('FAILED' if failed else 'OK') + (f' ({stats})' if stats else ''), int(failed)
+
+
+def _unittest_report(pattern, preamble, text, code):
+    # CPython keeps the first line of a test's docstring in both the verbose
+    # row and its failure section. Capture it as part of the row, not as a test.
+    units, headers, blocks = {}, {}, {}
+    pending = ''
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line in (_UNITTEST_DIVIDER, _UNITTEST_RULE):
+            break
+        i += 1
+        if not line.strip() or (preamble and re.fullmatch(preamble, line)):
+            continue
+        row = f'{pending}\n{line}' if pending else line
+        match = re.fullmatch(pattern, row, re.S)
+        if not match:
+            if not pending and re.fullmatch(r'[\w.]+ \([\w.]+\)', line):
+                pending = line
+                continue
+            return None
+        pending = ''
+        name, where, status = match['unit'], match['where'], match['status']
+        node = where if where.rsplit('.', 1)[-1] == name else f'{where}.{name}'
+        if node in units:
+            return None
+        headers[node] = f'{name} ({where})'
+        units[node] = TestUnit(node, 's' if status.startswith('skipped ') else status, detail=row)
+    if pending or not units:
+        return None
+    while i < len(lines) and lines[i] == _UNITTEST_DIVIDER:
+        start = i
+        i += 1
+        if i >= len(lines) or not (header := re.fullmatch(r'(FAIL|ERROR|UNEXPECTED SUCCESS): (.+)', lines[i])):
+            return None
+        kind, title = header.groups()
+        node = next((key for key, value in headers.items() if value == title), None)
+        if node not in units or units[node].status != (kind if kind != 'UNEXPECTED SUCCESS' else 'unexpected success') or node in blocks:
+            return None
+        i += 1
+        if kind != 'UNEXPECTED SUCCESS':
+            if i < len(lines) and lines[i] != _UNITTEST_RULE:
+                if lines[i] != units[node].detail.split('\n', 1)[-1].rsplit(' ... ', 1)[0]:
+                    return None
+                i += 1
+            if i >= len(lines) or lines[i] != _UNITTEST_RULE:
+                return None
+            i += 1
+            while i < len(lines) and lines[i] != _UNITTEST_DIVIDER and not (
+                    lines[i] == _UNITTEST_RULE and i + 1 < len(lines) and _UNITTEST_SUMMARY.fullmatch(lines[i + 1])):
+                i += 1
+        blocks[node] = '\n'.join(lines[start:i]).rstrip()
+    if i + 1 >= len(lines) or lines[i] != _UNITTEST_RULE or not (summary := _UNITTEST_SUMMARY.fullmatch(lines[i + 1])):
+        return None
+    if int(summary[1]) != len(units) or any(u.status in ('FAIL', 'ERROR') and node not in blocks for node, u in units.items()):
+        return None
+    tail = [line for line in lines[i + 2:] if line.strip() and not (preamble and re.fullmatch(preamble, line))]
+    footer, expected = _unittest_footer(units.values())
+    if tail != [footer] or code != expected:
+        return None
+    return {node: replace(unit, traceback=blocks.get(node, '')) for node, unit in units.items()}, float(summary[2])
+
+
+def _go_report(pattern, text, code):
+    units, pending = {}, []
+    for line in text.splitlines():
+        if match := re.fullmatch(pattern, line):
+            node, status = match['unit'], match['status']
+            if node in units or (pending and status != 'FAIL'):
+                return None
+            units[node] = TestUnit(node, str(int(status == 'FAIL')), detail='\n'.join((*pending, line)))
+            pending.clear()
+        elif line == 'FAIL' and units and not pending:
+            continue  # Global failure is rendered once, after the merged package rows.
+        elif line.startswith(('--- FAIL:', 'FAIL', ' ', '\t')) or pending:
+            pending.append(line)
+        else:
+            return None
+    return (units, 0) if units and not pending and _unit_code(units.values(), False) == code else None
+
+
+def _cargo_report(pattern, text, code):
+    # Cargo's --test selectors name integration-test *executables*, not the
+    # libtest function filter. Each executable supplies its own counted report.
+    units, lines = {}, text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if not line or re.fullmatch(r'\s+(?:Finished .+|Compiling .+)', line):
+            continue
+        if units and re.fullmatch(r"error: (?:test failed, to rerun pass `--test [\w-]+`|\d+ targets? failed)", line):
+            continue
+        if units and re.fullmatch(r'    `--test [\w-]+`', line):
+            continue
+        header = re.fullmatch(r'\s+Running .+ \(.*/(?P<name>[\w-]+)-[\da-f]+\)', line)
+        if not header or header['name'] in units:
+            return None
+        start = i - 1
+        while i < len(lines) and not lines[i]:
+            i += 1
+        if i >= len(lines) or not (count := re.fullmatch(r'running (\d+) tests?', lines[i])):
+            return None
+        i += 1
+        statuses = []
+        while i < len(lines) and (row := re.fullmatch(r'test ' + pattern, lines[i])):
+            statuses.append(row['status'])
+            i += 1
+        while i < len(lines) and not lines[i]:
+            i += 1
+        if len(statuses) != int(count[1]):
+            return None
+        failed = statuses.count('FAILED')
+        if failed and i < len(lines) and lines[i] == 'failures:':
+            i += 1
+            while i < len(lines) and not lines[i].startswith(('test result:', 'error:')) and not re.match(r'\s+Running ', lines[i]):
+                i += 1
+        if i >= len(lines):
+            return None
+        summary = re.fullmatch(r'test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; '
+                               r'0 measured; 0 filtered out; finished in [\d.]+s', lines[i])
+        passed = statuses.count('ok')
+        if not summary or summary[1] != ('FAILED' if failed else 'ok') or tuple(map(int, summary.groups()[1:])) != (
+                passed, failed, len(statuses) - passed - failed):
+            return None
+        units[header['name']] = TestUnit(header['name'], str(int(bool(failed))), detail='\n'.join(lines[start:i + 1]))
+        i += 1
+    expected = 101 if _unit_code(units.values(), False) else 0
+    return (units, 0) if units and code == expected else None
+
+
+def _structured_report(rule, targets, output, code):
+    kind, pattern, separator, preamble, _ = rule
+    if re.search(r'(?i)\[truncated|\[stderr\]|(?:lines?|bytes?) (?:omitted|truncated)', output):
+        return None
+    if kind == 'unittest':
+        report = _unittest_report(pattern, preamble, output, code)
+    elif kind == 'go':
+        report = _go_report(pattern, output, code)
+    else:
+        report = _cargo_report(pattern, output, code)
+    if report is None:
+        return None
+    units, elapsed = report
+    if any(not any(_selector_covers(t, node, separator) for t in targets) for node in units):
+        return None
+    if any(not any(_selector_covers(t, node, separator) for node in units) for t in targets):
+        return None
+    return units, elapsed
+
+
+def _report_selection(groups, required, separator):
+    selected = {}
+    for target, _ in required:
+        relevant = [(i, {key: unit for key, unit in units.items() if _selector_covers(target, key, separator)})
+                    for i, selectors, units, _ in groups
+                    if any(_selector_covers(s, target, separator) for s in selectors)]
+        relevant = [(i, units) for i, units in relevant if units]
+        if relevant and all(units == relevant[0][1] for _, units in relevant):
+            selected[target] = relevant[-1]
+    return selected
+
+
+def _render_report(rule, verbosity, units, elapsed):
+    kind, _, _, _, stderr = rule
+    if kind != 'unittest':
+        if kind == 'cargo':
+            # Cargo's Running banners come from stderr; libtest rows use stdout.
+            for unit in units:
+                header, _, body = unit.detail.partition('\n')
+                print(header, file=sys.stderr, flush=True)
+                print(body, flush=True)
+        else:
+            for unit in units:
+                print(unit.detail)
+        code = _unit_code(units, False)
+        if kind == 'go' and code:
+            print('FAIL')
+        if kind == 'cargo' and code:
+            failures = [u.nodeid for u in units if u.status == '1']
+            if len(failures) == 1:
+                print(f'error: test failed, to rerun pass `--test {failures[0]}`', file=sys.stderr)
+            else:
+                print(f'error: {len(failures)} targets failed', file=sys.stderr)
+                for name in failures:
+                    print(f'    `--test {name}`', file=sys.stderr)
+            return 101
+        return code
+    out = sys.stderr if stderr else sys.stdout
+    if verbosity >= 2:
+        for unit in units:
+            print(unit.detail, file=out)
+    elif verbosity == 1:
+        print(''.join({'ok': '.', 'FAIL': 'F', 'ERROR': 'E', 's': 's', 'expected failure': 'x',
+                       'unexpected success': 'u'}[u.status] for u in units), file=out)
+    for unit in units:
+        if unit.traceback:
+            print(unit.traceback, end='\n\n', file=out)
+    footer, code = _unittest_footer(units)
+    count = len(units)
+    print(f'{_UNITTEST_RULE}\nRan {count} test{"" if count == 1 else "s"} in {elapsed:.3f}s\n\n{footer}', file=out)
+    return code
+
+
+def _report_replay(config):
+    sources, candidates, argv, base, flag, required, allowed, verbosity, rule = config
+    groups = []
+    for i, (source, targets, output) in enumerate(zip(sources, candidates, _stdin(sources))):
+        if output is not None and (report := _structured_report(rule, targets, output, source[0])):
+            groups.append((i, targets, *report))
+    selected = _report_selection(groups, tuple(item for item in required if item[0] in allowed), rule[2])
+    if not selected:
+        os.execvp(argv[0], argv)
+    remaining = tuple((key, arg) for key, arg in required if key not in selected)
+    spent = {i: elapsed for i, _, _, elapsed in groups}
+    elapsed = sum(spent[i] for i in {i for i, _ in selected.values()})
+    if remaining:
+        args = tuple(word for _, arg in remaining for word in ((flag, arg) if flag else (arg,)))
+        process = subprocess.run((*base, *args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, errors='replace')
+        fresh = _structured_report(rule, tuple(key for key, _ in remaining), process.stdout, process.returncode)
+        if fresh is None:
+            # Keep opaque collection/runner errors visible and never claim a
+            # synthesized complete report when the remainder wasn't attributable.
+            code = _render_report(rule, verbosity, tuple(u for _, rows in selected.values() for u in rows.values()), elapsed)
+            (sys.stderr if rule[4] else sys.stdout).write(process.stdout)
+            sys.exit((process.returncode if process.returncode >= 0 else 128 - process.returncode) or code or 1)
+        units, duration = fresh
+        elapsed += duration
+        for key, _ in remaining:
+            selected[key] = None, {node: unit for node, unit in units.items() if _selector_covers(key, node, rule[2])}
+    ordered = tuple(u for key, _ in required for u in selected[key][1].values())
+    sys.exit(_render_report(rule, verbosity, ordered, elapsed))
+
+
+def _report_plan(adapter, cached, command, workspace):
+    if (shell := _shell(command, workspace)) is None or (authority := adapter._parse(shell)) is None:
+        return None
+    signature, base, required, verbosity = authority
+    spec = adapter.spec
+    rule = spec.report, spec.unit_pattern, spec.target_separator, spec.report_preamble, spec.report_stderr
+    runs = _sources(cached)
+    groups = []
+    for i, run in enumerate(runs):
+        if (not _usable(run) or (old := _shell(run.command, workspace)) is None or old.cwd != shell.cwd
+                or old.suffix.strip() not in {'', '2>&1'} or (candidate := adapter._parse(old)) is None):
+            continue
+        old_signature, _, selectors, detail = candidate
+        if old_signature != signature or detail < verbosity or (spec.report == 'unittest' and detail < 2):
+            continue
+        targets = tuple(key for key, _ in selectors)
+        if report := _structured_report(rule, targets, run.output_text, run.exit_code):
+            groups.append((i, targets, *report))
+    selected = _report_selection(groups, required, spec.target_separator)
+    if not selected:
+        return None
+    # A quiet Python remainder would omit the IDs needed to attribute results.
+    # Render it at the requested level only after parsing the complete report.
+    if spec.report == 'unittest' and verbosity < 2:
+        base += ('-v', '2') if spec.numeric_verbosity else ('-v',)
+    indices = tuple(sorted({i for i, _ in selected.values()}))
+    config = (tuple(_fingerprint(runs[i]) for i in indices), tuple(t for i, t, _, _ in groups if i in indices),
+              shell.argv, base, spec.target_flag, required, tuple(selected), verbosity, rule)
+    units = tuple(unit for _, rows in selected.values() for unit in rows.values())
+    partial = len(selected) != len(required)
+    return ReplayPlan(_script(shell, '_report_replay', config), 'overlap' if partial else 'exact',
+                      units, False, indices, partial_reuse=partial)
 
 
 class PylintAdapter:
@@ -1130,7 +1530,57 @@ def _target_plan(parse, cached, command, workspace):
     return ReplayPlan(_script(shell, '_target_replay', config), 'overlap', covered, False, used, partial_reuse=True)
 
 
-DEFAULT_REGISTRY = AdapterRegistry((PytestAdapter(), PylintAdapter(), _GenericAdapter()))
+_DOTTED_TARGET = r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*'
+_UNITTEST_ROW = (r'(?P<unit>[\w.]+) \((?P<where>[\w.]+)\)(?:\n[^\n]+)? \.\.\. '
+                 r'(?P<status>ok|FAIL|ERROR|skipped [^\n]+|expected failure|unexpected success)')
+_DJANGO_INFRA = (r"(?:Testing against Django installed in .+|Found \d+ test\(s\)\.|"
+                 r"Skipping setup of unused database\(s\): .+|"
+                 r"(?:Creating|Destroying) test database for alias .+\.\.\.|"
+                 r"System check identified no issues \(0 silenced\)\.|Operations to perform:|"
+                 r"  (?:Synchronize unmigrated apps|Apply all migrations): .+|"
+                 r"Synchronizing apps without migrations:|Running migrations:|"
+                 r"  (?:Creating tables\.\.\.|Running deferred SQL\.\.\.|No migrations to apply\.|Applying [\w.]+\.\.\. OK)|"
+                 r"    Creating table \w+)")
+_GO_ROW = r'(?P<status>ok|FAIL|\?)\s+(?P<unit>[\w./~+-]+)(?:\s+(?:[\d.]+s|\(cached\)|\[no test files\]|\[build failed\]))?'
+_CARGO_ROW = r'(?P<unit>[\w:-]+) \.\.\. (?P<status>ok|FAILED|ignored(?:, .+)?)'
+
+_UNITTEST_SPEC = RunnerSpec(('-m', 'unittest'), _UNITTEST_ROW, python=True, report='unittest',
+                            target_separator='.', target_pattern=_DOTTED_TARGET,
+                            bare_v_verbosity=2, numeric_verbosity=False, verbosity_flags=('-v',),
+                            fixed_verbosity=(('--verbose', 2), ('-q', 0), ('--quiet', 0)), report_stderr=True)
+_DJANGO_SPEC = replace(_UNITTEST_SPEC, numeric_verbosity=True, bare_v_verbosity=None,
+                       verbosity_flags=('-v', '--verbosity'), fixed_verbosity=(), report_preamble=_DJANGO_INFRA)
+_DECLARATIVE = tuple(DeclarativeRunnerAdapter(spec) for spec in (
+    _UNITTEST_SPEC, *(replace(_DJANGO_SPEC, command_prefix=prefix) for prefix in (
+        ('tests/runtests.py',), ('runtests.py',), ('manage.py', 'test'))),
+    RunnerSpec(('go', 'test'), _GO_ROW, report='go', target_separator='/',
+               target_pattern=r'(?:\./\.\.\.|(?:\./)?[\w~+-]+(?:[./][\w~+-]+)*(?:/\.\.\.)?)'),
+    RunnerSpec(('cargo', 'test'), _CARGO_ROW, report='cargo', target_pattern=r'[\w-]+',
+               target_flag='--test', switch_flags=('--no-fail-fast',), partition_flag='--no-fail-fast'),
+))
+
+
+def uses_declarative_report(command, workspace):
+    if (shell := _shell(_join_continuations(command), workspace)) is None:
+        return False
+    return any(adapter._prefix(shell) is not None for adapter in _DECLARATIVE)
+
+
+def declarative_report_overlaps(previous, command, workspace):
+    donor, authority = (_shell(_join_continuations(text), workspace) for text in (previous, command))
+    if not donor or not authority or donor.cwd != authority.cwd or donor.suffix.strip() not in {'', '2>&1'}:
+        return False
+    for adapter in _DECLARATIVE:
+        old, requested = adapter._parse(donor), adapter._parse(authority)
+        if not old or not requested:
+            continue
+        detail = max(requested[3], 2) if adapter.spec.report == 'unittest' else requested[3]
+        return old[0] == requested[0] and old[3] >= detail and any(
+            _selector_covers(a, b, adapter.spec.target_separator) for a, _ in old[2] for b, _ in requested[2])
+    return False
+
+
+DEFAULT_REGISTRY = AdapterRegistry((PytestAdapter(), PylintAdapter(), *_DECLARATIVE, _GenericAdapter()))
 
 
 # Loaded in the original pytest process. By waiting until collection is done,

@@ -9,9 +9,12 @@ import subprocess
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.repo_profile import RepoProfile
+from ascout_policy.repo_profile import RepoProfile, detect_python_test_entry
 from ascout_policy.repo_test_index import RepoTestIndex
-from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY, PytestAdapter, _join_continuations
+from ascout_policy.verification_matcher import (
+    CachedRun, DEFAULT_REGISTRY, PytestAdapter, _join_continuations, uses_declarative_report,
+    declarative_report_overlaps,
+)
 
 from ascout_policy.guards import check_workspace_effect, is_workspace_write, last_turn_authority_tools, record_wrote_workspace
 from ascout_policy.info_match import is_readonly_action
@@ -320,10 +323,26 @@ def predict(
     changed = [path for record in action_writes.by_action if record_wrote_workspace(record, workspace)
                for path in record.published_paths]
     ranked, tests = _prediction_candidates(history, changed, workspace)
+    entry = detect_python_test_entry(workspace) if ranked else None
+
+    def label(path):
+        if not entry:
+            return path
+        target = Path(path)
+        if target.is_absolute() or not target.is_relative_to('tests'):
+            return None
+        parts = target.relative_to('tests').with_suffix('').parts if target != Path('tests') else ()
+        return '.'.join(parts) if parts and all(part.isidentifier() for part in parts) else None
+
+    def command_for(group, *, verbose):
+        if entry:
+            return shlex.join(('python', entry, *(label(p) for p in group), *(('-v', '2') if verbose else ())))
+        return 'python -m pytest ' + ('-v -p no:cacheprovider ' if verbose else '') + shlex.join(group)
+
     def eligible(path):
-        return ('benchmark' not in path.lower()
+        return (label(path) is not None and 'benchmark' not in path.lower()
                 and not any(Path(path).is_relative_to(previous) for previous in prior_targets)
-                and not any(covers_verification(cmd, 'python -m pytest ' + shlex.quote(path), workspace)
+                and not any(covers_verification(cmd, command_for([path], verbose=False), workspace)
                             for cmd in already_ran))
 
     targets = [path for path in ranked if eligible(path)][:1]
@@ -346,7 +365,7 @@ def predict(
     targets = [path for group in groups for path in group]
     proposals = [ap.Proposal(
         payload={'kind': 'predicted_tool_calls', 'tool_calls': [{'name': 'bash', 'arguments': {
-            'command': 'python -m pytest -v -p no:cacheprovider ' + shlex.join(group),
+            'command': command_for(group, verbose=True),
         }}]},
         provenance=ap.Provenance(source='rule', label='test_ahead'),
     ) for group in groups]
@@ -439,7 +458,8 @@ def _registry_match(candidate, actions, calls, claimed, premise, workspace):
         command = args.get('command') if (call.get('name') or call.get('tool_name')) == 'bash' else None
         if (not isinstance(target, str) or not target.strip() or target in claimed
                 or not isinstance(command, str) or not command.strip()
-                or ('|' in command and '2>&1 |' not in command and 'pytest' not in command)):
+                or ('|' in command and '2>&1 |' not in command and 'pytest' not in command
+                    and not uses_declarative_report(command, workspace))):
             continue
         selected = [(run, ref) for run, ref, source_args in sources if _same_shell_context(source_args, args)]
         if not selected:
@@ -511,13 +531,15 @@ def match(
             details.update(premise=premise, await_next=True)
         return ap.Match.incompatible(details)
     action, cand_cmd, source_args = cand
+    structured_source = uses_declarative_report(cand_cmd, workspace)
 
     source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
     matching_calls = [
         (call['id'], auth_cmd)
         for call in calls
-        if isinstance(call.get('id'), str) and call['id'] not in claimed
+        if not structured_source and isinstance(call.get('id'), str) and call['id'] not in claimed
         and is_non_mutating_verification(auth_cmd := _verification_command(call))
+        and not uses_declarative_report(auth_cmd, workspace)
         and match_verification_calls([source], [call], workspace=workspace)['matched']
     ]
     target_id = next((action_id for action_id, auth_cmd in matching_calls
@@ -532,6 +554,8 @@ def match(
                       and call['id'] not in claimed and (call.get('name') or call.get('tool_name')) == 'bash']
         for call in bash_calls:
             args = call.get('arguments') or {}
+            if structured_source or (isinstance(cmd := args.get('command'), str) and uses_declarative_report(cmd, workspace)):
+                continue
             if action is None and not _same_shell_context(source_args, args):
                 continue
             if split := verification_remainder(cand_cmd, args.get('command'), workspace,
@@ -548,7 +572,8 @@ def match(
             output = entry_output(action) if action is not None else ''
             for call in bash_calls:
                 args = call.get('arguments') or {}
-                if not _same_shell_context(source_args, args):
+                if (structured_source or not _same_shell_context(source_args, args)
+                        or (isinstance(cmd := args.get('command'), str) and uses_declarative_report(cmd, workspace))):
                     continue
                 if filter_cmd := verification_pipe_filter(
                     cand_cmd, args.get('command'), workspace, output_text=output, truncated=truncated,
@@ -562,7 +587,8 @@ def match(
             args = call.get('arguments') or {}
             command = args.get('command')
             if (isinstance(command, str) and _same_shell_context(source_args, args)
-                    and _PYTEST.overlaps(cand_cmd, command, workspace)):
+                    and (_PYTEST.overlaps(cand_cmd, command, workspace)
+                         or declarative_report_overlaps(cand_cmd, command, workspace))):
                 return ap.Match.incompatible({
                     'premise': premise, 'command_matched': True,
                     'verification_running': True, 'target_action_id': call['id'],

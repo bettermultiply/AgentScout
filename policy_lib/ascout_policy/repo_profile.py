@@ -21,7 +21,8 @@ from .repo_test_index import RepoTestIndex
 
 _CONFIGS = ('pyproject.toml', 'pytest.ini', 'setup.cfg', 'tox.ini', 'Makefile',
             'Cargo.toml', 'package.json')
-_ENTRY_PATTERNS = ('runtests.py', 'tests/runtests.py', 'scripts/test*.sh')
+_PYTHON_TEST_ENTRIES = ('tests/runtests.py', 'runtests.py')
+_ENTRY_PATTERNS = (*_PYTHON_TEST_ENTRIES, 'scripts/test*.sh')
 _CACHE_VERSION = 1
 
 
@@ -33,6 +34,12 @@ class StaticTestConfig:
 
 def _is_repo_file(path: Path) -> bool:
     return path.is_file() and path.resolve() == path
+
+
+def detect_python_test_entry(repo_root: str | Path) -> str | None:
+    """Find a conventional Python test script without indexing or reading configs."""
+    root = Path(repo_root).resolve()
+    return next((name for name in _PYTHON_TEST_ENTRIES if _is_repo_file(root / name)), None)
 
 
 def detect_test_config(repo_root: str | Path) -> StaticTestConfig:

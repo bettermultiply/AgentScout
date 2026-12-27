@@ -1223,6 +1223,26 @@ class TestAheadIntegrationRegression(unittest.TestCase):
             self.assertEqual(prediction.patch['test_ahead_epoch_targets'], [leaf, 'pkg/sub'])
             load.assert_not_called()
 
+    def test_predict_switches_to_local_python_test_script_without_reading_configs(self):
+        for entry in ('tests/runtests.py', 'runtests.py'):
+            with self.subTest(entry=entry), TemporaryDirectory() as workspace:
+                root = Path(workspace)
+                leaf = 'tests/responses/test_cookie.py'
+                folder = root / 'tests/responses'
+                folder.mkdir(parents=True)
+                for file in (root / leaf, folder / 'test_other.py', root / entry):
+                    file.touch()
+                writes = ap.ActionWrites._from_raw({'by_action': [
+                    {'action_id': 'edit', 'mounts': {'workspace': {'paths': [leaf]}}},
+                ]})
+                with patch.object(policy.RepoProfile, 'load') as load:
+                    prediction = policy.predict([], writes, workspace, ap.PolicyState())
+                self.assertEqual([p.payload['tool_calls'][0]['arguments']['command']
+                                  for p in prediction.result.proposals if p.payload], [
+                    f'python {entry} responses.test_cookie -v 2', f'python {entry} responses -v 2',
+                ])
+                load.assert_not_called()
+
     def test_predict_dispatches_disjoint_group_in_flat_test_directory(self):
         with TemporaryDirectory() as workspace:
             folder = Path(workspace, 'pkg/tests')
