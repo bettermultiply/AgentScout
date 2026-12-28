@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ascout_policy.repo_profile import (ProbeCases, RepoProfile, detect_test_config, generate_runner_spec,
-                                        verify_runner_spec)
+from ascout_policy.repo_profile import (ProbeCases, RepoProfile, detect_python_test_entry, detect_test_config,
+                                        generate_runner_spec, verify_runner_spec)
 from ascout_policy.verification_matcher import (CachedRun, DeclarativeRunnerAdapter, RunnerSpec, _DJANGO_SPEC)
 from ascout_policy.repo_test_index import RepoTestIndex
 
@@ -86,6 +86,17 @@ class RepoProfileTests(unittest.TestCase):
 
     def load(self, **kwargs):
         return RepoProfile.load(self.root, cache_dir=self.cache, **kwargs)
+
+    def test_detects_conventional_python_bin_test_after_runtests(self):
+        self.put('bin/test', '#!/usr/bin/env python3\nimport unittest\n')
+        self.put('runtests.py', '')
+        self.assertEqual(detect_python_test_entry(self.root), ENTRY)
+        (self.root / ENTRY).unlink()
+        self.assertEqual(detect_python_test_entry(self.root), 'runtests.py')
+        (self.root / 'runtests.py').unlink()
+        self.assertEqual(detect_python_test_entry(self.root), 'bin/test')
+        self.put('bin/test', '#!/bin/sh\nexit 0\n')
+        self.assertIsNone(detect_python_test_entry(self.root))
 
     def test_static_detection(self):
         self.put('pyproject.toml', '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')

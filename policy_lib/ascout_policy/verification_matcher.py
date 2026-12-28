@@ -7,6 +7,7 @@ and the exit status of the inner process, not shell/filter status or annotations
 """
 
 from collections.abc import Sequence
+import ast
 from dataclasses import asdict, dataclass, fields, replace
 from functools import lru_cache
 import inspect
@@ -70,6 +71,15 @@ class AdapterRegistry:
         source, command = map(_join_continuations, (source, command))
         if _unsafe_redirect(command, workspace):
             return False
+        if (compound := _split_compound(command, workspace)) is not None:
+            prefix, segments = compound
+            prefix = re.sub(r'[;\n]$', ' &&', prefix)
+            for segment, _ in segments:
+                if not _readonly_segment(segment):
+                    break
+                if self.overlaps(source, prefix + segment, workspace):
+                    return True
+            return _GenericAdapter().overlaps(source, command, workspace)
         for adapter in self.adapters:
             if adapter.claims(command, workspace):
                 return adapter.overlaps(source, command, workspace)
@@ -107,7 +117,8 @@ class AdapterRegistry:
             for index, (segment, separator) in enumerate(segments):
                 plan = plans[index] if index < len(plans) else None
                 if plan in matched:
-                    segment = plan.command[len(command_prefix):]
+                    segment = (plan.command[len(command_prefix):] if command_prefix
+                               else segment[:len(segment) - len(segment.lstrip())] + plan.command)
                     if multiple:
                         if plan.used_indices == used:
                             segment = '{ ' + segment + '; } < "$_ascout_input"'
@@ -152,7 +163,7 @@ class AdapterRegistry:
             if adapter.claims(command, workspace):
                 plan = adapter.match(runs, command, workspace)
                 if plan is None and isinstance(adapter, PytestAdapter):
-                    return _GenericAdapter().match(runs, command, workspace)
+                    return _GenericAdapter().match(runs, command, workspace, legacy_only=True)
                 return plan
         return None
 
@@ -192,11 +203,47 @@ def _script_source():
         return inspect.getsource(verification_replay)
 
 
+def _script_prefix():
+    return f'exec(compile({_script_source()!r}, "<ascout-replay>", "exec")); '
+
+
 def _script(shell, function, config):
     # The executor does not necessarily have the planner's filesystem.
-    code = f'exec(compile({_script_source()!r}, "<ascout-replay>", "exec")); {function}({config!r})'
+    code = f'{_script_prefix()}{function}({config!r})'
     inner = shlex.join((sys.executable, '-c', code))
     return shell.prefix + inner + shell.suffix
+
+
+def _unwrap_replay_stage(stage):
+    if '<ascout-replay>' not in stage or not (parsed := _shell(stage, '/')):
+        return None
+    if parsed.prefix or len(parsed.argv) != 3 or parsed.argv[:2] != (sys.executable, '-c'):
+        return None
+    code = parsed.argv[2]
+    prefix = _script_prefix()
+    if not code.startswith(prefix):
+        return None
+    function, _, argument = code[len(prefix):].partition('(')
+    size = {'_copy_replay': 3, '_pytest_replay': 5, '_runner_replay': 10}.get(function)
+    if size is None or not argument.endswith(')'):
+        return None
+    literal = argument[:-1]
+    try:
+        config = ast.literal_eval(literal)
+        # Only recognize the generated call, never execute or accept extra code.
+        if type(config) is not tuple or len(config) != size or repr(config) != literal:
+            return None
+    except (ValueError, SyntaxError, RecursionError):
+        return None
+    argv = config[2]
+    if type(argv) is not tuple or not argv or any(type(word) is not str or '\0' in word for word in argv):
+        return None
+    if function == '_copy_replay' and len(argv) == 3 and argv[:2] == ('bash', '-c'):
+        original = _shell(argv[2], '/')
+        if not original or original.prefix or original.suffix:
+            return None
+        argv = original.argv
+    return shlex.join(argv) + parsed.suffix
 
 
 @dataclass(frozen=True)
@@ -350,15 +397,6 @@ class PytestAdapter:
         a = _parse(source, workspace)
         if a is None or a.suffix.strip() not in {'', '2>&1'}:
             return _GenericAdapter().overlaps(source, command, workspace)
-        if (compound := _split_compound(_join_continuations(command), workspace)) is not None:
-            prefix, segments = compound
-            for segment, _ in segments:
-                if not _readonly_segment(segment):
-                    break
-                b = _parse(prefix + segment, workspace)
-                if b is not None and '>' not in b.suffix.replace('2>&1', '') and _pytest_overlap(a, b):
-                    return True
-            return False
         b = _parse(command, workspace)
         return _GenericAdapter().overlaps(source, command, workspace) or b is not None and '>' not in b.suffix.replace('2>&1', '') and _pytest_overlap(a, b)
 
@@ -429,13 +467,6 @@ class _GenericAdapter:
                 or legacy.verification_pipe_filter(source, command, workspace, output_text='',
                                                    truncated=False, succeeded=True)):
             return True
-        if compound := _split_compound(command, workspace):
-            prefix, segments = compound
-            for segment, _ in segments:
-                if not _readonly_segment(segment):
-                    break
-                if DEFAULT_REGISTRY.overlaps(source, prefix + segment, workspace):
-                    return True
         return False
 
     def prepare(self, command, workspace):
@@ -466,7 +497,7 @@ class _GenericAdapter:
                 return ReplayPlan(filters, 'legacy filter', (), False, (i,), legacy.contains_verification(filters))
         return None
 
-    def match(self, cached, command, workspace):
+    def match(self, cached, command, workspace, *, legacy_only=False):
         from . import verification as legacy
 
         normalized = _legacy_command(command, workspace)
@@ -486,12 +517,18 @@ class _GenericAdapter:
             if old.suffix.strip() not in {'', '2>&1'} and run.command.strip() != command.strip():
                 continue
             direct = not (shell.prefix or shell.suffix or old.prefix or old.suffix) and run.command.strip() == command.strip()
-            if shell.suffix.strip() not in {'', '2>&1'}:
+            structured = not legacy_only and _shell(command, workspace) is not None
+            category = 'exact' if structured else 'legacy exact'
+            if shell.suffix.strip() not in {'', '2>&1'} and not (
+                structured and legacy.verification_pipe_filter(run.command, command, workspace,
+                    output_text=run.output_text, exit_code=run.exit_code, succeeded=run.exit_code == 0)
+            ):
                 if run.command.strip() != command.strip() or not legacy.is_non_mutating_verification(command):
                     continue
+                category = 'legacy exact'
                 shell = _Shell(('bash', '-c', command), workspace, '', '')
             return ReplayPlan(_script(shell, '_copy_replay', ((_fingerprint(run),), (0,), shell.argv)),
-                              'legacy exact', (), False, (i,), direct_copy=direct)
+                              category, (), False, (i,), direct_copy=direct)
         return None
 
 
@@ -931,7 +968,8 @@ def _validate_serialized_spec(spec):
         if replace(spec, command_prefix=_DJANGO_SPEC.command_prefix) != _DJANGO_SPEC:
             raise ValueError('unsupported unittest grammar or options')
         return
-    if spec != RunnerSpec(spec.command_prefix, spec.unit_pattern, passing=spec.passing, failing=spec.failing):
+    if spec != RunnerSpec(spec.command_prefix, spec.unit_pattern, passing=spec.passing, failing=spec.failing,
+                          python=spec.python):
         raise ValueError('custom row reports accept only literal positional targets')
     unit = r'\(\?P<unit>\[(?:\\w|[a-zA-Z0-9._:/-]){1,30}\]\+\)'
     status = r'\(\?P<status>[A-Za-z0-9_-]+(?:\|[A-Za-z0-9_-]+)*\)'
@@ -944,7 +982,8 @@ def _validate_serialized_spec(spec):
 def runner_spec_template(entry):
     if entry in ('tests/runtests.py', 'runtests.py'):
         return replace(_DJANGO_SPEC, command_prefix=(entry,))
-    return RunnerSpec(('./' + entry,), r'(?P<unit>[\w.-]+) (?P<status>PASS|FAIL)')
+    prefix = (entry,) if entry == 'bin/test' else ('./' + entry,)
+    return RunnerSpec(prefix, r'(?P<unit>[\w.-]+) (?P<status>PASS|FAIL)', python=entry == 'bin/test')
 
 
 def registry_with_runner_specs(specs, workspace):

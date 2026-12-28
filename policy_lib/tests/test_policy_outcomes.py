@@ -1,3 +1,5 @@
+import shlex
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,6 +10,8 @@ from ascout_policy.info_match import filter_novel_readonly
 from ascout_policy.readonly_salvage import collect_readonly_salvage
 from ascout_policy.guards import is_workspace_write
 from ascout_policy.verification import is_workspace_mutation, verification_outcome
+from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
+from ascout_policy.shell_split import split_pipeline_stages, top_level_statements
 
 
 class VerificationOutcomeTest(unittest.TestCase):
@@ -79,6 +83,55 @@ class VerificationOutcomeTest(unittest.TestCase):
                             'exit_code': tail_code, 'pipestatus': [code, tail_code],
                         }]}}
                         self.assertEqual(verification_outcome(pipeline, result, compound=compound), expected)
+
+    def test_observes_replayed_pipeline_status(self):
+        pytest = 'python -m pytest astropy/nddata -q -p no:cacheprovider -x'
+        unittest_donor = CachedRun('python3 -m unittest sample -v', '\n'.join((
+            'test_one (sample.Case) ... ok', '-' * 70, 'Ran 1 test in 0.001s', '', 'OK', '',
+        )), 0)
+        for runner, donor, function in (
+            (pytest, CachedRun(pytest, '1 passed in 0.1s', 0), '_copy_replay'),
+            (pytest.replace('astropy/nddata', '"astropy/nddata"'),
+             CachedRun(pytest.replace('astropy/nddata', 'astropy/nddata/tests/test_nddata.py'),
+                       '1 passed in 0.1s', 0), '_pytest_replay'),
+            ('python3 -m unittest sample -q', unittest_donor, '_runner_replay'),
+        ):
+            command = 'cd /workspace && ' + runner + ' 2>&1 | tail -4'
+            plan = DEFAULT_REGISTRY.match(donor, command, '/workspace')
+            self.assertIsNotNone(plan, function)
+            (_, cd), (_, pipeline) = top_level_statements(plan.command)
+            stage, tail = split_pipeline_stages(pipeline)
+            self.assertIn(function + '(', stage)
+            for compound in (False, True):
+                for code in (0, 1):
+                    with self.subTest(function=function, compound=compound, code=code):
+                        result = {'details': {'exitCode': 0, 'subcommands': [
+                            dict(command=cd, pipestatus=[0], exit_code=0),
+                            dict(command=stage, pipeline_commands=[stage, tail],
+                                 pipestatus=[code, 0], exit_code=0),
+                        ]}}
+                        self.assertEqual(verification_outcome(command, result, compound=compound), code)
+
+    def test_rejects_unrelated_replay_pipeline_stages(self):
+        runner = 'python -m pytest tests -q'
+        command = runner + ' 2>&1 | tail -4'
+        donor = CachedRun(runner, '1 passed in 0.1s', 0)
+        stage, tail = split_pipeline_stages(DEFAULT_REGISTRY.match(donor, command, '/workspace').command)
+        spoof = shlex.join((sys.executable, '-c', 'print("<ascout-replay>")')) + ' 2>&1'
+        executable, flag, code, _ = shlex.split(stage)
+        tampered = shlex.join((executable, flag, code + '; print("extra code")')) + ' 2>&1'
+        other = runner.replace(' tests ', ' other ')
+        other_plan = DEFAULT_REGISTRY.match(CachedRun(other, donor.output_text, 0),
+                                            other + ' 2>&1 | tail -4', '/workspace')
+        other_stage, _ = split_pipeline_stages(other_plan.command)
+        for case, unrelated in (('marker only', spoof), ('tampered wrapper', tampered),
+                                ('different argv', other_stage), ('missing redirection', stage.removesuffix(' 2>&1'))):
+            result = {'details': {'exitCode': 0, 'subcommands': [
+                dict(command=unrelated, pipeline_commands=[unrelated, tail], pipestatus=[0, 0], exit_code=0),
+            ]}}
+            for compound in (False, True):
+                with self.subTest(compound=compound, case=case):
+                    self.assertIsNone(verification_outcome(command, result, compound=compound))
 
     def test_replays_historical_cargo_failure(self):
         cargo = 'cargo test --lib runtime::backends::filesystem'

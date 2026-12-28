@@ -14,7 +14,9 @@ from . import info_match as shell
 from .guards import bash_commands, is_scratch_write, is_workspace_write, record_wrote_workspace
 from .schema import ActionStatus, ActionWriteRecord, Admit, ForkTrigger, ToolRecord
 from .shell_parse import SHELL_TOKEN_RE, entry_output, shell_token, strip_ansi
+from ._verification_shell import _readonly_observation, _shell as _replay_shell
 from .shell_split import match_or_fork_trigger, split_pipeline_stages, top_level_statements
+from .verification_matcher import _unwrap_replay_stage
 
 _PYTHON = r'python(?:[23](?:\.\d+)?)?'
 _FRAMEWORKS = {'pytest', 'unittest'}
@@ -388,19 +390,15 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
                     if name == 'tee':
                         if len(args) != 1 or not _temporary_output(args[0]):
                             return []
-                    elif name in ('head', 'tail'):
-                        shell._line_ranges(name, args, '.', stream=True)
-                    elif name in ('grep', 'egrep', 'fgrep', 'rg'):
-                        # Inversion is harmless for a stream filter; do not broaden
-                        # the file-search matcher, which reasons about positive hits.
-                        if name in ('grep', 'egrep', 'fgrep') and args[:1] == ['-v']:
-                            args = args[1:]
+                    elif name == 'rg' and args[:1] != ['--no-config']:
+                        # Recognize existing rg verification commands without
+                        # treating an unchecked config as safe to replay.
                         options, operands = shell._search_options(name, args)
-                        pattern_count = int(not any(flag in ('-e', '--regexp') for flag, _ in options))
-                        if (len(operands) < pattern_count or operands[pattern_count:] not in ([], ['-'])
+                        patterns = int(not any(flag in ('-e', '--regexp') for flag, _ in options))
+                        if (len(operands) < patterns or operands[patterns:] not in ([], ['-'])
                                 or any(flag in ('-r', '-R', '--recursive', '--dereference-recursive') for flag, _ in options)):
                             return []
-                    elif name not in ('sed', 'awk') or not _readonly_pipe_stage(name, args):
+                    elif not _readonly_pipe_stage(name, args):
                         return []
                 if not filters:
                     return []
@@ -423,12 +421,9 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
         start = end
     parts.append(command[start:redirect])
     local_dirs = []
-    unchecked = re.sub(r'\$\{PWD\}|\$PWD(?!\w)', lambda match: ' ' * len(match[0]), command)
-    # A dollar in a single-quoted stream pattern is not an expansion.
-    unchecked = unchecked[:filter_start] + shell._UNQUOTED.sub(
-        lambda match: match[0].replace('$', ' ') if match[0].startswith("'") else match[0],
-        unchecked[filter_start:],
-    )
+    # The filter tokenizer has already rejected shell expansions. A literal
+    # end-of-line anchor is allowed in either single or double quotes.
+    unchecked = re.sub(r'\$\{PWD\}|\$PWD(?!\w)', lambda match: ' ' * len(match[0]), command[:filter_start])
     if log_suffix is not None and redirect is not None and _log_display(log_suffix, _directory((*cwd, *local_dirs), None)):
         unchecked = unchecked[:redirect + 1] + ' ' * (len(unchecked) - redirect - 1)
     if '$' in unchecked:
@@ -867,12 +862,11 @@ def _parse_command(command):
             batch.masks_exit |= masked or sequence_continues
         elif _scratch_setup(part, cwd):
             batch.has_scratch_setup = True
-        else:
+        elif _literal_echo(part) or _readonly_observation(part):
             observed = ' && '.join([*(f'cd {shlex.quote(path)}' for path in cwd), part])
-            args = {'command': observed}
-            if not (_literal_echo(part) or shell.is_readonly_action('bash', args)):
-                return None
-            batch.observations.append({'name': 'bash', 'arguments': args})
+            batch.observations.append({'name': 'bash', 'arguments': {'command': observed}})
+        else:
+            return None
     return batch if batch.checks or batch.observations or not cwd else None
 
 
@@ -934,6 +928,9 @@ def verification_outcome(command, result, *, compound=False):
     if overall is not None and not _valid_verification_code(overall):
         return None
     batch = _command(command)
+    if batch is None and has_verification_stage(command):
+        # An opaque statement outside the check can also mask the runner's status.
+        return _observed_verification_outcome(command, result)
     if not (batch and batch.checks and batch.masks_exit):
         return overall
 
@@ -951,10 +948,18 @@ def verification_outcome(command, result, *, compound=False):
 
     expected = Counter(signature for signature, _ in batch.checks)
     observed = Counter()
+    replay_keys = None
     verdict = 0
     for record in records:
         if not isinstance(record, Mapping) or not isinstance(source := record.get('command'), str):
             return None
+        if restored := _unwrap_replay_stage(source):
+            if replay_keys is None:
+                replay_keys = {_replay_stage_key(stage) for _, stmt in top_level_statements(command) or ()
+                               for stage in split_pipeline_stages(stmt)}
+            if _debug_stage_key(restored) not in replay_keys:
+                continue
+            source = restored
         # A DEBUG callback captures the redirected runner separately from its
         # log display. Admission of the full command already checked the log.
         redirect = next((token.start() for token in shell._shell_tokens(source)
@@ -1748,17 +1753,20 @@ def _pipe_filter(source, check, status, workspace, exit_code):
             return None
         # $? is the status of the replayed filter, not the cached check.
         status = '; ' + status.replace('${PIPESTATUS[0]}', str(exit_code if exit_code is not None else 0))
-    filter_cmd = pipe[1]
+    if _readonly_filter_pipeline(pipe[1]):
+        return pipe[1] + status
+    return None
+
+
+def _readonly_filter_pipeline(command):
     try:
-        stages = shell._shell_commands(filter_cmd)
-        if stages and all(
+        stages = shell._shell_commands(command)
+        return bool(stages) and all(
             separator == ('|' if i < len(stages) - 1 else None) and _readonly_pipe_stage(name, args)
             for i, ((name, *args), separator) in enumerate(stages)
-        ):
-            return filter_cmd + status
+        )
     except (IndexError, ValueError):
-        pass
-    return None
+        return False
 
 
 def _readonly_pipe_remainder(statement):
@@ -1768,7 +1776,7 @@ def _readonly_pipe_remainder(statement):
             return False
     if any(t['operator'] not in (None, '|') or t[0].startswith('#') for t in shell._shell_tokens(statement)):
         return False
-    return (shell.is_readonly_action('bash', {'command': statement})
+    return (_readonly_observation(statement)
             or (not re.search(_STATUS_VALUE, statement) and _readonly_statement(statement)))
 
 
@@ -1999,6 +2007,14 @@ def _debug_stage_key(stage):
     return tuple(tokens)
 
 
+def _replay_stage_key(stage):
+    # The matcher stores literal argv, not the original shell quoting. Keep
+    # the suffix (including FD boundaries) in the comparison.
+    if (parsed := _replay_shell(stage, '/')) and not parsed.prefix:
+        return _debug_stage_key(shlex.join(parsed.argv) + parsed.suffix)
+    return None
+
+
 def _is_missing_python_module(record, output_text) -> bool:
     stages = record.get('pipeline_commands', [record['command']])
     if not stages:
@@ -2077,11 +2093,14 @@ def _observed_verification_outcome(command, outcome):
         return None
 
     expected = []
+    expected_commands = {}
     for _, statement in statements:
         stages = split_pipeline_stages(statement)
         targets = list(_verification_stage_indices(stages))
         if targets:
-            expected.append((tuple(map(_debug_stage_key, stages)), targets))
+            keys = tuple(map(_debug_stage_key, stages))
+            expected.append((keys, targets))
+            expected_commands[keys] = stages
     if not expected:
         return None
     if len(statements) == len(expected) == len(expected[0][0]) == 1:
@@ -2096,17 +2115,23 @@ def _observed_verification_outcome(command, outcome):
     passed_primary = False
     output_text = entry_output(outcome)
     output_text = strip_ansi(output_text) if isinstance(output_text, str) else ''
-    expected_commands = {stages for stages, _ in expected}
     for record in records:
         if not isinstance(record, Mapping) or not isinstance(source := record.get('command'), str):
             return None
         stages = record.get('pipeline_commands', [source])
         if not isinstance(stages, list) or not all(isinstance(stage, str) for stage in stages):
             return None
-        stages = tuple(map(_debug_stage_key, stages))
-        if stages not in expected_commands:
+        restored = tuple(map(_unwrap_replay_stage, stages))
+        keys = tuple(_debug_stage_key(replay or stage) for replay, stage in zip(restored, stages))
+        if any(restored):
+            matches = {original for original, sources in expected_commands.items() if len(original) == len(keys)
+                       and all(key == (_replay_stage_key(sources[i]) if restored[i] else original[i])
+                               for i, key in enumerate(keys))}
+        else:
+            matches = (keys,) if keys in expected_commands else ()
+        if not matches:
             continue
-        if next_check == len(expected) or stages != expected[next_check][0]:
+        if next_check == len(expected) or expected[next_check][0] not in matches:
             return None
         codes = record.get('pipestatus')
         if not isinstance(codes, list) or len(codes) != len(stages) or not all(map(_valid_verification_code, codes)):
