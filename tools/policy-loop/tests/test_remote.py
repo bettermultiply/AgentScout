@@ -379,6 +379,41 @@ class RemoteRunnerTest(unittest.TestCase):
                     remote.run_live(Mock(), args)
                 build.assert_not_called()
 
+    def test_collect_live_returns_audit_ledgers_and_keeps_full_recording_on_host(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp).resolve()
+            local = base/'client'
+            local.mkdir()
+            for folder in ('runs', 'experiments'):
+                (base/'corpus'/folder).mkdir(parents=True)
+            staging = base/'tmp/fixture'
+            events = b'{"message":"synthetic"}\n'
+            records = b'{"record_id":"fixture"}\n'
+            host = Mock()
+            host.guest.return_value = ['unused-guest']
+
+            def run(body, *, output=False, data=None):
+                if not staging.exists():
+                    # Stand in for the guest-to-host tar transfer, not the client download.
+                    (staging/'run/policy_evidence').mkdir(parents=True)
+                    (staging/'run/events.jsonl').write_bytes(events)
+                    (staging/'run/policy_evidence/records.jsonl').write_bytes(records)
+                    (staging/'run/native-session.jsonl').write_text('host only\n')
+                    remote.corpus.dump(staging/'metrics.json', {'run_id': 'run-fixture', 'acceptance_exit': 0})
+                    (staging/'acceptance_exit').write_text('0\n')
+                    return None
+                return subprocess.run(['bash', '-euo', 'pipefail', '-c', body], input=data,
+                                      capture_output=output, check=True)
+
+            host.run.side_effect = run
+            with patch.object(remote, 'BASE', base):
+                result = remote.collect_live(host, 'fixture', '/guest', 'fixture', local)
+            self.assertEqual((local/'events.jsonl').read_bytes(), events)
+            self.assertEqual((local/'policy_evidence/records.jsonl').read_bytes(), records)
+            self.assertFalse((local/'native-session.jsonl').exists())
+            self.assertTrue((Path(result['run_dir'])/'native-session.jsonl').is_file())
+            self.assertFalse(staging.exists())
+
     def test_live_scores_after_lifecycle_check_then_collects_and_destroys(self):
         args = argparse.Namespace(parallel=1, instances=['a__b-1'], timeout=60, smoke_no_model=True,
                                   policy='coding', policy_dir=None, model='fake', spec_model='fake')
