@@ -1258,13 +1258,86 @@ def _is_readonly_preamble(stmt: str) -> bool:
     return True
 
 
+def _scratch_verification_path(path):
+    path = posixpath.normpath(path.partition('::')[0])
+    return path in ('/tmp', '/var/tmp') or path.startswith(('/tmp/', '/var/tmp/'))
+
+
+def _verification_stage_has_diagnostic_output(stage):
+    end = next((token.start() for token in shell._shell_tokens(stage)
+                if token['operator'] in ('>', '>>', '&>', '&>>', '2>&1', '<')), len(stage))
+    words = _stage_words(stage[:end])
+    if not words:
+        return False
+    name, *args = words
+    name = posixpath.basename(name)
+    if re.fullmatch(_PYTHON, name):
+        args = _strip_python_flags(args)
+        if args[:2] == ['-m', 'pytest']:
+            name, args = 'pytest', args[2:]
+        elif args and _scratch_verification_path(args[0]):
+            return True
+    if name not in ('pytest', 'py.test'):
+        return any(_scratch_verification_path(arg) for arg in words)
+
+    value_flags = VERIFICATION_SPEC.pytest_value_flags | VERIFICATION_SPEC.pytest_semantic_flags
+    options = iter(args)
+    for arg in options:
+        flag, equal, value = arg.partition('=')
+        if arg == '--':
+            return any(_scratch_verification_path(path) for path in options)
+        if flag in value_flags and not equal:
+            value = next(options, '')
+        if (re.fullmatch(r'-[qvxs]*s[qvxs]*', flag) or (flag, value) == ('--capture', 'no')
+                or _scratch_verification_path(arg)):
+            return True
+    return False
+
+
+def _verification_has_diagnostic_output(statements):
+    # Keep status annotations and displays of the check's own temporary log,
+    # but not independent observations whose contents would be lost on promotion.
+    trailing = []
+    check = None
+    stashed = False
+    for _, statement in (*statements, (None, '')):
+        stages = split_pipeline_stages(statement)
+        indices = list(_verification_stage_indices(stages))
+        if not indices and statement:
+            if check is None:
+                stashed |= bool(re.fullmatch(r'git stash(?: push)?(?: -q)?', statement))
+            else:
+                trailing.append(statement)
+            continue
+        if trailing:
+            suffix = '; ' + '; '.join(trailing)
+            redirect = next((token.end() for token in shell._shell_tokens(check)
+                             if token['operator'] == '>'), None)
+            displays_log = (redirect is not None
+                            and not any(re.match(r'cat(?:[ \t]|$)', display) for display in trailing)
+                            and _log_display(check[redirect:] + suffix, '.'))
+            if not displays_log:
+                for display in trailing:
+                    if stashed and re.fullmatch(r'git stash pop(?: -q)?', display):
+                        stashed = False
+                    elif not (_CD_PREAMBLE.fullmatch(display)
+                              or re.fullmatch(_STATUS_ECHO, display) or re.fullmatch(_STATUS_PRINTF, display)):
+                        return True
+            trailing.clear()
+        check = statement
+        if any(_verification_stage_has_diagnostic_output(stages[index]) for index in indices):
+            return True
+    return False
+
+
 def admit_verification(command, *, workspace=None) -> bool | dict:
     """Admit a whole verification batch or defer to a later verification statement."""
     inner, subshell = _unwrap_group(command)
     statements = top_level_statements(inner) or ()
     # The stage-only fallback must not bypass output-file validation. Leave
     # unrelated preambles on the existing deferred-admission path.
-    if not _verification_outputs_are_temporary(statements, workspace):
+    if (not _verification_outputs_are_temporary(statements, workspace)
+            or _verification_has_diagnostic_output(statements)):
         return False
     batch = _command(command)
     # Trimming a shell group is for analysis only; never use it for source offsets.

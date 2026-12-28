@@ -2,6 +2,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
+
+import ascout_policy as ap
 
 from assets.policy.coding import specagent, verification
 from assets.policy.verification import decisions
@@ -14,6 +17,64 @@ from ascout_policy.verification import (
 
 
 class VerificationAdmissionTest(unittest.TestCase):
+    def test_pass_proposal_omits_verbose_output_and_guides_continuation(self):
+        command = 'pytest tests/test_a.py'
+        guidance = 'Continue directly to the next step.'
+        with patch.object(verification, 'predict_outcomes_by_model', return_value={'pass'}):
+            batch = verification.predict(SimpleNamespace(arguments={'command': command}), None, {
+                'predictor_model': 'mock', 'on_pass': {'guidance': guidance},
+            }, None)
+        proposal, = batch.proposals
+        self.assertEqual(proposal.payload, ap.ToolOutput(
+            'Command exited with status 0 (all tests passed; verbose output omitted).'))
+        self.assertEqual(proposal.provenance, ap.Provenance(
+            source='fast_model', label='verification_pass', extra={'authority_command': command}))
+        self.assertEqual(proposal.candidate_guidance, guidance)
+
+    def test_pass_stops_overlapping_bash_reruns_but_allows_next_stage(self):
+        results = ap.ResultFacts._from_raw({})
+        with TemporaryDirectory() as workspace:
+            tests = Path(workspace) / 'tests'
+            tests.mkdir()
+            for name in ('test_a.py', 'test_b.py'):
+                (tests / name).touch()
+            for source, command, expected in (
+                ('pytest tests', 'python -m pytest tests/test_a.py', ap.Extent.STOP),
+                ('pytest tests | tail -4', 'pytest tests/test_a.py > /tmp/test.log', ap.Extent.STOP),
+                ('cargo test --lib 2>&1 | tail -5', 'cargo test --lib > /tmp/test.log', ap.Extent.STOP),
+                ('git stash && pytest tests/test_a.py; git stash pop', 'pytest tests/test_a.py', ap.Extent.STOP),
+                ('bin/test --no-colors tests', 'python bin/test tests/test_a.py --no-colors', ap.Extent.STOP),
+                ('python bin/test tests/test_a.py --no-colors', 'bin/test --no-colors tests/test_b.py', ap.Extent.CONTINUE),
+                ('pytest tests/test_a.py', 'pytest tests/test_b.py', ap.Extent.CONTINUE),
+                ('pytest tests/test_a.py', 'git status', ap.Extent.CONTINUE),
+            ):
+                with self.subTest(source=source, command=command):
+                    semantic = ap.SemanticFacts._from_raw({
+                        'workspace': workspace,
+                        'proposal_provenance': {'label': 'verification_pass', 'authority_command': source},
+                        'next_action': {'name': 'bash', 'arguments': {'command': command}},
+                    })
+                    self.assertIs(verification.extent(ap.Progress(0, ap.Phase.TOOL_EXECUTION), results, semantic), expected)
+
+    def test_diagnostic_stdout_is_not_speculated(self):
+        for command in (
+            'pytest -s tests/a.py', 'python -u -m pytest -qs tests/a.py',
+            'pytest --capture=no tests/a.py', 'timeout 60 pytest tests/a.py --capture no | tail -5',
+            'pytest /tmp/repro/dump_private.py', 'python -m pytest /tmp/repro/dump_private.py::test_dump',
+            "cat > /tmp/repro/dump_private.py <<'EOF'\nprint('diagnostic')\nEOF\n"
+            'python -m pytest -s /tmp/repro/dump_private.py',
+            'pytest tests/a.py; cat report.txt', 'pytest tests/a.py && git diff --stat',
+            'pytest tests/a.py > /tmp/pytest.log; cat /tmp/pytest.log',
+            'pytest tests/a.py; echo "diagnostic result"',
+            'pytest tests/a.py; cat report.txt; pytest tests/b.py',
+            'touch ready; pytest tests/a.py; git diff',
+        ):
+            with self.subTest(command=command):
+                self.assert_admission(command, False)
+        self.assert_admission('pytest tests/a.py --capture=sys --basetemp /tmp/test-scratch | tail -5', True)
+        prefix = 'git stash && '
+        self.assert_admission(prefix + 'pytest tests/a.py && git stash pop', Admit.deferred(ForkTrigger(len(prefix))))
+
     def test_failed_check_after_cd_preambles_counts_as_run(self):
         check = 'python -m pytest tests/test_self.py -q'
         self.assertTrue(verification_ran_all_commands(f'cd /ws && {check}', False))

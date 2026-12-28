@@ -386,7 +386,9 @@ mod tests {
                 Bash(command.spawn().unwrap())
             });
             let (endpoint, gate) = handshake::admit(&adapter, None, &cancel, || Ok(())).unwrap();
-            let listener = Listener::spawn(scope, endpoint.unwrap(), gate.pid, &cancel, || {
+            let endpoint = endpoint.unwrap();
+            let duplicate = endpoint.try_clone().unwrap();
+            let listener = Listener::spawn(scope, endpoint, gate.pid, &cancel, || {
                 count += 1;
                 assert!(prefix.is_empty() || work.join("before").exists());
                 assert!(!work.join("after").exists());
@@ -399,6 +401,7 @@ mod tests {
             // Do not kill the background holder of the Bash endpoint until
             // after the listener has stopped.
             listener.stop().unwrap();
+            drop(duplicate);
             status
         });
         assert_eq!(count, usize::from(expected));

@@ -6,6 +6,16 @@ use std::thread;
 use super::handshake;
 use crate::runtime::backend::CancelHandle;
 
+// Closing one descriptor cannot wake the peer while a duplicate still exists.
+struct TriggerEndpoint(OwnedFd);
+
+impl Drop for TriggerEndpoint {
+    fn drop(&mut self) {
+        // SAFETY: self owns this socket descriptor until after drop returns.
+        unsafe { libc::shutdown(self.0.as_raw_fd(), libc::SHUT_WR) };
+    }
+}
+
 pub(crate) struct Listener<'scope> {
     stop: UnixStream,
     worker: thread::ScopedJoinHandle<'scope, io::Result<()>>,
@@ -19,14 +29,14 @@ impl<'scope> Listener<'scope> {
         cancel: &'scope CancelHandle,
         on_trigger: impl FnOnce() + Send + 'scope,
     ) -> io::Result<Self> {
+        let host = TriggerEndpoint(host);
         let (stop, wake) = UnixStream::pair()?;
-        let fd = host.as_raw_fd();
+        let fd = host.0.as_raw_fd();
         handshake::enable(fd)?;
         let worker = thread::Builder::new()
             .name("ascout-fork-trigger".into())
             .spawn_scoped(scope, move || {
-                // Keep the endpoint alive through the snapshot. Closing it, not
-                // sending an acknowledgement, wakes every inherited reader.
+                // Keep the write half open until the snapshot callback has returned.
                 let _host = host;
                 let mut events = [fd, wake.as_raw_fd()].map(|fd| libc::pollfd {
                     fd,
@@ -89,6 +99,7 @@ mod tests {
     fn cancellation_closes_endpoint_even_if_peer_is_alive() {
         let (host, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let duplicate = host.try_clone().unwrap();
         let cancel = CancelHandle::default();
         thread::scope(|scope| {
             let listener = Listener::spawn(scope, host.into(), std::process::id(), &cancel, || {
@@ -99,6 +110,7 @@ mod tests {
             let result = peer.read(&mut [0]);
             listener.stop().unwrap();
             assert_eq!(result.unwrap(), 0);
+            drop(duplicate);
         });
     }
 }
