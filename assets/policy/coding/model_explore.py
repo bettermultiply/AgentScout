@@ -183,10 +183,15 @@ def admit(
     return _latest_read_shift(history, last_write_idx, reads_by_action, written_paths, workspace)
 
 
-def effect(effect: ap.EffectAction, policy_state: ap.PolicyState) -> ap.Effect:
-    if policy_state.get('phase') == 'acceptance':
-        return ap.Effect.deny('acceptance_no_tools')
-    return sandbox_trial_effect(effect)
+def effect(effect: ap.EffectAction, policy_state: ap.PolicyState) -> ap.Effect | ap.WithState[ap.Effect]:
+    if policy_state.get('phase') != 'acceptance':
+        return sandbox_trial_effect(effect)
+    if not _readonly_action(effect.tool, effect.arguments):
+        return ap.Effect.deny('acceptance_readonly_only')
+    calls = policy_state.get('acceptance_tool_calls', 0)
+    if calls >= 2:
+        return ap.Effect.deny('acceptance_tool_limit')
+    return ap.WithState(ap.Effect.allow(), {'acceptance_tool_calls': calls + 1})
 
 
 def _has_workspace_write(candidate_results, workspace: str) -> bool:
@@ -246,14 +251,12 @@ def _authority_wrote(
 def _last_verdict(candidate_results: Sequence[ap.ToolRecord]) -> tuple[str | None, ap.ToolRecord | None]:
     for entry in reversed(candidate_results):
         if entry.kind == 'model_inference':
-            lines = (entry.output_text or entry.content).strip().splitlines()
-            if lines:
-                for line in reversed(lines):
-                    line = line.strip().strip('*').strip()
-                    for verdict in ('PASS', 'FAIL'):
-                        if line.startswith(f'VERDICT: {verdict}'):
-                            return verdict, entry
-                return None, entry
+            for line in reversed((entry.output_text or entry.content).splitlines()):
+                line = line.strip().strip('*').strip()
+                for verdict in ('PASS', 'FAIL'):
+                    if line.startswith(f'VERDICT: {verdict}'):
+                        return verdict, entry
+            break
     return None, None
 
 
@@ -290,6 +293,9 @@ def match(
     action_writes = action_writes or ap.ActionWrites()
     phase = candidate.branch.policy_state.get('phase', 'explore')
     if phase == 'acceptance':
+        if candidate.branch.execution_state.get('turn_active', False):
+            # No final verdict yet; dispose keeps the running branch alive.
+            return ap.Match.incompatible()
         verdict, answer = _last_verdict(candidate_results)
         if verdict == 'PASS':
             return ap.Match.compatible()
@@ -339,19 +345,23 @@ def dispose(
                 model=target or None,
                 thinking=str(policy_config.get('acceptance_thinking') or 'medium'),
                 candidate_guidance=(
-                    'Perform brief independent acceptance only. Do not call any tools, do not edit files, and do not run commands.\n\n'
+                    'Perform a brief independent acceptance review.\n\n'
                     + ('Original task:\n' + '\n\n'.join(user_task.prompts) + '\n\n' if user_task.prompts else '')
-                    + 'Review the edits and test results already in the transcript against the original task:\n'
-                    '- Output VERDICT: FAIL ONLY if you identify a concrete defect: a missed requirement or edge case '
-                    'from the original task, a logic bug, or a real regression in an affected caller.\n'
-                    '- Output VERDICT: PASS if the edits soundly satisfy the original task and the core fix is verified, '
-                    'with no concrete defect found.\n'
-                    '- Do NOT fail solely because broader test suites were not run, no new regression test file was added, '
+                    + 'Review the edits, test results, and any attached authority findings against the original task. '
+                    'Check for missed sibling code paths, parallel implementations, or related callers of the same bug or pattern.\n'
+                    'If no concrete doubt remains, output VERDICT: PASS immediately without tools. '
+                    'If you suspect a missed sibling site, caller, or edge case, you may run at most 2 quick read-only checks '
+                    '(read, grep, glob, or read-only bash). Do not edit files or run tests.\n'
+                    'Output VERDICT: FAIL only if you identify a concrete defect, missed requirement, or regression. '
+                    'Do not fail solely because broader test suites were not run, no regression test file was added, '
                     'or docs/release notes were not updated (unless explicitly requested).\n\n'
                     'Be concise. Output VERDICT: PASS or VERDICT: FAIL on its own line. For FAIL, also output exactly three short facts:\n'
                     'CHANGE: what change was tried\nCHECK: what concrete defect, missed requirement, or regression was found\n'
                     'RULED_OUT: which direction or assumption was ruled out'
-                ), candidate_policy_state={'phase': 'acceptance'}, survive_promotion=True,
+                ),
+                authority_results=_authority_deliveries(authority_observations, policy_config),
+                candidate_policy_state={'phase': 'acceptance', 'acceptance_tool_calls': 0},
+                survive_promotion=True,
             )
         elif verified_pass and not stopped:
             dispositions[cand.branch_id] = ap.Yield(survive_promotion=True)
