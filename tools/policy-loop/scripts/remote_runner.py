@@ -43,9 +43,8 @@ def command(argv, *, data=None, stdin=None, output=False, check=True):
     return proc
 
 
-def script(argv, body):
-    shell = 'bash -c ' + shlex.quote('set -euo pipefail\n' + body)
-    return f'{shlex.join(argv)} {shlex.quote(shell)}' if argv else shell
+def bash_argv(body):
+    return ['bash', '-c', 'set -euo pipefail\n' + body]
 
 
 class Host:
@@ -65,42 +64,45 @@ class Host:
         self.ssh += ['--', entry['host']]
 
     def run(self, body, **kwargs):
-        return command([*self.ssh, script([], body)], **kwargs)
+        return command([*self.ssh, shlex.join(bash_argv(body))], **kwargs)
 
-    def guest(self, session, *, name=None):
-        return ['env', f'OVERSTAND_HOME={BASE}/overstand', f'OVERSTAND_SESSION={session}',
-                'ssh', '-o', 'BatchMode=yes', f'{name}.overstand' if name else 'overstand']
+    def exec(self, name, argv, *, work_dir=None, **kwargs):
+        cmd = ['overstand', 'exec', '-H', self.alias, '--name', name]
+        if work_dir is not None:
+            cmd += ['--work-dir', str(work_dir)]
+        return command([*cmd, '--', *argv], **kwargs)
 
-    def client_guest(self, name):
-        dial = shlex.join([self.bin, 'dial', f'{name}.overstand', '--port', '2222'])
-        proxy = shlex.join([*self.ssh, dial])
-        return ['ssh', '-o', 'BatchMode=yes', '-o', 'ControlPath=none',
-                '-o', f'ProxyCommand={proxy}', f'{name}.overstand']
+    def exec_script(self, name, body, *, work_dir=None, **kwargs):
+        return self.exec(name, bash_argv(body), work_dir=work_dir, **kwargs)
 
-    def vm(self, session, body, **kwargs):
-        return self.run(script(self.guest(session), body), **kwargs)
+    def host_exec(self, name, argv, *, work_dir=None):
+        cmd = [self.bin, 'exec', '--local', '--name', name]
+        if work_dir is not None:
+            cmd += ['--work-dir', str(work_dir)]
+        return shlex.join([*cmd, '--', *argv])
 
-    def up(self, session, cpus, memory, idle, *, work=None, offline=False, sync=False, name=None):
+    def host_exec_script(self, name, body, *, work_dir=None):
+        return self.host_exec(name, bash_argv(body), work_dir=work_dir)
+
+    def up(self, name, cpus, memory, idle, *, work=None, mounts=(), offline=False, force=False):
         args = ['--image', 'ascout', '--cpus', str(cpus), '--memory', str(memory),
-                '--idle-stop', idle, '--timeout', '90s']
+                '--idle-stop', idle, '--timeout', '90s', '--name', name, '-q']
         if work is not None:
             args += ['--work-dir', str(work)]
+        for mount in mounts:
+            args += ['--mount', mount]
         if offline:
             args += ['--net', 'none']
-        if name is not None:
-            args += ['--name', name]
-        if sync:
-            argv = ['env', '-u', 'OVERSTAND_INSTANCE', f'OVERSTAND_SESSION={session}',
-                    'overstand', 'up', '--remote', self.alias, *args]
-            # Boot output must not contaminate loop.py's JSON.
-            subprocess.run(argv, cwd=corpus.ROOT, stdout=sys.stderr, check=True)
-        else:
-            result = self.run(shlex.join(['env', f'OVERSTAND_SESSION={session}', self.bin,
-                                          'up', '--local', *args]), output=True)
-            print(result.stdout.decode(), end='', file=sys.stderr)
+        if force:
+            args.append('--force')
+        env = {key: value for key, value in os.environ.items() if key != 'OVERSTAND_INSTANCE'}
+        env['OVERSTAND_SESSION'] = name
+        # Keep stdout clean for loop.py's JSON even if an older binary prints banners.
+        subprocess.run(['overstand', 'up', '--remote', self.alias, *args],
+                       cwd=corpus.ROOT, env=env, stdout=sys.stderr, check=True)
 
-    def down(self, session):
-        subprocess.run(['overstand', 'remote', 'down', '-H', self.alias, session],
+    def down(self, name):
+        subprocess.run(['overstand', 'remote', 'down', '-H', self.alias, name],
                        cwd=corpus.ROOT, stdout=sys.stderr, check=True)
 
 
@@ -152,14 +154,19 @@ def build(host, cpus=32, memory=32768):
     if cached not in (0, 1):
         raise RuntimeError(f'could not check remote binary cache (exit {cached})')
     if cached:
-        session = f'ascout-builder-{host.alias}'
-        host.up(session, cpus, memory, '30m', sync=True, name=session)
+        worktree = sha256(os.fsencode(corpus.ROOT.resolve())).hexdigest()[:8]
+        name = f'ascout-builder-{host.alias}-{worktree}'
+        host.up(name, cpus, memory, '30m', force=True)
         # Check the exact snapshot used; do not publish a mixed or stale worktree.
         check = ('test "$(PYTHONDONTWRITEBYTECODE=1 python3 -c ' + shlex.quote(
             'import sys; sys.path.insert(0,"tools/policy-loop/scripts"); '
             'from remote_runner import fingerprint,Path; print(fingerprint(Path.cwd()))') + f')" = {key}')
-        compile_cmd = script(host.guest(session, name=session), f'cd /workspace\n{check}\n{BUILD}\n{check}\n'
-                             f'tar -C /var/cache/ascout-target/release -cf - {" ".join(BINARIES)}')
+        compile_cmd = host.host_exec_script(
+            name,
+            f'{check}\n{BUILD}\n{check}\n'
+            f'tar -C /var/cache/ascout-target/release -cf - {" ".join(BINARIES)}',
+            work_dir='/workspace',
+        )
         host.run(f'''mkdir -p {path.parent}
 exec 9>{path.parent}/.build-lock
 flock 9
@@ -193,12 +200,12 @@ def ingest(host, state):
     return index['overview']
 
 
-def upload(host, session, local, remote, *, name=None):
+def upload(host, name, local, remote):
     with tempfile.TemporaryFile() as archive:
         subprocess.run(['tar', '-C', str(local), '-czf', '-', '.'], stdout=archive, check=True)
         archive.seek(0)
-        subprocess.run([*host.ssh, script([], script(host.guest(session, name=name),
-                       f'umask 077; mkdir {remote}; tar --no-same-owner -m -xzf - -C {remote}'))], stdin=archive, check=True)
+        host.exec(name, ['bash', '-ec', 'umask 077; mkdir "$1"; tar --no-same-owner -m -xzf - -C "$1"',
+                         '_', remote], stdin=archive)
 
 
 def guest_verify(folder):
@@ -233,10 +240,10 @@ def remote_verify(host, args):
     for row in index['runs']:
         for key in ('run_dir', 'evidence_dir', 'metadata_source'):
             if row.get(key):
-                row[key] = str(Path('/workspace')/Path(row[key]).relative_to(BASE/'corpus'))
+                row[key] = str(Path('/data/corpus')/Path(row[key]).relative_to(BASE/'corpus'))
     revisions = verify.resolve_revisions(args)
-    session = f'ascout-verifier-{host.alias}'
-    host.up(session, 48, 49152, '30m', work=BASE/'corpus', offline=True)
+    name = f'ascout-verifier-{host.alias}'
+    host.up(name, 48, 49152, '30m', work='none', mounts=('corpus',), offline=True)
     target = '/var/tmp/ascout-verify-' + uuid4().hex
     dest = '/var/cache/ascout-verify-bins/' + Path(binary).name
     with tempfile.TemporaryDirectory(prefix='ascout-verify-') as temp:
@@ -255,8 +262,8 @@ def remote_verify(host, args):
         corpus.dump(local/'verify.json', dict(revisions=revisions, binary=f'{dest}/{BINARIES[0]}',
                     args=spec_args))
         try:
-            upload(host, session, local, target)
-            receive = script(host.guest(session), f'''mkdir -p {dest}
+            upload(host, name, local, target)
+            receive = host.host_exec_script(name, f'''mkdir -p {dest}
 exec 9>{dest}/.lock
 flock 9
 if ! test -x {dest}/{BINARIES[0]}; then
@@ -268,14 +275,14 @@ else
     cat >/dev/null
 fi''')
             host.run(f'{receive} < {binary}/{BINARIES[0]}')
-            result = host.vm(session, f'''owner=$(stat -c '%u:%g' /workspace/runs)
+            result = host.exec_script(name, f'''owner=$(stat -c '%u:%g' /data/corpus/runs)
 [[ ${{owner%%:*}} != 0 ]]
 mkdir -p /var/cache/ascout-verify-cache
 chown "$owner" /var/cache/ascout-verify-cache
 chown -R "$owner" {target}
 setpriv --reuid "${{owner%%:*}}" --regid "${{owner##*:}}" --clear-groups \
     python3 {target}/tools/policy-loop/scripts/remote_runner.py verify {target}''',
-                             output=True, check=False)
+                                      output=True, check=False)
             try:
                 report = json.loads(result.stdout)
                 if result.returncode not in (0, 1, 2) or report['exit_code'] != result.returncode:
@@ -284,7 +291,7 @@ setpriv --reuid "${{owner%%:*}}" --regid "${{owner##*:}}" --clear-groups \
                 raise RuntimeError(f'verifier exit {result.returncode}: {result.stderr.decode(errors="replace")}') from exc
             return result.returncode, report
         finally:
-            host.vm(session, f'rm -rf {target}')
+            host.exec(name, ['rm', '-rf', target])
 
 
 CREDENTIAL_DIR = '/run/ascout-pi-agent'
@@ -554,17 +561,16 @@ def guest_score(folder):
     record_acceptance(out, metrics, argv if spec['smoke'] or (out/'workspace').is_dir() else None)
 
 
-def accept_live(host, session, target, label, instance):
-    receiver = script(host.guest(session, name=label),
-                      f'cd {target}; python3 tools/policy-loop/scripts/remote_runner.py accept {target}')
+def accept_live(host, name, target, instance):
+    argv = ['python3', 'tools/policy-loop/scripts/remote_runner.py', 'accept', target]
     source = shlex.quote(str(BASE/'swebench-meta'/instance/'meta.json'))
     source_state = host.run(f'test -e {source}', check=False).returncode
     if source_state == 1:
         with (LOCAL_BENCH/instance/'meta.json').open('rb') as meta:
-            return host.run(receiver, stdin=meta)
+            return host.exec(name, argv, work_dir=target, stdin=meta)
     if source_state:
         raise RuntimeError(f'metadata source check failed on {host.alias}: exit {source_state}')
-    return host.run(f'{receiver} < {source}')
+    return host.run(f'{host.host_exec(name, argv, work_dir=target)} < {source}')
 
 
 def guest_export(folder):
@@ -598,18 +604,17 @@ def guest_export(folder):
             (export/'run').symlink_to(run)
 
 
-def collect_live(host, session, target, label, local):
+def collect_live(host, name, target, label, local):
     # Keep the full recording in the server corpus and return the two audit ledgers locally.
     area = BASE/'corpus'
     tmp = BASE/'tmp'/label
-    exporter = script(host.guest(session, name=label), f'''cd {target}
-[[ ! -e {CREDENTIAL_DIR} && ! -e {PI_STATE_DIR} ]]
+    exporter = host.host_exec_script(name, f'''[[ ! -e {CREDENTIAL_DIR} && ! -e {PI_STATE_DIR} ]]
 python3 tools/policy-loop/scripts/remote_runner.py export {target}
 if [[ -L export/run ]]; then
     tar -C export/run -cf export/run.tar .
     rm export/run
 fi
-tar -C export -cf - .''')
+tar -C export -cf - .''', work_dir=target)
     host.run(f'''umask 077
 mkdir -p {tmp.parent}
 mkdir {tmp}
@@ -693,12 +698,11 @@ def run_live(host, args):
     def one(instance):
         started = monotonic()
         label = f'policy-loop-{host.alias}-{uuid4().hex}'
-        session = label
         target = '/var/tmp/ascout-live'
         local = (args.out_dir/label).resolve()
         local.mkdir(parents=True, mode=0o700)
         active = False
-        result = dict(instance=instance, output=str(local), session=session, exit_code=2)
+        result = dict(instance=instance, output=str(local), session=label, exit_code=2)
         try:
             with tempfile.TemporaryDirectory(prefix='ascout-live-') as temp:
                 staging = Path(temp)
@@ -718,25 +722,31 @@ def run_live(host, args):
                             spec_model=args.spec_model, timeout=args.timeout))
                 (staging/'live.json').chmod(0o644)
                 active = True
-                host.up(session, 8, 16384, 'off', work='none', offline=args.smoke_no_model,
-                        sync=True, name=label)
+                host.up(label, 8, 16384, 'off', work='none', offline=args.smoke_no_model)
                 (staging/'.instance').write_text(label+'\n')
-                upload(host, session, staging, target, name=label)
-                receiver = script(host.guest(session, name=label), f'tar --no-same-owner -C {target} -xf -')
+                upload(host, label, staging, target)
+                receiver = host.host_exec(label, ['tar', '--no-same-owner', '-C', target, '-xf', '-'])
                 host.run(f'tar -C {binary} -cf - {" ".join(BINARIES)} | {receiver}')
                 # End-to-end SSH from this client, not a shell or temporary file on the host.
-                body = script([], live_script(target, label))
-                cmd = [*host.client_guest(label), f'timeout --kill-after=60s {args.timeout + 600:g}s {body}']
-                task = command(cmd, data=json.dumps(credentials).encode(), output=True, check=False)
+                task = host.exec(
+                    label,
+                    ['timeout', '--kill-after=60s', f'{args.timeout + 600:g}s',
+                     *bash_argv(live_script(target, label))],
+                    work_dir=target,
+                    data=json.dumps(credentials).encode(),
+                    output=True,
+                    check=False,
+                )
                 (local/'ssh-exit').write_text(str(task.returncode)+'\n')
                 if task.returncode:
                     (local/'live-stderr.log').write_bytes(task.stderr)
-                lifecycle_check = '\n'.join([f'cd {target}',
+                lifecycle_check = '\n'.join([
                     f'[[ ! -e {LIVE_CGROUP} && ! -e {CREDENTIAL_DIR} && ! -e {PI_STATE_DIR} ]]',
-                    *(f'test -f {name}' for name in LIFECYCLE_MARKERS)])
-                host.run(script(host.guest(session, name=label), lifecycle_check))
-                accept_live(host, session, target, label, instance)
-                result.update(collect_live(host, session, target, label, local))
+                    *(f'test -f {name}' for name in LIFECYCLE_MARKERS),
+                ])
+                host.exec_script(label, lifecycle_check, work_dir=target)
+                accept_live(host, label, target, instance)
+                result.update(collect_live(host, label, target, label, local))
                 result.update({name.replace('-', '_'): (local/name).is_file() for name in LIFECYCLE_MARKERS})
                 complete = all((local/name).is_file() for name in LIFECYCLE_MARKERS) and 'run_id' in result
                 if complete:
@@ -747,7 +757,7 @@ def run_live(host, args):
         finally:
             if active:
                 try:
-                    host.down(session)
+                    host.down(label)
                     result['destroyed'] = True
                     if args.smoke_no_model and 'run_id' in result:
                         run, experiment = result['run_dir'], result['experiment']
