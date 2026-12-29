@@ -1155,7 +1155,7 @@ def _disposition_from_raw(raw: Any) -> Disposition | None:
     if intent == 'Promote':
         return Promote(notification=raw.get('notification'))
     if intent == 'Discard':
-        return Discard()
+        return Discard(notification=raw.get('notification'))
     if intent == 'Wait':
         return Wait()
     results = tuple(
@@ -1163,6 +1163,8 @@ def _disposition_from_raw(raw: Any) -> Disposition | None:
             id=str(item['id']),
             notification=str(item['notification']),
             files=tuple(item['files']) if 'files' in item and item['files'] is not None else None,
+            include_assistant_text=bool(item.get('include_assistant_text', False)),
+            include_thinking=bool(item.get('include_thinking', False)),
         )
         for item in (raw.get('results') or ())
     )
@@ -1181,7 +1183,9 @@ def _disposition_from_raw(raw: Any) -> Disposition | None:
             candidate_policy_state=_freeze_map(raw.get('candidate_policy_state')) or None,
             survive_promotion=raw.get('survive_promotion', False), authority_results=tuple(
                 DeliveredResult(id=str(item['id']), notification=str(item['notification']),
-                    files=tuple(item['files']) if item.get('files') is not None else None)
+                    files=tuple(item['files']) if item.get('files') is not None else None,
+                    include_assistant_text=bool(item.get('include_assistant_text', False)),
+                    include_thinking=bool(item.get('include_thinking', False)))
                 for item in (raw.get('authority_results') or ())))
     if intent == 'Salvage':
         mo_raw = raw.get('model_output')
@@ -1610,11 +1614,17 @@ class DeliveredResult:
     id: str
     notification: str
     files: Sequence[str] | None = None
+    include_assistant_text: bool = False
+    include_thinking: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {'id': self.id, 'notification': self.notification}
         if self.files is not None:
             out['files'] = list(self.files)
+        if self.include_assistant_text:
+            out['include_assistant_text'] = True
+        if self.include_thinking:
+            out['include_thinking'] = True
         return out
 
 
@@ -1636,6 +1646,7 @@ class ToolReuse:
     target_action_id: str = ''
     arguments: Mapping[str, Any] | None = None
     output_position: str | None = None
+    derived_output: str | Mapping[str, Any] | None = None
 
     @classmethod
     def _from_raw(cls, item: Mapping[str, Any]) -> ToolReuse:
@@ -1644,6 +1655,7 @@ class ToolReuse:
             target_action_id=str(item['target_action_id']),
             arguments=_freeze_map(item['arguments']) if item.get('arguments') is not None else None,
             output_position=item.get('output_position'),
+            derived_output=item.get('derived_output'),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1652,6 +1664,8 @@ class ToolReuse:
             out['arguments'] = dict(self.arguments)
         if self.output_position is not None:
             out['output_position'] = self.output_position
+        if self.derived_output is not None:
+            out['derived_output'] = self.derived_output
         return out
 
 
@@ -1733,8 +1747,13 @@ class Yield:
 
 @dataclass(frozen=True, slots=True)
 class Discard:
+    notification: str | None = None
+
     def to_dict(self) -> dict[str, Any]:
-        return {'intent': 'Discard'}
+        out = {'intent': 'Discard'}
+        if self.notification is not None:
+            out['notification'] = self.notification
+        return out
 
 
 @dataclass(frozen=True, slots=True)

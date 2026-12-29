@@ -8,6 +8,7 @@ export type ToolReuse = {
     model_action_id?: string;
     arguments?: Record<string, unknown>;
     output_position?: 'before' | 'after' | 'pipe';
+    derived_output?: string | {text: string; is_error?: boolean; exit_code?: number};
 };
 
 export function reuseSourceIds(branch: string, mapping: ToolReuse): Required<ToolReuseSource>[] {

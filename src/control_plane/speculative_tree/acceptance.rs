@@ -12,6 +12,15 @@ pub struct ToolReuse {
     pub arguments: Option<serde_json::Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_position: Option<OutputPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_output: Option<DerivedOutput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum DerivedOutput {
+    Text(String),
+    Structured { text: String, #[serde(default)] is_error: bool, #[serde(default)] exit_code: Option<i32> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

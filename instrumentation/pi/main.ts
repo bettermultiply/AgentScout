@@ -1011,7 +1011,8 @@ async function runCheckpointTools(session, branch, assistant) {
     }
 }
 
-function partialMessages(source, id) {
+function partialMessages(source, id, options = {}) {
+    const {include_assistant_text = false, include_thinking = false} = options;
     const checkpoint = checkpoints.get(key(source,id));
     const history = sessions.get(source)?.messages ?? [];
     const tool = history.findLast(message => message.role === 'toolResult' && message.toolCallId === id)
@@ -1020,7 +1021,12 @@ function partialMessages(source, id) {
         const assistant = history.findLast(message => message.role === 'assistant'
             && message.content.some(part => part.type === 'toolCall' && part.id === id));
         const call = assistant?.content.find(part => part.type === 'toolCall' && part.id === id);
-        if (call) return structuredClone([{...assistant, content:[call]}, tool]);
+        if (call) {
+            const retained = assistant.content.filter(part =>
+                part === call || (include_assistant_text && part.type === 'text')
+                    || (include_thinking && part.type === 'thinking'));
+            return structuredClone([{...assistant, content:retained}, tool]);
+        }
     }
     const assistant = checkpoint?.assistant;
     const content = assistant?.content.filter(part => part.type === 'text');
@@ -1036,7 +1042,7 @@ function appendPartialResults(parent, command?, source?) {
             .filter(item => item.branch_id === source).map(item => item.action_id));
         for (const item of command.results ?? []) {
             if (!reused.has(item.id)) queue.push({id:item.id, notification:item.notification,
-                messages:partialMessages(source, item.id), commandId:command.command_id, source});
+                messages:partialMessages(source, item.id, item), commandId:command.command_id, source});
         }
         if (command.notification !== undefined) queue.push({notification:command.notification, commandId:command.command_id});
     }
@@ -1080,6 +1086,15 @@ function prepareReusedToolResult(branch: string, parent: string, mapping: ToolRe
     if (!gate.has(parent, 'result_arbitration', model_action_id) || !target
         || (mapping.output_position === 'pipe' && (target.type !== 'toolCall' || target.name !== 'bash'))) {
         throw Error('Accepted tool result pairing unavailable');
+    }
+    if (mapping.derived_output !== undefined) {
+        const derived = typeof mapping.derived_output === 'string'
+            ? {text: mapping.derived_output, isError: false, exitCode: undefined}
+            : {text: mapping.derived_output.text, isError: mapping.derived_output.is_error ?? false, exitCode: mapping.derived_output.exit_code};
+        return {source: {role:'toolResult', toolCallId:target_action_id, toolName:target.name,
+            timestamp:Date.now(), content:[{type:'text', text:derived.text}], isError:derived.isError,
+            ...(derived.exitCode === undefined ? {} : {details:{exitCode:derived.exitCode}})},
+            remainder: undefined, origin: {command_id:commandId, sources:reuseSourceIds(branch, mapping)}};
     }
     const ids = reuseSourceIds(branch, mapping);
     const sources = ids.map(id => {

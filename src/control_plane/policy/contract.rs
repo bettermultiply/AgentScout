@@ -166,7 +166,10 @@ pub(super) enum DispositionOutput {
         #[serde(default)]
         candidate_policy_state: serde_json::Map<String, Value>,
     },
-    Discard,
+    Discard {
+        #[serde(default)]
+        notification: Option<String>,
+    },
     Wait,
 }
 
@@ -380,8 +383,8 @@ fn validate_tool_reuses(mappings: &[ToolReuseOutput]) -> bool {
         {
             return false;
         }
-        match (&mapping.arguments, mapping.output_position) {
-            (None, None) | (Some(_), Some(_)) => {}
+        match (&mapping.arguments, mapping.output_position, &mapping.derived_output) {
+            (None, None, None) | (Some(_), Some(_), None) | (None, None, Some(_)) => {}
             _ => return false,
         }
     }
@@ -480,7 +483,7 @@ fn reuses_within_ceiling(
 
 fn validate_monotonic_downgrade(local: &DispositionOutput, global: &DispositionOutput) -> bool {
     match (local, global) {
-        (_, DispositionOutput::Discard) => true,
+        (_, DispositionOutput::Discard { .. }) => true,
         (DispositionOutput::Wait, DispositionOutput::Wait) => true,
         (DispositionOutput::Promote { .. }, DispositionOutput::Promote { .. } | DispositionOutput::Salvage { .. }) => true,
         (
@@ -531,7 +534,7 @@ fn validate_entry_against_match_and_lifecycle(
     ));
 
     match disp {
-        DispositionOutput::Discard => {}
+        DispositionOutput::Discard { .. } => {}
         DispositionOutput::Wait if !is_finished => {}
         DispositionOutput::Wait => return Err(()),
         DispositionOutput::Promote { notification } => {
