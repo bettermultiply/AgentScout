@@ -26,18 +26,22 @@ pub(crate) fn extract_output_text_with_limit(value: &serde_json::Value, max_byte
         return (text[..end].to_owned(), end < text.len());
     }
     let mut content = String::new();
-    let mut truncated = false;
-    let parts: Vec<&str> = value.as_array().into_iter().flatten()
-        .filter_map(|part| part["text"].as_str()).collect();
-    for (index, text) in parts.into_iter().enumerate() {
-        if content.len() == max_bytes { truncated = true; break; }
-        if index > 0 { content.push('\n'); }
-        let remaining = max_bytes.saturating_sub(content.len());
-        let end = text.floor_char_boundary(remaining);
+    let parts = value.as_array().into_iter().flatten()
+        .filter_map(|part| part["text"].as_str());
+    for (index, text) in parts.enumerate() {
+        if index > 0 {
+            if content.len() == max_bytes {
+                return (content, true);
+            }
+            content.push('\n');
+        }
+        let end = text.floor_char_boundary(max_bytes - content.len());
         content.push_str(&text[..end]);
-        if end < text.len() { truncated = true; break; }
+        if end < text.len() {
+            return (content, true);
+        }
     }
-    (content, truncated)
+    (content, false)
 }
 
 pub(crate) fn extract_output_text_with_truncated(value: &serde_json::Value) -> (String, bool) {

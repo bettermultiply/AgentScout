@@ -715,6 +715,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     const toolNames = [];
     const toolNamesByIndex = new Map();
     const content = {thinking: '', text: '', toolcall: ''};
+    let sourceTruncated = false;
     let outputChars = 0;
     let lastReportAt = 0;
     let lastReportedChars = 0;
@@ -749,10 +750,13 @@ async function beforeModelInference(branch, modelValue, context, signal) {
         }
         const delta = typeof event.delta === 'string' ? event.delta : '';
         outputChars += delta.length;
-        const appended = (separator + delta).slice(0, MAX_PARTIAL_CHARS - content[phase].length);
+        const chunk = separator + delta;
+        const appended = chunk.slice(0, MAX_PARTIAL_CHARS - content[phase].length);
+        const newlyTruncated = !sourceTruncated && appended.length < chunk.length;
+        sourceTruncated ||= newlyTruncated;
         content[phase] += appended;
         const now = Date.now();
-        if (phaseChanged || newToolName || ((delta || appended)
+        if (phaseChanged || newToolName || newlyTruncated || ((delta || appended)
             && (now - lastReportAt >= MIN_INTERVAL_MS || outputChars - lastReportedChars >= MIN_CHAR_DELTA))) {
             lastReportAt = now;
             lastReportedChars = outputChars;
@@ -769,6 +773,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
                 thinking: content.thinking || undefined,
                 text: content.text || undefined,
                 toolcall: content.toolcall || undefined,
+                source_truncated: sourceTruncated,
                 timestamp_ms: now,
             });
         }

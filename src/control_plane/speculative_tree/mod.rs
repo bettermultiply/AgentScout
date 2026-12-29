@@ -148,6 +148,8 @@ pub struct InFlightProgress {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolcall: Option<String>,
+    #[serde(default)]
+    pub source_truncated: bool,
     pub updated_at_ms: u64,
 }
 

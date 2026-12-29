@@ -1293,21 +1293,22 @@ class InFlightContent:
     thinking: str
     text: str
     toolcall: str
-    source_truncated: bool
-    preview_truncated: bool
     truncated: bool
+    source_truncated: bool = False
+    preview_truncated: bool = False
 
     @classmethod
     def _from_raw(cls, raw: Any) -> InFlightContent | None:
         if raw is None or isinstance(raw, InFlightContent):
             return raw
+        source_truncated, preview_truncated, truncated = _truncation_flags(raw)
         return cls(
             thinking=str(raw.get('thinking') or ''),
             text=str(raw.get('text') or ''),
             toolcall=str(raw.get('toolcall') or ''),
-            source_truncated=bool(raw.get('source_truncated', raw.get('truncated', False))),
-            preview_truncated=bool(raw.get('preview_truncated', False)),
-            truncated=bool(raw.get('truncated', False)),
+            truncated=truncated,
+            source_truncated=source_truncated,
+            preview_truncated=preview_truncated,
         )
 
 

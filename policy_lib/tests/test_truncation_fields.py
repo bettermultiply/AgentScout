@@ -23,3 +23,17 @@ def test_in_flight_content_legacy_truncated_falls_back_to_source():
     assert content.source_truncated is True
     assert content.preview_truncated is False
     assert content.truncated is True
+
+
+def test_in_flight_content_preserves_legacy_positional_arguments():
+    content = InFlightContent('thinking', 'text', 'toolcall', True)
+    assert content.truncated is True
+    assert content.source_truncated is False
+    assert content.preview_truncated is False
+
+
+def test_in_flight_content_combines_split_truncation_flags():
+    content = InFlightContent._from_raw({'text': 'partial', 'preview_truncated': True})
+    assert content.source_truncated is False
+    assert content.preview_truncated is True
+    assert content.truncated is True

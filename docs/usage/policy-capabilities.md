@@ -40,7 +40,7 @@ AScout 在控制面统一求值 9 类可替换决策（另加 1 个任务级收�
 | `effect` | 顶层 / 规则级 | 工具执行前（权威默认 `allow`，候选默认 `block`）；或 `ActionEffectHeld` | 模式字符串、`{tools, default, fs_write, net_access}`；Python 返回 `Effect.allow/deny/block/simulate` | `src/control_plane/coordination/controller/action_policy.rs:206` (`evaluate_tool_effect`) |
 | `match` | 规则级 | 父分支静止于动作边界且候选待决；或会话工具池匹配 | `{exact: tool_calls \| tool_output}`；Python 返回 `Match.compatible/incompatible(...)` | `src/control_plane/coordination/controller.rs:1280` (`prepare_match`/`perform_match`) |
 | `dispose` | 规则级 + 可选顶层 | 同父分支待决候选完成 `match` 并满足 `gather` 后 | `promote_or_discard`；Python 返回 `Dispose({branch_id: Promote \| Salvage \| Yield \| Wait \| Discard})` | `src/control_plane/coordination/controller.rs:1787` (`perform_cohort_dispose`) |
-| `on_task_end` | 顶层可选 | 每轮 Task 结束时在后台线程异步触发（不阻塞树推进） | 接收 `task`/`authority_actions`/`speculations`/`meta`，常配合 `record` 持久化统计 | `src/control_plane/coordination/execution.rs:782` |
+| `on_task_end` | 顶层可选 | 每轮 Task 结束时在后台线程异步触发（不阻塞树推进） | 接收 `task`/`authority_actions`/`speculations`/`meta`；每条 speculation 保留 `proposals` 列表及指向首条提议内容的旧字段 `prediction`，常配合 `record` 持久化统计 | `src/control_plane/coordination/execution.rs:782` |
 
 ### 契约与编译真值索引
 
@@ -65,7 +65,7 @@ AScout 在控制面统一求值 9 类可替换决策（另加 1 个任务级收�
 
 - **在途流式推理**（仅 `admit` / `predict` 可选，`decision.rs:235-305`）：
   - `in_flight_inference`（`schema.py:1242`、`context.rs:247`）：含 `action_id`、`elapsed_ms`、`output_chars`、`output_tokens`、`approx_tokens`、`phase`（`thinking`/`text`/`toolcall`）与已出现的 `tool_names`。
-  - `in_flight_content`（`schema.py:1267`、`context.rs:280`）：含 `thinking`/`text`/`toolcall` 增量正文与 `truncated` 标志。Pi 适配器按 `>=200ms` 或 `>=128` 字符节流上报，单段上限 32 KiB（`instrumentation/pi/main.ts:721-775`、`messages.rs:746-778`），但注入 Policy 前会经控制面 8 KiB 预览截断（`context.rs:280-302`）。
+  - `in_flight_content`：含 `thinking`/`text`/`toolcall` 增量正文。`source_truncated` 表示适配器或流式缓存已裁剪，`preview_truncated` 表示注入 Policy 时又裁剪；旧字段 `truncated` 为两者的逻辑或。控制面流式缓存每段最多 32 KiB。
 - **历史、权威后缀与新鲜度**：
   - `history`：合并转录尾部与最近已完成动作，按时间截取 `max_entries`（`1..=64`，`controller.rs:2342`、`validation.rs:443`）。
   - `authority_suffix`（`context.rs:527`）：分叉后父分支已完成/在飞动作及按挂载 `publish` 属性分桶的写集。
@@ -108,7 +108,7 @@ AScout 在控制面统一求值 9 类可替换决策（另加 1 个任务级收�
 - **启用方式**：在规则的 `match:` 下声明 `session_tool_reuse: true`（控制面选用首条声明该标志的规则，`compile.rs:249, 1053`）。当主线 `model_inference` 返回工具调用且无活跃候选认领目标时，控制面触发 `SessionToolMatch`，经 `candidate.session_reusable_tools` 提供池中条目（`actions.rs:426-448, 973-1003`、`controller.rs:239-262`）。
 - **入池条件与容量**：控制面 `session_reusable_tools` 为纯内存 FIFO 队列（`#[serde(skip)]`，容量 128，`speculative_tree/mod.rs:756`、`candidates.rs:535-595`）。仅当工具已完成、非复用产出、工作区写集完整且为空（忽略 `.git/index`、常见缓存目录及 `ignore_globs`），且（若来自候选）不与祖先及分叉后权威写集冲突时才入池。
 - **冲突失效**：主线每完成工具执行（除非携带 `workspace_unchanged: true`）或发生 `Promote` 时，控制面按写集截断或与条目 `read_paths`/`read_dirs` 重叠（`reads_incomplete` 时遇任意写即失效，fail-closed）逐条清理（`candidates.rs:597-624`）。
-- **双池边界**：控制面池仅保存 8 KiB 截断预览与元数据；完整工具返回体由 Pi 侧 `RetainedToolResults` 单独缓存，上限 64 条且总计 ≤ 64 MiB（`instrumentation/pi/retained-tool-results.ts:3-29`），超出部分可能被 Pi 独立淘汰而回退到正常执行。
+- **双池边界**：控制面池仅保存最多 256 KiB 的文本预览与元数据；完整工具返回体由 Pi 侧 `RetainedToolResults` 单独缓存，上限 64 条且总计 ≤ 64 MiB（`instrumentation/pi/retained-tool-results.ts:3-29`），超出部分可能被 Pi 独立淘汰而回退到正常执行。
 
 ### `ToolReuse` 协议与限制
 
@@ -136,7 +136,7 @@ AScout 在控制面统一求值 9 类可替换决策（另加 1 个任务级收�
 ## 6. 策略内模型调用与验证器
 
 - **`policy_model_grant` 声明与约束**：在 `policy.yaml` 顶层声明 `decisions`（非空不重复）、`models`（`provider/model` 格式）、`max_requests`（`1..=16`）与 `timeout_ms`（`100..=300_000`）（`compile.rs:663`、`validation.rs:387`）。获授权决策的 Python 函数声明 `capabilities` 形参并调用 `capabilities.model_complete({"provider", "model", "prompt", "max_tokens"})`（`runner.py:191`）。
-- **执行边界**：控制面强制检查 `prompt <= 128 KiB`、`max_tokens` 在 `1..=1024`、模型在授权列表内以及预算/截止时间（`engine.rs:117-147`）；经宿主通道以 `maxRetries: 0` 调用并计入 `tree_usage.policy`（`controller.rs:958`、`instrumentation/pi/main.ts:1685`）。离线模式（`PolicyEngine::offline()`）屏蔽模型与 `record` 能力（`engine.rs:103`）。
+- **执行边界**：控制面强制检查 `prompt` 的 UTF-8 字节数（`policy_model_grant.max_prompt_bytes` 默认 128 KiB，可配 1 KiB 至 2 MiB）、`max_tokens` 在 `1..=1024`、模型在授权列表内以及预算/截止时间（`engine.rs:117-147`）；经宿主通道以 `maxRetries: 0` 调用并计入 `tree_usage.policy`（`controller.rs:958`、`instrumentation/pi/main.ts:1685`）。离线模式（`PolicyEngine::offline()`）屏蔽模型与 `record` 能力（`engine.rs:103`）。
 - **独立 / 异步验证器挂接方式**（当前无独立外部 validator 进程协议，支持两类模式）：
   1. **决策内同步验证 / 草稿预测**：给 `match` 或 `predict` 授予 `policy_model_grant`，在决策求值内调 `model_complete`（worker 使用独立 16 线程 `model` 线程池且支持取消，不阻塞纯本地决策，`runner.py:212`）。参考：`assets/policy/tomasullm/decisions.py`、`assets/policy/coding/verification.py`。
   2. **候选内异步独立验收**：候选完成探索与试改后，在 `dispose` 中返回 `Yield(model=..., thinking=..., candidate_guidance=..., candidate_policy_state={'phase': 'acceptance'})`，让候选在原隔离环境内异步执行无工具独立验收轮次，不阻塞主线；下一静止边界再由 `match` 读取验收结论决定 `Promote` 或 `Salvage`。参考：`assets/policy/coding/model_explore.py:276-365`。
@@ -176,12 +176,12 @@ CLI 入口位于 `src/bin/ascout-control-plane/policy_cmd.rs:13`：
 ### 当前源码实锤的已知边界清单
 
 1. **单轮推理/单动作最多准入一次**：`admit` 按规则顺序命中首条即停，同一 `(branch_id, action_id)` 至多创建一个 Chance；`Admit.recheck` 仅对 `model_inference` 生效且首次准入后不再续约（`action_policy.rs:255`、`actions.rs:535-547, 611-665`）。
-2. **8 KiB 文本预览截断**：控制面 `extract_output_text_with_truncated` 对文本输出统一截断至 8 KiB 且最多合并前 16 段（`src/control_plane/mod.rs:19`），作用于 `history`、`candidate_results`、`authority_suffix`、`session_reusable_tools` 及 `InFlightContent`（流式缓存 32 KiB 注入前仍裁为 8 KiB，`context.rs:280-302`、`messages.rs:746`）；`user_task` 单条 prompt 截断至 6000 字符（`context.rs:382`）。
+2. **文本预览默认上限 256 KiB**：适用于 `history`、`candidate_results`、`authority_suffix`、`session_reusable_tools` 和 `InFlightContent` 的文本预览。流式正文在生成预览前仍受每段 32 KiB 缓存上限约束；`user_task` 单条 prompt 另有 6000 字符上限。
 3. **非 `bash` 无 `pipe` 复用与扩展钩子限制**：`ToolReuse` 的 `output_position: "pipe"` 仅允许目标工具为 `bash` 且输入 ≤ 32 MiB；`before` 要求源无错误；Pi 扩展若注册了 `tool_call`/`tool_result` 钩子则整批禁用工具复用（`instrumentation/pi/main.ts:809-818, 1075-1081, 1516, 1543`）。
 4. **复用仲裁门内无法打断已放行主线工具**：`ToolReuse` 仅在 `model_inference` 结束后的 `result_arbitration` 门释放前生效，无法中途取消或替换已开始执行的主线工具（`instrumentation/pi/main.ts:969-975, 1070-1076, 1515-1530`、`candidates.rs:460-480`）。
 5. **观测缺口**：无 `logprobs`；无在途工具 stdout 实时流；Pi 在途推理不上报精确 `output_tokens`（仅 `approx_tokens`，`instrumentation/pi/main.ts:760-775`）。
 6. **内存态与容量限制**：`policy_state` 与 `session_reusable_tools` 均为 `#[serde(skip)]` 纯内存态，不跨进程持久化；会话池控制面 128 条而 Pi 原文池 64 条 / 64 MiB，且仅缓存无工作区写入的纯净工具（`speculative_tree/mod.rs:397, 756`、`candidates.rs:535-595`、`instrumentation/pi/retained-tool-results.ts:25`）。
-7. **Python Worker 与模型调用硬限**：仅支持同步、顶层、无装饰器的 Python 函数（禁 async/generator、`*args`/`**kwargs`）；源码上限 128 文件 / 1 MiB、IPC 单帧 ≤ 8 MiB、JSON 嵌套 ≤ 32 层、默认决策超时 5s、`history.max_entries` `1..=64`、`policy.yaml` 禁 anchor/alias/tag/merge key；`policy_model_grant` 限 `max_requests` `1..=16`、`timeout_ms` `100..=300_000`、`prompt <= 128 KiB`、`max_tokens` `1..=1024` 且 `maxRetries: 0`（`policy/mod.rs:15`、`engine.rs:49, 133-147`、`validation.rs:246, 358, 387, 443`、`runner.py:83-112`、`main.ts:1685`）。
+7. **Python Worker 与模型调用硬限**：仅支持同步、顶层、无装饰器的 Python 函数（禁 async/generator、`*args`/`**kwargs`）；源码上限 128 文件 / 1 MiB、IPC 单帧 ≤ 8 MiB、JSON 嵌套 ≤ 32 层、默认决策超时 5s、`history.max_entries` `1..=64`、`policy.yaml` 禁 anchor/alias/tag/merge key；`policy_model_grant` 限 `max_requests` `1..=16`、`timeout_ms` `100..=300_000`、`max_prompt_bytes` 默认 128 KiB、可配 1 KiB 至 2 MiB，`max_tokens` `1..=1024` 且 `maxRetries: 0`（`policy/mod.rs:15`、`engine.rs:49, 133-147`、`validation.rs:246, 358, 387, 443`、`runner.py:83-112`、`main.ts:1685`）。
 8. **延迟分叉前提限制**：`ForkTrigger` 仅支持 `bash` 且要求 `statement_offset > 0`；延迟分叉候选要 `Promote` 须后段写集完整且为空（或与候选 I/O 无交集且无在飞工具），遇写集缺失或截断一律 fail-closed（`protocol/contract.rs:437`、`actions.rs:715`、`candidates.rs:420`）。
 9. **`Salvage` 原生消息剥离推理文本**：`Salvage` 追加原生 `(toolCall, toolResult)` 消息对时当前固定剥离候选 `assistant` 的 `text`/`thinking` 段，仅保留 `[call]`（`instrumentation/pi/main.ts:1016-1017`）。
 

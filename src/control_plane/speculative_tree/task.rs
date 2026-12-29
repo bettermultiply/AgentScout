@@ -473,8 +473,33 @@ impl ActionFinishedFact {
 
 #[cfg(test)]
 mod tests {
-    use super::task_end_summary;
+    use super::{ChanceRecord, task_end_summary};
     use serde_json::json;
+
+    #[test]
+    fn chance_summary_keeps_all_proposals_and_the_legacy_prediction() {
+        let chance: ChanceRecord = serde_json::from_value(json!({
+            "chance_id": "c", "parent_branch_id": "b", "operation_id": "op",
+            "tool_name": "bash", "arguments": {}, "stage": "pending", "authority": "arrived",
+            "branch_ids": [], "authority_outcome": {"exit_code": 0},
+            "proposals": [
+                {"proposal_id": "p1", "rule_name": "first", "payload": {"exit_code": 1}},
+                {"proposal_id": "p2", "rule_name": "second", "payload": "é".repeat(16 * 1024),
+                 "base_chance_id": "base", "provenance": {"source": "test"}, "model_options": {"model": "mock/test"}}
+            ]
+        })).unwrap();
+        let summary = chance.task_end_summary();
+        let proposals = summary["proposals"].as_array().unwrap();
+        assert_eq!(proposals.len(), 2);
+        assert_eq!(summary["prediction"], proposals[0]["payload"]);
+        assert_eq!(summary["real_result"], json!({"exit_code": 0}));
+        assert_eq!(proposals[1]["proposal_id"], "p2");
+        assert_eq!(proposals[1]["rule_name"], "second");
+        assert_eq!(proposals[1]["base_chance_id"], "base");
+        assert_eq!(proposals[1]["provenance"]["source"], "test");
+        assert_eq!(proposals[1]["model_options"]["model"], "mock/test");
+        assert_eq!(serde_json::to_vec(&proposals[1]["payload"]).unwrap().len(), 16 * 1024);
+    }
 
     #[test]
     fn task_end_summary_preserves_json_shape_and_caps_bytes() {

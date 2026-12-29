@@ -962,6 +962,7 @@ impl SpeculationCoordinator {
             engine.evaluate_observed(policy, decision, rule_name, data, Some(ModelCapability {
                 models: &grant.models,
                 requests: grant.max_requests,
+                max_prompt_bytes: grant.max_prompt_bytes,
                 complete: &mut |request, deadline| {
                     let started_at_ms = super::execution::now_ms();
                     let (result, usage) = provider.complete(request, deadline, &self.cancelled);
@@ -1297,7 +1298,8 @@ impl SpeculationCoordinator {
         if reuse_boundary.is_some() {
             let sources: Vec<_> = tree.sibling_tool_sources(branch).map(|(branch_id, fact)| {
                 let result = fact.result.as_ref().unwrap_or(&Value::Null);
-                let (output_text, truncated) = content_with_truncated(
+                let exit_code = crate::control_plane::action_exit_code(result);
+                let (output_text, preview_truncated) = content_with_truncated(
                     result.get("content").unwrap_or(&result["payload"]),
                 );
                 let source_truncated = [result, &result["details"], &result["payload"]].iter()
@@ -1306,7 +1308,7 @@ impl SpeculationCoordinator {
                     "tool_name": result["tool_name"], "arguments": result["arguments"],
                     "exit_code": exit_code, "is_error": result["is_error"], "output_text": output_text,
                     "result": {"exit_code": exit_code, "source_truncated": source_truncated,
-                        "preview_truncated": truncated, "truncated": truncated || source_truncated}})
+                        "preview_truncated": preview_truncated, "truncated": preview_truncated || source_truncated}})
             }).collect();
             candidate_facts["sibling_reusable_tools"] = json!(sources);
             candidate_facts["session_reusable_tools"] = session_tool_facts(tree);

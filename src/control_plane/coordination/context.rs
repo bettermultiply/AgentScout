@@ -282,21 +282,7 @@ impl ContextBuilder {
                         .branch_id
                         .and_then(|id| scope.tree.branches.get(id))
                         .and_then(|branch| scope.operation_id.and_then(|op| branch.active_actions.get(op)))
-                        .map(|action| {
-                            let progress = action.progress.as_ref();
-                            let [thinking, text, toolcall] = [
-                                progress.and_then(|p| p.thinking.as_deref()),
-                                progress.and_then(|p| p.text.as_deref()),
-                                progress.and_then(|p| p.toolcall.as_deref()),
-                            ]
-                            .map(|content| content_with_truncated(&json!(content.unwrap_or(""))));
-                            json!({
-                                "thinking": thinking.0,
-                                "text": text.0,
-                                "toolcall": toolcall.0,
-                                "truncated": thinking.1 || text.1 || toolcall.1,
-                            })
-                        })
+                        .map(|action| in_flight_content(action.progress.as_ref()))
                         .unwrap_or(Value::Null);
                     ctx.insert(field.as_str().into(), value);
                 }
@@ -308,6 +294,46 @@ impl ContextBuilder {
             }
         }
         ctx
+    }
+}
+
+fn in_flight_content(progress: Option<&crate::control_plane::speculative_tree::InFlightProgress>) -> Value {
+    let [thinking, text, toolcall] = [
+        progress.and_then(|p| p.thinking.as_deref()),
+        progress.and_then(|p| p.text.as_deref()),
+        progress.and_then(|p| p.toolcall.as_deref()),
+    ]
+    .map(|content| content_with_truncated(&json!(content.unwrap_or(""))));
+    let source_truncated = progress.is_some_and(|p| p.source_truncated);
+    let preview_truncated = thinking.1 || text.1 || toolcall.1;
+    json!({
+        "thinking": thinking.0,
+        "text": text.0,
+        "toolcall": toolcall.0,
+        "source_truncated": source_truncated,
+        "preview_truncated": preview_truncated,
+        "truncated": source_truncated || preview_truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_plane::{MAX_OUTPUT_PREVIEW_BYTES, speculative_tree::InFlightProgress};
+
+    #[test]
+    fn in_flight_content_keeps_source_and_preview_truncation_independent() {
+        for source in [false, true] {
+            for preview in [false, true] {
+                let size = if preview { MAX_OUTPUT_PREVIEW_BYTES + 1 } else { 32 * 1024 };
+                let progress = InFlightProgress { text: Some("x".repeat(size)), source_truncated: source, ..Default::default() };
+                let row = in_flight_content(Some(&progress));
+                assert_eq!(row["source_truncated"], source);
+                assert_eq!(row["preview_truncated"], preview);
+                assert_eq!(row["truncated"], source || preview);
+                assert_eq!(row["text"].as_str().unwrap().len(), size.min(MAX_OUTPUT_PREVIEW_BYTES));
+            }
+        }
     }
 }
 

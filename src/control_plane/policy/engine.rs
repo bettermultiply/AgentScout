@@ -22,6 +22,7 @@ type CompleteModel<'a> = dyn FnMut(&Value, Instant) -> io::Result<Value> + 'a;
 pub struct ModelCapability<'a> {
     pub models: &'a [String],
     pub requests: usize,
+    pub max_prompt_bytes: Option<usize>,
     pub complete: &'a mut CompleteModel<'a>,
     pub cancelled: Option<&'a AtomicBool>,
     pub timeout: Option<Duration>,
@@ -309,4 +310,57 @@ fn finish_evaluation(decision: Decision, binding: &Binding, data: &Value, output
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_grant_limits_prompt_bytes_before_calling_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.yaml");
+        std::fs::write(dir.path().join("decisions.py"), r#"
+def on_task_end(speculations, capabilities):
+    assert speculations[0]['proposals'][0]['payload'] == speculations[0]['prediction']
+    capabilities.model_complete({'provider': 'mock', 'model': 'test',
+                                 'prompt': 'é' * speculations[0]['chars'], 'max_tokens': 1})
+"#).unwrap();
+        let engine = PolicyEngine::new("/usr/bin/python3".into(), Duration::from_secs(20)).unwrap();
+        for (setting, limit) in [("", 128 * 1024), ("  max_prompt_bytes: 262144\n", 256 * 1024)] {
+            std::fs::write(&path, format!(r#"version: 1
+language: python
+files: [decisions.py]
+select: {{max_active_candidates: 0}}
+rebalance: false
+rules: []
+on_task_end: on_task_end
+policy_model_grant:
+  decisions: [on_task_end]
+  models: [mock/test]
+  max_requests: 1
+  timeout_ms: 5000
+{setting}"#)).unwrap();
+            let policy = engine.compile(&path).unwrap();
+            let grant = policy.policy_model_grant().unwrap();
+            assert_eq!(grant.max_prompt_bytes, (!setting.is_empty()).then_some(limit));
+            for (chars, allowed) in [(limit / 2, true), (limit / 2 + 1, false)] {
+                let mut called = false;
+                let result = engine.evaluate(&policy, Decision::OnTaskEnd, None, &json!({
+                    "task": {}, "authority_actions": [], "meta": {},
+                    "speculations": [{"chars": chars, "prediction": {"value": 1}, "proposals": [{"payload": {"value": 1}}]}],
+                }), Some(ModelCapability {
+                    models: &grant.models, requests: grant.max_requests,
+                    max_prompt_bytes: grant.max_prompt_bytes, timeout: None, cancelled: None,
+                    complete: &mut |_, _| { called = true; Ok(json!({"text": "ok"})) },
+                }));
+                assert_eq!(called, allowed, "{result:?}");
+                if allowed {
+                    result.unwrap();
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("Policy prompt exceeds configured limit"));
+                }
+            }
+        }
+    }
 }

@@ -88,6 +88,7 @@ impl SpeculativeTree {
                 thinking,
                 text,
                 toolcall,
+                source_truncated,
                 timestamp_ms,
             } => self.handle_action_progress(
                 &task_id,
@@ -103,6 +104,7 @@ impl SpeculativeTree {
                     thinking,
                     text,
                     toolcall,
+                    source_truncated,
                     updated_at_ms: timestamp_ms,
                 },
             ),
@@ -771,7 +773,9 @@ impl SpeculativeTree {
                 .into_iter()
                 .flatten()
             {
-                content.truncate(content.floor_char_boundary(MAX_PARTIAL_BYTES));
+                let end = content.floor_char_boundary(MAX_PARTIAL_BYTES);
+                progress.source_truncated |= end < content.len();
+                content.truncate(end);
             }
             action.progress = Some(progress);
         }
