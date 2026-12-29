@@ -11,6 +11,7 @@ pub(crate) mod conflict;
 mod messages;
 mod metrics;
 mod task;
+pub(crate) use task::summarize_task_end_field;
 mod settlement;
 mod transcripts;
 mod tree;

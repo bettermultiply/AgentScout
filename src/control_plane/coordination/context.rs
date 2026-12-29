@@ -6,7 +6,7 @@ use crate::control_plane::gateway::agent::protocol::{
     ActionKind, ActionStatus, BeforeActionRequest, BranchRole,
 };
 use crate::control_plane::policy::{ActionIoScope, CompiledPolicy, ContextField, Decision};
-use crate::control_plane::speculative_tree::{BranchStatus, SpeculativeTree};
+use crate::control_plane::speculative_tree::{BranchStatus, SpeculativeTree, summarize_task_end_field};
 use crate::protocol::contract::RuntimeCapabilities;
 
 use super::controller::{
@@ -400,9 +400,46 @@ pub(super) fn task_end(tree: &SpeculativeTree, policy: &CompiledPolicy, started:
         }
     }
     actions.sort_by(|(a, left), (b, right)| (a, left["action_id"].as_str()).cmp(&(b, right["action_id"].as_str())));
-    let actions: Vec<_> = actions.into_iter().map(|(_, row)| row).collect();
-    let speculations: Vec<_> = speculations.into_values().collect();
-    json!({"task":{"task_id":tree.execution_id(),"outcome":outcome,"reason":reason,"started_at_ms":started,"finished_at_ms":crate::control_plane::coordination::execution::now_ms(),"user_task":{"prompts":[prompt]}},"authority_actions":actions,"speculations":speculations,"meta":{"workspace":tree.workspace(),"runtime":tree.capability_view(),"policy_name":policy.source().parent().and_then(|p|p.file_name()).and_then(|n|n.to_str())}})
+    let (actions, actions_truncated) = task_end_rows(actions.into_iter().map(|(_, row)| row));
+    let (speculations, speculations_truncated) = task_end_rows(speculations.into_values());
+    let mut user_task = json!({});
+    summarize_task_end_field(&mut user_task, "prompts", Some(&json!([prompt])));
+    let mut task = json!({"task_id":tree.execution_id(),"outcome":outcome,"started_at_ms":started,"finished_at_ms":crate::control_plane::coordination::execution::now_ms(),"user_task":user_task});
+    summarize_task_end_field(&mut task, "reason", reason.map(Value::from).as_ref());
+    let mut meta = json!({"policy_name":policy.source().parent().and_then(|p|p.file_name()).and_then(|n|n.to_str()),"authority_actions_truncated":actions_truncated,"speculations_truncated":speculations_truncated});
+    summarize_task_end_field(&mut meta, "workspace", Some(&json!(tree.workspace())));
+    summarize_task_end_field(&mut meta, "runtime", tree.capability_view());
+    json!({"task": task, "authority_actions": actions, "speculations": speculations, "meta": meta})
+}
+
+fn task_end_rows(rows: impl Iterator<Item = Value>) -> (Vec<Value>, bool) {
+    // Reserve a share of the worker frame for each list and leave room for the
+    // task, metadata, and worker envelope. Keep only complete rows.
+    const MAX_BYTES: usize = crate::control_plane::policy::MAX_MESSAGE_BYTES * 7 / 16;
+    let mut bytes = 2;
+    let mut result = Vec::new();
+    for row in rows {
+        bytes += row.to_string().len() + usize::from(!result.is_empty());
+        if bytes > MAX_BYTES { return (result, true) }
+        result.push(row);
+    }
+    (result, false)
+}
+
+#[cfg(test)]
+mod task_end_tests {
+    use super::*;
+
+    #[test]
+    fn task_end_rows_leave_room_for_worker_envelope() {
+        let row = json!({"result": "\0".repeat(4096)});
+        let (rows, truncated) = task_end_rows((0..512).map(|_| row.clone()));
+        assert!(truncated);
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|entry| *entry == row));
+        let frame = json!({"decision":"on_task_end","data":{"authority_actions":rows,"speculations":rows},"request_id":1});
+        assert!(frame.to_string().len() < crate::control_plane::policy::MAX_MESSAGE_BYTES);
+    }
 }
 
 pub(super) fn extract_user_task(tree: &SpeculativeTree, branch_id: Option<&str>) -> Value {

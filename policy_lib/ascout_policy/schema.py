@@ -1354,6 +1354,8 @@ class TaskEndMeta:
     workspace: str
     runtime: Mapping[str, Any] | None
     policy_name: str | None
+    authority_actions_truncated: bool = False
+    speculations_truncated: bool = False
 
     @classmethod
     def _from_raw(cls, raw: Any) -> TaskEndMeta:
@@ -1364,6 +1366,8 @@ class TaskEndMeta:
             workspace=str(raw.get('workspace') or ''),
             runtime=_freeze_map(raw.get('runtime')) if raw.get('runtime') is not None else None,
             policy_name=raw.get('policy_name'),
+            authority_actions_truncated=bool(raw.get('authority_actions_truncated', False)),
+            speculations_truncated=bool(raw.get('speculations_truncated', False)),
         )
 
 
@@ -1767,5 +1771,9 @@ def _unpack_param(decision: str, name: str, data: Mapping[str, Any]) -> Any:
     if decision == 'dispose' and name == 'candidates':
         top_pw = data.get('deferred_fork_post_writes')
         return _LazySeq(val or (), lambda raw: DisposeCandidate._from_raw(raw, top_pw))
+    if decision == 'on_task_end' and name == 'speculations':
+        # Keep these rows as dictionaries for callbacks that read prediction or
+        # disposition by key. Older payloads did not carry a proposal list.
+        return [{'proposals': [], **row} for row in (val or ())]
     unpack = _UNPACKERS.get(name)
     return unpack(val) if unpack is not None else val

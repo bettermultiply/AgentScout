@@ -390,84 +390,115 @@ pub(crate) struct TaskEndTrace {
 
 const TASK_END_SUMMARY_MAX_BYTES: usize = 16 * 1024;
 
-pub(crate) fn task_end_summary(value: &Value) -> Value {
-    fn encoded_len(value: &Value) -> usize {
-        serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
-    }
-
-    fn cap(value: &Value) -> Value {
-        if encoded_len(value) <= TASK_END_SUMMARY_MAX_BYTES {
-            return value.clone();
-        }
+fn task_end_summary(value: &Value) -> Value {
+    fn cap(value: &Value, budget: usize, depth: usize) -> Option<(Value, usize)> {
         match value {
-            Value::String(text) => {
-                let mut end = text.floor_char_boundary(TASK_END_SUMMARY_MAX_BYTES.saturating_sub(2));
-                while serde_json::to_vec(&text[..end]).map_or(true, |bytes| bytes.len() > TASK_END_SUMMARY_MAX_BYTES) {
-                    if end == 0 { break; }
-                    end = text[..end].floor_char_boundary(end - 1);
+            Value::String(text) if budget >= 2 => {
+                let mut bytes = 2;
+                for (offset, ch) in text.char_indices() {
+                    let size = match ch {
+                        '"' | '\\' | '\u{08}' | '\t' | '\n' | '\u{0c}' | '\r' => 2,
+                        '\0'..='\u{1f}' => 6,
+                        _ => ch.len_utf8(),
+                    };
+                    if bytes + size > budget {
+                        return Some((Value::String(text[..offset].into()), bytes));
+                    }
+                    bytes += size;
                 }
-                Value::String(text[..end].to_owned())
+                Some((value.clone(), bytes))
             }
-            Value::Array(items) => {
+            Value::Array(items) if budget >= 2 => {
                 let mut result = Vec::new();
-                for item in items {
-                    let candidate = cap(item);
-                    result.push(candidate);
-                    if encoded_len(&Value::Array(result.clone())) > TASK_END_SUMMARY_MAX_BYTES {
-                        result.pop();
-                        break;
+                let mut bytes = 2;
+                if depth < 24 {
+                    for item in items {
+                        let overhead = usize::from(!result.is_empty());
+                        let Some((item, size)) = cap(item, budget.saturating_sub(bytes + overhead), depth + 1) else { break };
+                        bytes += size + overhead;
+                        result.push(item);
                     }
                 }
-                Value::Array(result)
+                Some((Value::Array(result), bytes))
             }
-            Value::Object(entries) => {
+            Value::Object(entries) if budget >= 2 => {
                 let mut result = serde_json::Map::new();
-                for (key, item) in entries {
-                    result.insert(key.clone(), cap(item));
-                    if encoded_len(&Value::Object(result.clone())) > TASK_END_SUMMARY_MAX_BYTES {
-                        result.remove(key);
-                        break;
+                let mut bytes = 2;
+                if depth < 24 {
+                    for (key, item) in entries {
+                        if key.len() > budget - bytes { break }
+                        let overhead = serde_json::to_string(key).ok()?.len() + 1 + usize::from(!result.is_empty());
+                        let Some((item, size)) = cap(item, budget.saturating_sub(bytes + overhead), depth + 1) else { break };
+                        bytes += overhead + size;
+                        result.insert(key.clone(), item);
                     }
                 }
-                Value::Object(result)
+                Some((Value::Object(result), bytes))
             }
-            _ => value.clone(),
+            Value::String(_) | Value::Array(_) | Value::Object(_) => None,
+            _ => {
+                let value = if value.as_u64().is_some_and(|n| n > i64::MAX as u64) { &Value::Null } else { value };
+                let bytes = value.to_string().len();
+                (bytes <= budget).then(|| (value.clone(), bytes))
+            }
         }
     }
 
-    cap(value)
+    cap(value, TASK_END_SUMMARY_MAX_BYTES, 0).map_or(Value::Null, |(value, _)| value)
 }
+
+pub(crate) fn summarize_task_end_field(row: &mut Value, field: &str, source: Option<&Value>) {
+    let source = source.unwrap_or(&Value::Null);
+    let summary = task_end_summary(source);
+    if &summary != source {
+        row[format!("{field}_truncated")] = Value::Bool(true);
+    }
+    row[field] = summary;
+}
+
+const TASK_END_PROPOSALS_MAX_BYTES: usize = 64 * 1024;
 
 impl ChanceRecord {
     pub(crate) fn task_end_summary(&self) -> Value {
-        json!({
-            "chance_id": self.chance_id, "rule_name": self.rule_name,
-            "prediction": self.proposals.first().and_then(|p| p.payload.as_ref()).map(task_end_summary),
-            "proposals": self.proposals.iter().map(|proposal| json!({
+        let mut proposals = Vec::new();
+        let mut bytes = 2;
+        for proposal in &self.proposals {
+            let mut row = json!({
                 "proposal_id": proposal.proposal_id,
                 "rule_name": proposal.rule_name,
-                "payload": proposal.payload.as_ref().map(task_end_summary),
                 "base_chance_id": proposal.base_chance_id,
-                "provenance": proposal.provenance.as_ref().map(task_end_summary),
-                "model_options": (!proposal.model_options.is_null()).then(|| task_end_summary(&proposal.model_options)),
-            })).collect::<Vec<_>>(),
-            "real_result": self.authority_outcome.as_ref().map(task_end_summary),
+            });
+            summarize_task_end_field(&mut row, "payload", proposal.payload.as_ref());
+            summarize_task_end_field(&mut row, "provenance", proposal.provenance.as_ref());
+            summarize_task_end_field(&mut row, "model_options", Some(&proposal.model_options));
+            bytes += row.to_string().len() + usize::from(!proposals.is_empty());
+            if bytes > TASK_END_PROPOSALS_MAX_BYTES { break }
+            proposals.push(row);
+        }
+        let mut row = json!({
+            "chance_id": self.chance_id, "rule_name": self.rule_name,
+            "proposals_truncated": proposals.len() < self.proposals.len(),
+            "proposals": proposals,
             "stage": self.stage,
-        })
+        });
+        summarize_task_end_field(&mut row, "prediction", self.proposals.first().and_then(|p| p.payload.as_ref()));
+        summarize_task_end_field(&mut row, "real_result", self.authority_outcome.as_ref());
+        row
     }
 }
 
 impl ActionFinishedFact {
     pub(crate) fn task_end_summary(&self, active: Option<&ActionRecord>) -> (u64, Value) {
         let result = self.result.as_ref().unwrap_or(&Value::Null);
-        (self.started_at_ms.unwrap_or(self.timestamp_ms), json!({
+        let mut row = json!({
             "action_id": self.action_id, "kind": self.action_kind,
             "name": active.map(|a| a.name.as_str()).or_else(|| result["tool_name"].as_str()),
-            "arguments": active.and_then(|a| a.arguments.as_ref()).or_else(|| result.get("arguments")).map(task_end_summary),
-            "result": self.result.as_ref().map(task_end_summary),
             "duration_ms": self.started_at_ms.and_then(|start| self.timestamp_ms.checked_sub(start)),
             "status": self.status,
-        }))
+        });
+        summarize_task_end_field(&mut row, "arguments", active.and_then(|a| a.arguments.as_ref()).or_else(|| result.get("arguments")));
+        summarize_task_end_field(&mut row, "result", self.result.as_ref());
+        (self.started_at_ms.unwrap_or(self.timestamp_ms), row)
     }
 }
 
@@ -503,11 +534,65 @@ mod tests {
 
     #[test]
     fn task_end_summary_preserves_json_shape_and_caps_bytes() {
-        let value = json!({"nested": {"items": ["x".repeat(20 * 1024)]}, "status": "ok"});
-        let summary = task_end_summary(&value);
-        assert!(serde_json::to_vec(&summary).unwrap().len() <= 16 * 1024);
-        assert!(summary["nested"].is_object());
-        assert!(summary["nested"]["items"].is_array());
-        assert!(summary["status"].is_string());
+        let value = json!({"nested": {"items": ["\0😀".repeat(20 * 1024)]}});
+        let mut row = json!({});
+        super::summarize_task_end_field(&mut row, "result", Some(&value));
+        let summary = &row["result"];
+        assert!(serde_json::to_vec(summary).unwrap().len() <= 16 * 1024);
+        assert!(summary["nested"]["items"][0].is_string());
+        assert_eq!(row["result_truncated"], true);
+        let small = json!({"nested": ["ok", 123, null]});
+        assert_eq!(task_end_summary(&small), small);
+        let deep = (0..40).fold(json!(null), |value, _| json!([value]));
+        assert_ne!(task_end_summary(&deep), deep);
+    }
+
+    #[test]
+    fn chance_task_end_summary_marks_proposal_truncation() {
+        let mut chance = super::ChanceRecord {
+            version: 0,
+            chance_id: "chance".into(),
+            rule_name: None,
+            parent_branch_id: "branch".into(),
+            parent_chance_id: None,
+            operation_id: "operation".into(),
+            tool_name: "tool".into(),
+            arguments: json!({}),
+            checkpoint: None,
+            stage: super::ChanceStage::Pending,
+            authority: super::AuthorityState::NotRequested,
+            proposals: Vec::new(),
+            branch_ids: Vec::new(),
+            authority_outcome: None,
+            authority_evidence: None,
+            speculation_started_at_ms: None,
+            validation_id: None,
+            speculation_kind: None,
+            tool_continuation_pending: false,
+            continuation_released_by_yield: false,
+            launch_epoch: None,
+            base_mark_id: None,
+            deferred_fork_env_id: None,
+            deferred_forked: false,
+            wait: None,
+            timing: Default::default(),
+        };
+        chance.proposals = (0..2_000).map(|index| super::ProposalRecord {
+            proposal_id: format!("proposal-{index}"),
+            rule_name: None,
+            payload: Some(json!({"text": "x".repeat(100)})),
+            base_chance_id: None,
+            provenance: None,
+            model_options: json!(null),
+        }).collect();
+        let summary = chance.task_end_summary();
+        assert_eq!(summary["proposals_truncated"], true);
+        assert_eq!(summary["proposals"][0]["proposal_id"], "proposal-0");
+        assert!(summary["proposals"].to_string().len() <= super::TASK_END_PROPOSALS_MAX_BYTES);
+        assert!(summary["proposals"].as_array().unwrap().len() < 2_000);
+        chance.proposals.truncate(2);
+        let summary = chance.task_end_summary();
+        assert_eq!(summary["proposals_truncated"], false);
+        assert_eq!(summary["proposals"].as_array().unwrap().len(), 2);
     }
 }
