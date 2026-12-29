@@ -90,35 +90,64 @@ class ModelExploreLifecycleTest(unittest.TestCase):
                 match = evaluate(candidate, [EDIT, PASS], authority=facts())
                 self.assertTrue(match.details['verified_pass'])
                 self.assertFalse(match.salvageable_results)
-                action = dispose(candidate, match, observations=[AUTHORITY_READ])
+                action = dispose(candidate, match, observations=[AUTHORITY_READ, EDIT, PASS])
                 self.assertTrue(action.survive_promotion)
-                self.assertFalse(action.authority_results)
                 if status == 'running':
                     self.assertEqual(action, ap.Yield(survive_promotion=True))
                 else:
+                    self.assertEqual([result.id for result in action.authority_results], ['authority-read'])
                     self.assertEqual(action.model, 'mock/model')
                     self.assertEqual(action.thinking, 'medium')
-                    self.assertEqual(action.candidate_policy_state, {'phase': 'acceptance'})
-                    for fragment in ('Original task:\nPreserve empty input behavior.', 'Do not call any tools',
-                                     'FAIL ONLY if you identify a concrete defect', 'a real regression in an affected caller',
-                                     'Do NOT fail solely because broader test suites were not run',
+                    self.assertEqual(action.candidate_policy_state, {'phase': 'acceptance', 'acceptance_tool_calls': 0})
+                    for fragment in ('Original task:\nPreserve empty input behavior.', 'sibling code paths',
+                                     'attached authority findings', 'at most 2 quick read-only checks',
+                                     'FAIL only if you identify a concrete defect',
+                                     'Do not fail solely because broader test suites were not run',
                                      'VERDICT: PASS', 'VERDICT: FAIL', 'CHANGE:', 'CHECK:', 'RULED_OUT:'):
                         self.assertIn(fragment, action.candidate_guidance)
 
-    def test_acceptance_effect_and_extent_use_own_state(self):
+    def test_acceptance_effect_allows_at_most_two_readonly_checks(self):
         state = facts('acceptance').branch.policy_state
-        for tool in (ap.EffectAction('tool', 'edit', {'path': 'src/main.py'}),
-                     ap.EffectAction('tool', 'bash', {'command': 'git diff'})):
-            with self.subTest(tool=tool):
-                self.assertEqual(decisions.model_explore_effect(tool, state), ap.Effect.deny('acceptance_no_tools'))
+        for name, arguments in (
+            ('edit', {'path': 'src/main.py'}),
+            ('write', {'path': 'src/main.py'}),
+            ('bash', {'command': 'sed -i s/old/new/ src/main.py'}),
+            ('bash', {'command': 'python -m pytest tests/test_main.py'}),
+        ):
+            with self.subTest(tool=name, arguments=arguments):
+                self.assertEqual(decisions.model_explore_effect(ap.EffectAction('tool', name, arguments), state),
+                                 ap.Effect.deny('acceptance_readonly_only'))
+        checks = [ap.EffectAction('tool', 'read', {'path': 'src/main.py'}),
+                  ap.EffectAction('tool', 'bash', {'command': 'rg -n pattern src'}),
+                  ap.EffectAction('tool', 'grep', {'pattern': 'pattern', 'path': 'src'})]
+        for count, check in enumerate(checks[:2], 1):
+            result = decisions.model_explore_effect(check, state)
+            self.assertEqual(result.to_dict(), {
+                'result': ap.Effect.allow().to_dict(), 'policy_state_patch': {'acceptance_tool_calls': count},
+            })
+            state = ap.PolicyState({**state, **result.patch})
+        self.assertEqual(decisions.model_explore_effect(checks[2], state), ap.Effect.deny('acceptance_tool_limit'))
+
+    def test_acceptance_extent_keeps_verdict_turn_available(self):
+        state = ap.PolicyState({'phase': 'acceptance', 'acceptance_tool_calls': 2})
         with patch.object(model_explore, 'sandbox_trial_extent', return_value=ap.Extent.STOP) as stop:
-            args = (ap.ResultFacts(EDIT, (EDIT, PASS)), ap.SemanticFacts._from_raw({'workspace': WORKSPACE}), ap.ActionWrites())
+            next_model = ap.SemanticFacts._from_raw({'workspace': WORKSPACE, 'next_action_kind': 'model_inference'})
+            args = (ap.ResultFacts(EDIT, (EDIT, PASS)), next_model, ap.ActionWrites())
             self.assertIs(decisions.model_explore_extent(*args, state), ap.Extent.CONTINUE)
             stop.assert_not_called()
             self.assertIs(decisions.model_explore_extent(*args, ap.PolicyState()), ap.Extent.STOP)
 
     def test_acceptance_verdicts_promote_or_salvage(self):
         candidate = facts('acceptance', status='finished')
+        checking = ap.ToolRecord._from_raw({'action_id': 'checking', 'kind': 'model_inference', 'content': ''})
+        running = facts('acceptance', tool_calls=[{'name': 'read', 'arguments': {'path': 'src/helper.py'}}])
+        trial_answer = ap.ToolRecord._from_raw({'action_id': 'trial-answer', 'kind': 'model_inference',
+                                                'content': 'VERDICT: PASS'})
+        results = [EDIT, PASS, trial_answer, checking]
+        self.assertEqual(dispose(running, evaluate(running, results)).to_dict(),
+                         ap.Yield(survive_promotion=True).to_dict())
+        self.assertEqual(dispose(candidate, evaluate(candidate, results)), ap.Discard())
+        results.append(SCOUT_READ)
         failure = 'CHANGE: added a guard\nCHECK: empty input test failed\nRULED_OUT: this condition'
         cases = [
             ('VERDICT: PASS', ap.Promote),
@@ -132,7 +161,7 @@ class ModelExploreLifecycleTest(unittest.TestCase):
         for content, expected in cases:
             with self.subTest(content=content):
                 answer = ap.ToolRecord._from_raw({'action_id': 'acceptance-model', 'kind': 'model_inference', 'content': content})
-                action = dispose(candidate, evaluate(candidate, [EDIT, PASS, answer]))
+                action = dispose(candidate, evaluate(candidate, [*results, answer]))
                 self.assertIsInstance(action, expected)
                 if isinstance(action, ap.Salvage):
                     result, = action.results

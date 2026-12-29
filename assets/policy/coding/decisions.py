@@ -93,7 +93,7 @@ def model_explore_extent(
     return model_explore.extent(result_facts, semantic_facts, action_writes, policy_state)
 
 
-def model_explore_effect(effect: ap.EffectAction, policy_state: ap.PolicyState) -> ap.Effect:
+def model_explore_effect(effect: ap.EffectAction, policy_state: ap.PolicyState) -> ap.Effect | ap.WithState[ap.Effect]:
     return model_explore.effect(effect, policy_state)
 
 
