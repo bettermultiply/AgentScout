@@ -170,9 +170,8 @@ def _serialize_result(value):
 
 
 class Capabilities:
-    def __init__(self, request_id, replies, run_id=None):
+    def __init__(self, request_id, replies):
         self.request_id = request_id
-        self.run_id = run_id
         self.replies = replies
         self.active = True
         self.owner = threading.get_ident()
@@ -181,8 +180,6 @@ class Capabilities:
         if not self.active or self.owner != threading.get_ident():
             raise PermissionError('Policy capability expired')
         request = dict(request)
-        if self.run_id is not None:
-            request['_run_id'] = self.run_id
         send({'type': 'capability', 'request_id': self.request_id,
               'capability': capability, 'request': request})
         reply = self.replies.get()
@@ -194,6 +191,9 @@ class Capabilities:
 
     def model_complete(self, request):
         return self._call('model_complete', request)
+
+    def model_embed(self, request):
+        return self._call('model_embed', request)
 
     def record_read(self, key, scope='latest'):
         return self._call('record_read', {'key': key, 'scope': scope})
@@ -238,7 +238,7 @@ def main():
 
     def evaluate(request, replies):
         request_id = request['request_id']
-        capabilities = Capabilities(request_id, replies, request.get('_run_id')) if request.get('capabilities') else None
+        capabilities = Capabilities(request_id, replies) if request.get('capabilities') else None
         try:
             if load_error is not None:
                 raise ValueError(load_error)

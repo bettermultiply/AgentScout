@@ -1,32 +1,145 @@
-use std::{collections::{BTreeMap, BTreeSet}, fs::{self, File, OpenOptions}, io, path::Path, time::{SystemTime, UNIX_EPOCH}};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io,
+    path::Path,
+    time::UNIX_EPOCH,
+};
+
 use serde_json::{Value, json};
+
 use super::validation::{check_json, invalid};
 
-fn now_ms() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() }
+type Records = BTreeMap<String, Value>;
 
-pub(super) fn access(dir: Option<&Path>, operation: &str, request: &Value) -> io::Result<Value> {
-    let dir = dir.ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "Policy record capability denied: enable record in policy.yaml"))?;
-    let key = |field, allow_empty| request[field].as_str().filter(|s| allow_empty || !s.is_empty()).ok_or_else(|| invalid(format!("invalid {operation} {field}")));
-    let prefix = if operation == "record_list" && !request["prefix"].is_null() { key("prefix", true)? } else { "" };
-    let entry = if operation == "record_list" { "" } else { key("key", false)? };
-    let run_id = request["_run_id"].as_str().unwrap_or("default");
-    let scope = request["scope"].as_str().unwrap_or(if operation == "record_list" { "all" } else { "latest" });
-    if !matches!(scope, "run" | "latest" | "all") { return Err(invalid("invalid record scope")); }
-    if operation == "record_write" { let value = request.get("value").ok_or_else(|| invalid("missing record_write value"))?; check_json(value, 0)?; }
-    fs::create_dir_all(dir.join("runs"))?;
-    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("records.lock"))?;
-    lock.lock()?;
-    let path = dir.join("runs").join(format!("{run_id}.json"));
-    let mut records: BTreeMap<String, Value> = match File::open(&path) { Ok(file) => serde_json::from_reader(io::BufReader::new(file))?, Err(e) if e.kind()==io::ErrorKind::NotFound => BTreeMap::new(), Err(e)=>return Err(e) };
-    if operation == "record_read" || operation == "record_list" {
-        let mut sources = Vec::new();
-        if scope == "run" { sources.push((run_id.to_owned(), records, 0u128)); }
-        else { for item in fs::read_dir(dir.join("runs"))? { let item=item?; if item.path().extension().and_then(|x|x.to_str()) != Some("json") {continue} let id=item.file_name().to_string_lossy().trim_end_matches(".json").to_owned(); let stamp=item.metadata().and_then(|m|m.modified()).ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d|d.as_millis()); let map=serde_json::from_reader(File::open(item.path())?).unwrap_or_default(); sources.push((id,map,stamp)); } sources.sort_by_key(|(_,_,stamp)| *stamp); }
-        if operation == "record_list" { let keys=sources.into_iter().flat_map(|(_,m,_)|m.into_keys()).filter(|k|k.starts_with(prefix)).collect::<BTreeSet<_>>(); return Ok(json!(keys.into_iter().collect::<Vec<_>>())); }
-        if scope == "all" { let mut out=Vec::new(); for (id,m,stamp) in sources { if let Some(v)=m.get(entry) { out.push(json!({"run_id":id,"value":v,"updated_at_ms":stamp})); } } return Ok(json!(out)); }
-        if let Some(v)=sources.iter().rev().find_map(|(_,m,_)|m.get(entry).cloned()) { return Ok(v); }
-        return Ok(Value::Null);
+pub(super) fn safe_run_id(run_id: &str) -> String {
+    use std::fmt::Write;
+    let mut name = String::new();
+    for byte in run_id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+            name.push(char::from(byte));
+        } else {
+            write!(name, "%{byte:02X}").unwrap();
+        }
     }
-    let result = match operation { "record_delete" => Value::Bool(records.remove(entry).is_some()), "record_write" => { records.insert(entry.to_owned(), request["value"].clone()); Value::Null }, _ => return Err(invalid("unknown record operation")) };
-    let mut temporary=tempfile::NamedTempFile::new_in(dir.join("runs"))?; serde_json::to_writer(temporary.as_file_mut(), &records)?; temporary.as_file().sync_all()?; temporary.persist(path).map_err(|e|e.error)?; File::open(dir.join("runs"))?.sync_all()?; let _=now_ms(); Ok(result)
+    name
+}
+
+fn read_records(file: File) -> io::Result<Records> {
+    Ok(serde_json::from_reader(io::BufReader::new(file))?)
+}
+
+pub(super) fn access(dir: Option<&Path>, run_id: Option<&str>, operation: &str, request: &Value) -> io::Result<Value> {
+    let dir = dir.ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied,
+        "Policy record capability denied: enable record in policy.yaml"))?;
+    let run_id = run_id.unwrap_or("default");
+    let listing = operation == "record_list";
+    let scope = request["scope"].as_str().unwrap_or(if listing { "all" } else { "latest" });
+    if !matches!(scope, "run" | "latest" | "all") {
+        return Err(invalid("invalid record scope"));
+    }
+    let prefix = if listing && !request["prefix"].is_null() {
+        request["prefix"].as_str().ok_or_else(|| invalid("invalid record_list prefix"))?
+    } else {
+        ""
+    };
+    let key = if listing {
+        ""
+    } else {
+        request["key"].as_str().filter(|key| !key.is_empty())
+            .ok_or_else(|| invalid(format!("invalid {operation} key")))?
+    };
+    if operation == "record_write" {
+        check_json(request.get("value").ok_or_else(|| invalid("missing record_write value"))?, 0)?;
+    }
+
+    let runs = dir.join("runs");
+    fs::create_dir_all(&runs)?;
+    let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(dir.join("records.lock"))?;
+    lock.lock()?;
+    let path = runs.join(format!("{run_id}.json"));
+    let mut current = match File::open(&path) {
+        Ok(file) => read_records(file)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Records::new(),
+        Err(error) => return Err(error),
+    };
+    if operation == "record_read" {
+        if scope == "run" || (scope == "latest" && current.contains_key(key)) {
+            return Ok(current.remove(key).unwrap_or(Value::Null));
+        }
+    }
+    if listing && scope == "run" {
+        return Ok(json!(current.into_keys().filter(|key| key.starts_with(prefix)).collect::<Vec<_>>()));
+    }
+    if listing || operation == "record_read" {
+        let mut sources = Vec::new();
+        for item in fs::read_dir(&runs)? {
+            let item = item?;
+            let path = item.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else { continue };
+            if !listing && scope == "latest" && id == run_id {
+                continue;
+            }
+            let file = File::open(&path)?;
+            let stamp = file.metadata()?.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default();
+            sources.push((stamp, id.to_owned(), read_records(file)?));
+        }
+        if listing {
+            let keys: BTreeSet<_> = sources.into_iter().flat_map(|(_, _, records)| records.into_keys())
+                .filter(|key| key.starts_with(prefix)).collect();
+            return Ok(json!(keys));
+        }
+        sources.sort_by(|(a, aid, _), (b, bid, _)| (a, aid).cmp(&(b, bid)));
+        if scope == "all" {
+            return Ok(json!(sources.into_iter().filter_map(|(stamp, id, mut records)| {
+                records.remove(key).map(|value| json!({"run_id": id, "value": value, "updated_at_ms": stamp.as_millis()}))
+            }).collect::<Vec<_>>()));
+        }
+        return Ok(sources.into_iter().rev().find_map(|(_, _, mut records)| records.remove(key))
+            .unwrap_or(Value::Null));
+    }
+
+    let result = match operation {
+        "record_delete" => Value::Bool(current.remove(key).is_some()),
+        "record_write" => {
+            current.insert(key.to_owned(), request["value"].clone());
+            Value::Null
+        }
+        _ => return Err(invalid("unknown record operation")),
+    };
+    let mut temporary = tempfile::NamedTempFile::new_in(&runs)?;
+    serde_json::to_writer(temporary.as_file_mut(), &current)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    File::open(&runs)?.sync_all()?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_isolate_runs_and_prioritize_the_current_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = safe_run_id("../first");
+        let call = |run, operation, request| access(Some(dir.path()), Some(run), operation, &request).unwrap();
+        call(&first, "record_write", json!({"key":"shared", "value":1}));
+        call(&first, "record_write", json!({"key":"fallback", "value":true}));
+        call("second", "record_write", json!({"key":"shared", "value":2}));
+        assert_eq!(fs::read_dir(dir.path().join("runs")).unwrap().count(), 2);
+        let read = |run, key, scope| call(run, "record_read", json!({"key":key, "scope":scope}));
+        assert_eq!(read(&first, "shared", "latest"), 1);
+        assert_eq!(read("second", "shared", "run"), 2);
+        assert_eq!(read("second", "fallback", "run"), Value::Null);
+        assert_eq!(read("second", "fallback", "latest"), true);
+        let all = read("second", "shared", "all");
+        let values: BTreeMap<_, _> = all.as_array().unwrap().iter()
+            .map(|row| (row["run_id"].as_str().unwrap(), row["value"].as_u64().unwrap())).collect();
+        assert_eq!(values, BTreeMap::from([(first.as_str(), 1), ("second", 2)]));
+    }
 }

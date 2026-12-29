@@ -391,7 +391,9 @@ impl SpeculativeTree {
         self.startup_deadlines()
             .map(|(_, deadline)| deadline)
             .chain(self.pending_commands.values().map(|command| command.deadline_at))
-            .chain(self.deferred_admits.values().map(|deferred| deferred.recheck_at_ms))
+            .chain(self.deferred_admits.values()
+                .filter(|deferred| self.recheck_eligible(&deferred.request, deferred.admitted))
+                .map(|deferred| deferred.recheck_at_ms))
             .chain((!self.pending_deferred_forks.is_empty()).then(|| now_ms().saturating_add(10)))
             .min()
 
@@ -463,6 +465,7 @@ impl SpeculativeTree {
                 generation,
                 execution_position: Default::default(),
                 chance_id: chance_id.clone(),
+                predict_chance_id: None,
                 rule_name,
                 proposal_id: None,
                 assumption_set: Vec::new(),

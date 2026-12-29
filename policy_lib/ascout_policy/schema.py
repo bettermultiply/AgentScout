@@ -231,6 +231,9 @@ class ToolRecord:
     evidence: Any = None
     source_branch_id: str | None = None
     notification: str | None = None
+    usage: Mapping[str, Any] | None = None
+    branch_id: str | None = None
+    action_reads: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
     source_truncated: bool = False
     preview_truncated: bool = False
     truncated: bool = False
@@ -262,6 +265,9 @@ class ToolRecord:
             evidence=raw.get('evidence'),
             source_branch_id=raw.get('source_branch_id'),
             notification=raw.get('notification'),
+            usage=_freeze_map(raw['usage']) if raw.get('usage') is not None else None,
+            branch_id=raw.get('branch_id'),
+            action_reads=_freeze_map(raw.get('action_reads')),
             source_truncated=source_truncated,
             preview_truncated=preview_truncated,
             truncated=truncated,
@@ -1049,6 +1055,34 @@ class MatchResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SiblingOutput:
+    branch_id: str
+    proposal_id: str
+    provenance: Mapping[str, Any] | None
+    status: BranchStatusKind | str | None
+    is_finished: bool
+    output_text: str
+    source_truncated: bool
+    preview_truncated: bool
+    truncated: bool
+
+    @classmethod
+    def _from_raw(cls, raw: Mapping[str, Any]) -> SiblingOutput:
+        source, preview, truncated = _truncation_flags(raw)
+        return cls(
+            branch_id=str(raw['branch_id']),
+            proposal_id=str(raw['proposal_id']),
+            provenance=_freeze_map(raw['provenance']) if raw.get('provenance') is not None else None,
+            status=_enum_opt(BranchStatusKind, raw.get('status')),
+            is_finished=bool(raw.get('is_finished')),
+            output_text=str(raw.get('output_text') or ''),
+            source_truncated=source,
+            preview_truncated=preview,
+            truncated=truncated,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateFacts:
     branch: BranchView
     yielded: bool
@@ -1074,6 +1108,7 @@ class CandidateFacts:
     claimed_targets: tuple[str, ...] = ()
     sibling_reusable_tools: tuple[Mapping[str, Any], ...] = ()
     session_reusable_tools: tuple[Mapping[str, Any], ...] = ()
+    sibling_outputs: tuple[SiblingOutput, ...] = ()
 
     @classmethod
     def _from_raw(cls, raw: Any) -> CandidateFacts:
@@ -1105,6 +1140,7 @@ class CandidateFacts:
             claimed_targets=tuple(raw.get('claimed_targets') or ()),
             sibling_reusable_tools=tuple(_freeze_map(tool) for tool in (raw.get('sibling_reusable_tools') or ())),
             session_reusable_tools=tuple(_freeze_map(tool) for tool in (raw.get('session_reusable_tools') or ())),
+            sibling_outputs=tuple(SiblingOutput._from_raw(item) for item in (raw.get('sibling_outputs') or ())),
         )
 
 
@@ -1404,6 +1440,10 @@ class ForkTrigger:
 
 
 class Admit:
+    @staticmethod
+    def admit_and_recheck(ms: int) -> dict[str, Any]:
+        return {'admit': True, 'recheck_after_ms': ms}
+
     @staticmethod
     def recheck(ms: int) -> dict[str, Any]:
         return {'admit': False, 'recheck_after_ms': ms}
@@ -1737,6 +1777,7 @@ _UNPACKERS: dict[str, Any] = {
     'history': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
     'authority_suffix': lambda val: AuthoritySuffix._from_raw(val),
     'candidate_results': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
+    'session_reusable_tools': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
     'scheduling': lambda val: SchedulingView._from_raw(val),
     'resource_counters': lambda val: ResourceCounters._from_raw(val),
     'result_facts': lambda val: ResultFacts._from_raw(val),

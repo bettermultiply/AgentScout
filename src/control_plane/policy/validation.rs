@@ -391,7 +391,7 @@ pub(super) fn validate_model_grant(grant: &super::PolicyModelGrant) -> io::Resul
         "policy_model_grant decisions must be nonempty and unique",
     )?;
     require(
-        !grant.models.is_empty() && grant.models.iter().all(|id| model_id(id)),
+        (!grant.models.is_empty() || !grant.embed_models.is_empty()) && grant.models.iter().all(|id| model_id(id)),
         "policy_model_grant models must use provider/model format",
     )?;
     require(

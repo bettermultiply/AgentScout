@@ -494,6 +494,7 @@ impl ActionFinishedFact {
             "action_id": self.action_id, "kind": self.action_kind,
             "name": active.map(|a| a.name.as_str()).or_else(|| result["tool_name"].as_str()),
             "duration_ms": self.started_at_ms.and_then(|start| self.timestamp_ms.checked_sub(start)),
+            "usage": self.usage,
             "status": self.status,
         });
         summarize_task_end_field(&mut row, "arguments", active.and_then(|a| a.arguments.as_ref()).or_else(|| result.get("arguments")));

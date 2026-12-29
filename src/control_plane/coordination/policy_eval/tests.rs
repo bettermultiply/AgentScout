@@ -868,6 +868,7 @@ fn session_tool_match_validates_and_delivers_reuse_without_live_candidates() {
     tree.session_tool_reuse_enabled = true;
     let command = "python -m pytest tests/test_cache.py -q";
     tree.session_reusable_tools.push_back(SessionReusableTool {
+        started_at_ms: None,
         branch_id: "released".into(),
         action_id: "source".into(),
         tool_name: "bash".into(),

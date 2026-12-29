@@ -199,7 +199,7 @@ impl SpeculationCoordinator {
         match work {
             ControlOperation::EvaluateBeforeAction(request) => Self::prepare_action(tree, policy, capabilities, request, false, now_ms, None)
                 .map(|input| DispatchedOperation::BeforeAction(Box::new(input))),
-            ControlOperation::EvaluateMidInferenceAdmit(request) => Self::prepare_action(tree, policy, capabilities, request, true, now_ms, None)
+            ControlOperation::EvaluateMidInferenceAdmit(request, ..) => Self::prepare_action(tree, policy, capabilities, request, true, now_ms, None)
                 .map(|input| DispatchedOperation::MidInferenceAdmit(Box::new(input))),
             ControlOperation::Select(ids) => Ok(Self::prepare_select(tree, policy, ids)),
             ControlOperation::Predict(tool) => {
@@ -961,6 +961,8 @@ impl SpeculationCoordinator {
         {
             engine.evaluate_observed(policy, decision, rule_name, data, Some(ModelCapability {
                 models: &grant.models,
+                embed_models: &grant.embed_models,
+                embed: None,
                 requests: grant.max_requests,
                 max_prompt_bytes: grant.max_prompt_bytes,
                 complete: &mut |request, deadline| {
@@ -1295,6 +1297,23 @@ impl SpeculationCoordinator {
         let reuse_boundary = tree.tool_reuse_boundary(branch);
         let (proposal_view, candidate_fact, mut candidate_facts, ..) =
             build_candidate_facts_view(tree, branch, chance_id, operation_id, proposal, &policy.ignore_globs);
+        candidate_facts["sibling_outputs"] = Value::Array(tree.sibling_outputs(branch).filter_map(|sibling| {
+            let proposal = tree.branch_proposal(&sibling.branch_id)?;
+            let result = proposal.payload.as_ref().or_else(|| {
+                tree.candidate_model_fact(&sibling.branch_id)?.result.as_ref()
+            }).unwrap_or(&Value::Null);
+            let (output_text, preview_truncated) = content_with_truncated(
+                result.get("content").or_else(|| result.get("payload")).unwrap_or(result),
+            );
+            let source_truncated = [result, &result["details"], &result["payload"]].iter()
+                .any(|value| value["truncated"].as_bool() == Some(true)
+                    || value["source_truncated"].as_bool() == Some(true));
+            Some(json!({"branch_id": sibling.branch_id, "proposal_id": proposal.proposal_id,
+                "provenance": proposal.provenance, "status": sibling.status.status_fields().0,
+                "is_finished": tree.is_candidate_finished(sibling), "output_text": output_text,
+                "source_truncated": source_truncated, "preview_truncated": preview_truncated,
+                "truncated": source_truncated || preview_truncated}))
+        }).collect());
         if reuse_boundary.is_some() {
             let sources: Vec<_> = tree.sibling_tool_sources(branch).map(|(branch_id, fact)| {
                 let result = fact.result.as_ref().unwrap_or(&Value::Null);
@@ -2105,7 +2124,8 @@ pub(super) fn candidate_results(
         .into_iter()
         .flat_map(|facts| facts.values())
         .filter(|fact| {
-            matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            (matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+                || fact.action_kind == ActionKind::ModelInference && fact.usage.is_some())
                 && matches!(fact.action_kind, ActionKind::ToolExecution | ActionKind::ModelInference)
         })
         .collect();
@@ -2122,6 +2142,7 @@ pub(super) fn candidate_results(
                 "timestamp_ms": fact.timestamp_ms,
                 "action_kind": fact.action_kind,
                 "started_at_ms": fact.started_at_ms,
+                "usage": fact.usage,
                 "status": fact.status,
                 "exit_code": crate::control_plane::action_exit_code(result),
                 "output_text": output_text,
@@ -2384,7 +2405,8 @@ pub(super) fn recent_completed_actions(
         .map(|branch| &branch.action_facts)
         .into_iter()
         .flat_map(|facts| facts.values())
-        .filter(|fact| fact.action_id != operation && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed))
+        .filter(|fact| fact.action_id != operation && (matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            || fact.action_kind == ActionKind::ModelInference && fact.usage.is_some()))
         .collect();
     facts.sort_by_key(|fact| std::cmp::Reverse((fact.timestamp_ms, &fact.action_id)));
     facts.truncate(max_entries);
@@ -2392,6 +2414,7 @@ pub(super) fn recent_completed_actions(
         let result = fact.result.as_ref().unwrap_or(&Value::Null);
         json!({"action_id": summary(&fact.action_id), "kind": fact.action_kind,
             "timestamp_ms": fact.timestamp_ms, "started_at_ms": fact.started_at_ms, "status": fact.status,
+            "usage": fact.usage,
             "tool_name": result["tool_name"].as_str().map(summary),
             "arguments": result.get("arguments"), "is_error": result.get("is_error"),
             "exit_code": crate::control_plane::action_exit_code(result),
@@ -2406,10 +2429,10 @@ pub(super) fn active_tools(tree: &SpeculativeTree, branch: Option<&str>) -> Vec<
         .map(|(id, action)| json!({"action_id": id, "tool_name": action.name, "arguments": action.arguments, "started_at_ms": action.started_at_ms})).collect()
 }
 
-fn session_tool_facts(tree: &SpeculativeTree) -> Value {
+pub(super) fn session_tool_facts(tree: &SpeculativeTree) -> Value {
     Value::Array(tree.session_reusable_tools.iter().map(|tool| {
         json!({"branch_id": tool.branch_id, "action_id": tool.action_id,
-            "tool_name": tool.tool_name, "arguments": tool.arguments,
+            "tool_name": tool.tool_name, "arguments": tool.arguments, "started_at_ms": tool.started_at_ms,
             "status": if tool.is_error { ActionStatus::Failed } else { ActionStatus::Succeeded },
             "exit_code": tool.exit_code, "is_error": tool.is_error,
             "output_text": tool.output_text,
@@ -2502,7 +2525,7 @@ fn match_facts(
         "model": selected_model,
         "result": selected_result,
         "evidence": selected_evidence.map(compact_evidence),
-        "usage": usage,
+        "usage": fact.and_then(|item| item.usage.as_ref()),
         "tool_calls": selected_tool_calls,
         "pairing": {"operation_id": operation_id, "action_id": selected_action_id, "branch_id": branch_id},
     })
@@ -2934,6 +2957,44 @@ mod partial_acceptance_tests {
 mod policy_span_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn match_only_projects_outputs_from_siblings_in_the_same_predict_batch() {
+        let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/policy/coding/policy.yaml")).unwrap();
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("root", "").unwrap();
+        let chance = tree.admit_chance("root", "inference", "model", None, json!({}), None, Some(1)).unwrap();
+        let other = tree.admit_chance("root", "inference", "model", None, json!({}), None, Some(2)).unwrap();
+        let add = |tree: &mut SpeculativeTree, chance, text: &str| {
+            let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate(chance, None,
+                &json!({"payload":{"content":text, "truncated":true}, "provenance":{"label":"mock"}})).unwrap()
+            else { unreachable!() };
+            branch_id
+        };
+        let candidate = add(&mut tree, &chance, "self");
+        let sibling = add(&mut tree, &chance, "sibling");
+        let outsider = add(&mut tree, &other, "outsider");
+        let lookup = |tree: &SpeculativeTree| {
+            let proposal = tree.branch_proposal(&candidate).unwrap();
+            let mut prepared = SpeculationCoordinator::prepare_match(&policy, tree, &candidate, proposal,
+                "inference", &Value::Null, &Value::Null, 3).unwrap();
+            let mut output = Value::Null;
+            prepared.probe(|_| None, &[], |ctx| output = ctx["candidate"]["sibling_outputs"].clone());
+            output
+        };
+        let outputs = lookup(&tree);
+        assert_eq!(outputs.as_array().unwrap().len(), 1);
+        assert_eq!(outputs[0]["branch_id"], sibling);
+        assert_eq!(outputs[0]["output_text"], "sibling");
+        assert_eq!(outputs[0]["provenance"]["label"], "mock");
+        assert_eq!(outputs[0]["source_truncated"], true);
+        assert_eq!(outputs[0]["preview_truncated"], false);
+        // A candidate moved into this Chance has a different batch of origin.
+        tree.branches.get_mut(&outsider).unwrap().chance_id = Some(chance.clone());
+        tree.chance_mut(&chance).unwrap().branch_ids.push(outsider);
+        assert_eq!(lookup(&tree), outputs);
+    }
 
     #[test]
     fn policy_span_result_formats_cohort_dispose_dictionary() {

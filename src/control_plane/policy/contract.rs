@@ -274,7 +274,7 @@ pub(crate) fn validate_decision_result(
             let parsed: AdmitOutput = serde_json::from_value(result.clone()).map_err(|_| invalid_err())?;
             if let AdmitOutput::Structured(s) = parsed {
                 if s.recheck_after_ms.is_some() {
-                    require(!s.admit && s.fork_trigger.is_none(), "invalid or currently unsupported admit.check result")?;
+                    require(s.fork_trigger.is_none(), "invalid or currently unsupported admit.check result")?;
                 }
                 if let Some(trigger) = &s.fork_trigger {
                     require(

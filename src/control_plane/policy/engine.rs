@@ -21,9 +21,11 @@ type CompleteModel<'a> = dyn FnMut(&Value, Instant) -> io::Result<Value> + 'a;
 /// The caller supplies the grant and a completion callback that honors the deadline and cancellation.
 pub struct ModelCapability<'a> {
     pub models: &'a [String],
+    pub embed_models: &'a [String],
     pub requests: usize,
     pub max_prompt_bytes: Option<usize>,
     pub complete: &'a mut CompleteModel<'a>,
+    pub embed: Option<&'a mut CompleteModel<'a>>,
     pub cancelled: Option<&'a AtomicBool>,
     pub timeout: Option<Duration>,
 }
@@ -107,16 +109,15 @@ impl PolicyEngine {
         let deadline = Instant::now() + capability.as_ref().and_then(|grant| grant.timeout).unwrap_or(self.timeout);
         let cancelled = capability.as_ref().and_then(|grant| grant.cancelled);
         let route = decision.route(rule_name);
-        let request = json!({"decision": route, "data": data, "_run_id": data["task"]["task_id"].as_str(), "capabilities": capability.is_some() || record_dir.is_some()});
+        let request = json!({"decision": route, "data": data, "capabilities": capability.is_some() || record_dir.is_some()});
         let mut result = self.worker(policy)?.evaluate(
             request,
             deadline,
             &mut |operation, request| {
                 match operation {
                     "record_read" | "record_write" | "record_delete" | "record_list" =>
-                        return super::record::access(record_dir, operation, request),
-                    "model_embed" => return Err(invalid("model_embed is not supported by this policy host")),
-                    "model_complete" => {},
+                        return super::record::access(record_dir, policy.run_id.as_deref(), operation, request),
+                    "model_embed" | "model_complete" => {},
                     _ => return Err(invalid("unknown Policy capability")),
                 }
                 let grant = capability.as_mut().ok_or_else(|| invalid("Policy capability denied"))?;
@@ -139,14 +140,21 @@ impl PolicyEngine {
                 if prompt.len() > grant.max_prompt_bytes.unwrap_or(128 * 1024) {
                     return Err(invalid("Policy prompt exceeds configured limit"));
                 }
-                if tokens == 0 || tokens > 1024 {
+                let embedding = operation == "model_embed";
+                if !embedding && (tokens == 0 || tokens > 1024) {
                     return Err(invalid("Policy max_tokens must be between 1 and 1024"));
                 }
-                if !grant.models.contains(&format!("{provider}/{model}")) {
+                let models = if embedding { grant.embed_models } else { grant.models };
+                if !models.contains(&format!("{provider}/{model}")) {
                     return Err(invalid("Policy model is not granted"));
                 }
+                let callback = if embedding {
+                    grant.embed.as_deref_mut().ok_or_else(|| invalid("model_embed is not supported by this policy host"))?
+                } else {
+                    &mut *grant.complete
+                };
                 grant.requests -= 1;
-                (grant.complete)(request, deadline)
+                callback(request, deadline)
             },
             cancelled,
         )?;
@@ -318,6 +326,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedding_uses_a_separate_allowlist_and_the_shared_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.yaml");
+        std::fs::write(dir.path().join("decisions.py"), r#"
+def on_task_end(speculations, capabilities):
+    request = speculations[0]
+    for _ in range(request['calls']):
+        assert capabilities.model_embed(request) == {'embedding': [1, 2]}
+"#).unwrap();
+        std::fs::write(&path, r#"version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 0}
+rebalance: false
+rules: []
+on_task_end: on_task_end
+policy_model_grant:
+  decisions: [on_task_end]
+  models: [mock/complete]
+  embed_models: [mock/embed]
+  max_requests: 1
+  timeout_ms: 5000
+  max_prompt_bytes: 1024
+"#).unwrap();
+        let engine = PolicyEngine::new("/usr/bin/python3".into(), Duration::from_secs(20)).unwrap();
+        let policy = engine.compile(&path).unwrap();
+        let grant = policy.policy_model_grant().unwrap();
+        for (model, chars, calls, supported, expected_calls, error) in [
+            ("embed", 512, 1, true, 1, None),
+            ("embed", 512, 2, true, 1, Some("request budget exhausted")),
+            ("complete", 512, 1, true, 0, Some("model is not granted")),
+            ("embed", 513, 1, true, 0, Some("prompt exceeds configured limit")),
+            ("embed", 512, 1, false, 0, Some("model_embed is not supported")),
+        ] {
+            let mut count = 0;
+            let mut embed = |request: &Value, deadline| {
+                assert_eq!(request["model"], "embed");
+                assert!(deadline > Instant::now());
+                count += 1;
+                Ok(json!({"embedding":[1, 2]}))
+            };
+            let result = engine.evaluate(&policy, Decision::OnTaskEnd, None, &json!({
+                "task": {}, "authority_actions": [], "meta": {},
+                "speculations": [{"provider":"mock", "model":model, "prompt":"é".repeat(chars), "calls":calls}],
+            }), Some(ModelCapability {
+                models: &grant.models, embed_models: &grant.embed_models, requests: grant.max_requests,
+                max_prompt_bytes: grant.max_prompt_bytes, timeout: None, cancelled: None,
+                complete: &mut |_, _| panic!("embedding must not call completion"),
+                embed: if supported { Some(&mut embed) } else { None },
+            }));
+            assert_eq!(count, expected_calls);
+            if let Some(error) = error {
+                assert!(result.unwrap_err().to_string().contains(error));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn model_grant_limits_prompt_bytes_before_calling_provider() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.yaml");
@@ -351,7 +419,7 @@ policy_model_grant:
                     "task": {}, "authority_actions": [], "meta": {},
                     "speculations": [{"chars": chars, "prediction": {"value": 1}, "proposals": [{"payload": {"value": 1}}]}],
                 }), Some(ModelCapability {
-                    models: &grant.models, requests: grant.max_requests,
+                    models: &grant.models, embed_models: &grant.embed_models, embed: None, requests: grant.max_requests,
                     max_prompt_bytes: grant.max_prompt_bytes, timeout: None, cancelled: None,
                     complete: &mut |_, _| { called = true; Ok(json!({"text": "ok"})) },
                 }));

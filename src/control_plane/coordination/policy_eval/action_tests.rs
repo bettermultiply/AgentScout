@@ -246,7 +246,7 @@ fn effective_action_boundaries_reproject_raw_history_paths_and_policy_state() {
         .unwrap();
     let mut process = |tree: &mut SpeculativeTree, req: BeforeActionRequest, recheck: bool| {
         let operation = if recheck {
-            ControlOperation::EvaluateMidInferenceAdmit(req)
+            ControlOperation::EvaluateMidInferenceAdmit(req, 1, false)
         } else {
             ControlOperation::EvaluateBeforeAction(req)
         };

@@ -11,7 +11,7 @@ use crate::protocol::contract::RuntimeCapabilities;
 
 use super::controller::{
     active_tools, branch_history, candidate_results, candidate_summary, content_with_truncated,
-    dispose_authority_history, recent_completed_actions, summary,
+    dispose_authority_history, recent_completed_actions, session_tool_facts, summary,
 };
 
 pub(super) struct ContextScope<'a> {
@@ -41,6 +41,17 @@ impl ContextBuilder {
             .policy
             .active_context_fields(scope.decision, scope.rule_name);
         let mut ctx = Map::new();
+        let in_flight = || {
+            let branch = scope.tree.branches.get(scope.branch_id?)?;
+            if scope.decision == Decision::Rebalance {
+                return branch.active_actions.iter()
+                    .filter(|(_, action)| action.action_kind == ActionKind::ModelInference)
+                    .max_by_key(|(id, action)| (action.started_at_ms, *id))
+                    .map(|(id, action)| (id.as_str(), action));
+            }
+            let id = scope.operation_id?;
+            branch.active_actions.get(id).map(|action| (id, action))
+        };
         for field in fields {
             match field {
                 ContextField::UserTask => {
@@ -244,18 +255,17 @@ impl ContextBuilder {
                         scope.tree.inference_load_json(now_ms),
                     );
                 }
+                ContextField::SessionReusableTools => {
+                    ctx.insert(field.as_str().into(), session_tool_facts(scope.tree));
+                }
                 ContextField::InFlightInference => {
-                    let value = scope
-                        .branch_id
-                        .and_then(|id| scope.tree.branches.get(id))
-                        .and_then(|branch| scope.operation_id.and_then(|op| branch.active_actions.get(op)))
-                        .map(|action| {
+                    let value = in_flight().map(|(action_id, action)| {
                             let elapsed_ms = action
                                 .started_at_ms
                                 .map_or(0, |start| now_ms.saturating_sub(start));
                             let progress = action.progress.as_ref();
                             json!({
-                                "action_id": scope.operation_id.unwrap_or_default(),
+                                "action_id": action_id,
                                 "elapsed_ms": elapsed_ms,
                                 "output_chars": progress.map_or(0, |p| p.output_chars),
                                 "output_tokens": progress.and_then(|p| p.output_tokens),
@@ -278,11 +288,8 @@ impl ContextBuilder {
                     }
                 }
                 ContextField::InFlightContent => {
-                    let value = scope
-                        .branch_id
-                        .and_then(|id| scope.tree.branches.get(id))
-                        .and_then(|branch| scope.operation_id.and_then(|op| branch.active_actions.get(op)))
-                        .map(|action| in_flight_content(action.progress.as_ref()))
+                    let value = in_flight()
+                        .map(|(_, action)| in_flight_content(action.progress.as_ref()))
                         .unwrap_or(Value::Null);
                     ctx.insert(field.as_str().into(), value);
                 }
@@ -320,6 +327,66 @@ fn in_flight_content(progress: Option<&crate::control_plane::speculative_tree::I
 mod tests {
     use super::*;
     use crate::control_plane::{MAX_OUTPUT_PREVIEW_BYTES, speculative_tree::InFlightProgress};
+
+    #[test]
+    fn predict_reads_session_tools_and_rebalance_reads_authority_stream() {
+        use crate::control_plane::{gateway::agent::protocol::AgentMessage, policy::PolicyEngine,
+            speculative_tree::SessionReusableTool};
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = dir.path().join("policy.yaml");
+        std::fs::write(dir.path().join("decisions.py"), "def rebalance(): return []\ndef predict(): return []\n").unwrap();
+        std::fs::write(&yaml, r#"version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 1}
+rebalance:
+  function: rebalance
+  inputs: [context.in_flight_inference, context.in_flight_content]
+rules:
+  - name: test
+    admit:
+      include: [{kind: model_inference}]
+    predict:
+      function: predict
+      inputs: [context.session_reusable_tools]
+    extent: {max_steps: 1}
+    effect: allow
+    match: {exact: tool_calls}
+    dispose: promote_or_discard
+"#).unwrap();
+        let policy = PolicyEngine::offline().compile(&yaml).unwrap();
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("root", "").unwrap();
+        tree.session_reusable_tools.push_back(SessionReusableTool {
+            branch_id: "retired".into(), action_id: "read".into(), tool_name: "read".into(),
+            started_at_ms: Some(17), arguments: json!({"path":"file"}), exit_code: None,
+            is_error: false, output_text: "cached".into(), source_truncated: false,
+            preview_truncated: false, truncated: false, action_reads: Value::Null,
+            read_paths: Default::default(), read_dirs: Default::default(), reads_incomplete: false,
+        });
+        let run = tree.execution_id().to_owned();
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: run.clone(), branch_id: "root".into(), action_id: "model".into(),
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+            parent_action_id: None, checkpoint: None, timestamp_ms: 20,
+        }).unwrap();
+        tree.handle_message(serde_json::from_value(json!({"message":"action_progress", "task_id":run,
+            "branch_id":"root", "action_id":"model", "action_kind":"model_inference", "output_chars":7,
+            "approx_tokens":2, "text":"partial", "timestamp_ms":30})).unwrap()).unwrap();
+        let project = |decision, rule_name| ContextBuilder::build_at(&ContextScope {
+            tree: &tree, policy: &policy, decision, rule_name, branch_id: Some("root"),
+            chance_id: None, parent_branch_id: None, operation_id: None, request: None,
+            runtime_capabilities: None, authority_outcome: None, candidate_id: None,
+        }, 50);
+        let rebalance = project(Decision::Rebalance, None);
+        assert_eq!(rebalance["in_flight_inference"]["action_id"], "model");
+        assert_eq!(rebalance["in_flight_inference"]["elapsed_ms"], 30);
+        assert_eq!(rebalance["in_flight_content"]["text"], "partial");
+        assert!(!rebalance.contains_key("session_reusable_tools"));
+        let predict = project(Decision::Predict, Some("test"));
+        assert_eq!(predict["session_reusable_tools"][0]["started_at_ms"], 17);
+        assert_eq!(predict["session_reusable_tools"][0]["output_text"], "cached");
+    }
 
     #[test]
     fn in_flight_content_keeps_source_and_preview_truncation_independent() {

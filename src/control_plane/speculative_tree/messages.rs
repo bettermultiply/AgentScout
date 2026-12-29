@@ -252,6 +252,13 @@ impl SpeculativeTree {
         let (role, discarded) = {
             let branch = self.branch_mut(branch_id)?;
             branch.usage_totals.add_assign(&delta);
+            let usage_totals = usage.as_object().filter(|fields| !fields.is_empty()).map(|_| delta.clone());
+            if let Some(fact) = action_id.as_ref().and_then(|id| branch.action_facts.get_mut(id))
+                && let Some(reported) = &usage_totals
+                && fact.usage.as_ref().is_none_or(|current| reported.output_tokens >= current.output_tokens)
+            {
+                fact.usage = Some(reported.clone());
+            }
             branch.model_usage.push(ModelUsageFact {
                 action_id,
                 model,
@@ -259,6 +266,7 @@ impl SpeculativeTree {
                 finished_at_ms,
                 duration_ms,
                 tokens_used,
+                usage: usage_totals,
                 cost: usage["cost"]["total"].as_f64().filter(|c| c.is_finite()),
             });
             (branch.role, branch.status.is_discarded())
@@ -485,7 +493,24 @@ impl SpeculativeTree {
                 }
             }
         }
+        let usage = (action_kind == ActionKind::ModelInference).then(|| {
+            let reported = result["usage"].as_object().filter(|fields| !fields.is_empty())
+                .map(|_| UsageTotals::from_raw(&result["usage"]))
+                .or_else(|| branch.model_usage.iter().rev().find(|usage| usage.action_id.as_deref() == Some(&action_id))?.usage.clone());
+            let partial_output = branch.active_actions.get(&action_id)
+                .and_then(|action| action.progress.as_ref()?.output_tokens);
+            match (reported, partial_output) {
+                (Some(mut usage), Some(output)) if status == ActionStatus::Cancelled && usage.output_tokens == 0 => {
+                    usage.output_tokens = output;
+                    usage.total_tokens = usage.total_tokens.saturating_add(output);
+                    Some(usage)
+                }
+                (None, Some(output)) => Some(UsageTotals::from_raw(&serde_json::json!({"output":output}))),
+                (reported, _) => reported,
+            }
+        }).flatten();
         let fact = ActionFinishedFact {
+            usage,
             action_id: action_id.clone(), action_kind, status, timestamp_ms, started_at_ms,
             result: Some(result.clone()), evidence: evidence.clone(), tool_calls,
         };
@@ -777,7 +802,17 @@ impl SpeculativeTree {
                 progress.source_truncated |= end < content.len();
                 content.truncate(end);
             }
+            if action.progress.as_ref() == Some(&progress) {
+                return Ok(vec![]);
+            }
             action.progress = Some(progress);
+            if action_kind == ActionKind::ModelInference
+                && self.authority_branch_id.as_deref() == Some(branch_id)
+                && !self.rebalance_disabled
+                && self.branches.values().any(BranchRecord::is_rebalanceable_active)
+            {
+                self.rebalance_epoch = None;
+            }
         }
         Ok(vec![])
     }
@@ -1558,6 +1593,38 @@ mod delivery_tests {
     }
 
     #[test]
+    fn new_authority_stream_progress_wakes_rebalance_and_preserves_partial_usage() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        let candidate = candidate(&mut tree, "prior");
+        let branch = tree.branch_mut(&candidate).unwrap();
+        branch.status = BranchStatus::Running;
+        branch.execution_state.agent = AgentExecutionState::Running;
+        let run = tree.execution_id().to_owned();
+        tree.handle_action_started(&run, "authority", "model".into(), ActionKind::ModelInference,
+            "model".into(), None, json!({}), 1).unwrap();
+        let progress = InFlightProgress { text: Some("partial answer".into()), output_tokens: Some(3), ..Default::default() };
+        for (disabled, expected) in [(true, Some(4)), (false, Some(4))] {
+            tree.rebalance_disabled = disabled;
+            tree.rebalance_epoch = Some(4);
+            tree.handle_action_progress(&run, "authority", "model", ActionKind::ModelInference, progress.clone()).unwrap();
+            assert_eq!(tree.rebalance_epoch, expected);
+        }
+        tree.handle_action_progress(&run, "authority", "model", ActionKind::ModelInference,
+            InFlightProgress { output_chars: 14, ..progress }).unwrap();
+        assert_eq!(tree.rebalance_epoch, None);
+        let actions = tree.progress(&crate::protocol::contract::RuntimeCapabilities::default()).unwrap();
+        assert!(actions.operations.iter().any(|(_, op)| matches!(op, ControlOperation::Rebalance)));
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: run, branch_id: "authority".into(), action_id: "model".into(),
+            action_kind: ActionKind::ModelInference, status: ActionStatus::Cancelled,
+            result: json!({}), evidence: None, timestamp_ms: 12,
+        }).unwrap();
+        let usage = tree.branches["authority"].action_facts["model"].usage.as_ref().unwrap();
+        assert_eq!(usage.output_tokens, 3);
+    }
+
+    #[test]
     fn authority_delivery_receipt_deserializes() {
         let operation: CommandOperation = serde_json::from_str("\"deliver_results\"").unwrap();
         assert_eq!(serde_json::to_string(&operation).unwrap(), "\"deliver_results\"");
@@ -1573,6 +1640,7 @@ mod delivery_tests {
         candidate_state.yielded = true;
         candidate_state.execution_state.agent = AgentExecutionState::Running;
         tree.branch_mut("authority").unwrap().action_facts.insert("inference".into(), ActionFinishedFact {
+            usage: None,
             action_id: "inference".into(), action_kind: ActionKind::ModelInference,
             status: ActionStatus::Succeeded, timestamp_ms: 150, started_at_ms: None,
             result: Some(json!({"content":[{"type":"text", "text":"Not a tool result"}]})),
@@ -1584,6 +1652,7 @@ mod delivery_tests {
             ("bash-1", "bash", json!({"command":"git status --short"}), ActionStatus::Failed),
         ] {
             tree.branch_mut("authority").unwrap().action_facts.insert(id.into(), ActionFinishedFact {
+                usage: None,
                 action_id: id.into(), action_kind: ActionKind::ToolExecution,
                 status, timestamp_ms: 200, started_at_ms: None,
                 result: Some(json!({"tool_name":tool,"arguments":arguments,"content":"complete result"})),
@@ -1831,6 +1900,7 @@ mod delivery_tests {
             record.yielded = true;
             for &id in actions {
                 record.action_facts.insert(id.into(), ActionFinishedFact {
+                    usage: None,
                     action_id: id.into(), action_kind: ActionKind::ToolExecution,
                     status: ActionStatus::Succeeded, timestamp_ms: 1, started_at_ms: None,
                     result: Some(json!({"tool_name":"bash"})), evidence: None, tool_calls: None,
@@ -1930,6 +2000,7 @@ mod delivery_tests {
         branch.yielded = true;
         assert!(tree.pending_candidates().contains(&other));
         tree.session_reusable_tools.push_back(SessionReusableTool {
+            started_at_ms: None,
             branch_id: donor.clone(), action_id: "a".into(), tool_name: "bash".into(),
             arguments: json!({"command":"pytest"}), exit_code: Some(0), is_error: false,
             output_text: "ok".into(), source_truncated: false, preview_truncated: false, truncated: false,
@@ -2044,6 +2115,7 @@ mod delivery_tests {
             let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
             tree.create_authority("authority", "").unwrap();
             tree.session_reusable_tools.push_back(SessionReusableTool {
+                started_at_ms: None,
                 branch_id: "old".into(), action_id: "test".into(), tool_name: "bash".into(),
                 arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: String::new(),
                 source_truncated: false, preview_truncated: false, truncated: false, action_reads: Value::Null, read_paths: BTreeSet::from(["/work/a".into()]),
@@ -2052,6 +2124,7 @@ mod delivery_tests {
             let mut evidence = json!({"action_writes":{"paths":["/work/a"],"truncated":true}});
             if let Some(flag) = flag { evidence["workspace_unchanged"] = flag; }
             tree.branch_mut("authority").unwrap().action_facts.insert("stash".into(), ActionFinishedFact {
+                usage: None,
                 action_id: "stash".into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
                 timestamp_ms: 20, started_at_ms: None, result: None, tool_calls: None, evidence: Some(evidence),
             });
@@ -2064,6 +2137,7 @@ mod delivery_tests {
     fn session_cache_evicts_intersecting_writes_but_keeps_disjoint_writes() {
         let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
         tree.session_reusable_tools.push_back(SessionReusableTool {
+            started_at_ms: None,
             branch_id: "old".into(), action_id: "a".into(), tool_name: "bash".into(),
             arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: "".into(),
             source_truncated: false, preview_truncated: false, truncated: false, action_reads: json!({}),
@@ -2083,6 +2157,7 @@ mod delivery_tests {
             (overlap, "/work/a", vec![]),
         ] {
             tree.branch_mut(&donor).unwrap().action_facts.insert(path.into(), ActionFinishedFact {
+                usage: None,
                 action_id: path.into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
                 timestamp_ms: 20, started_at_ms: None, result: None, tool_calls: None,
                 evidence: Some(json!({"action_writes":{"paths":[path],"truncated":false}})),

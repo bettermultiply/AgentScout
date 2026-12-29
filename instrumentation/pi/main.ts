@@ -768,6 +768,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
                 action_kind: 'model_inference',
                 output_chars: outputChars,
                 approx_tokens: Math.ceil(outputChars / 4),
+                output_tokens: event.partial?.usage?.output || undefined,
                 phase,
                 tool_names: [...toolNames],
                 thinking: content.thinking || undefined,
@@ -976,7 +977,7 @@ function install(session,branch) {
                         || (branch === authority && tool_calls.some(call => retainedToolResults.hasTool(call.name))));
                     if (arbitration_waiting) gate.block(branch, 'result_arbitration', action.action_id);
                     const evidence = {tool_calls, arbitration_waiting, ...(action.reusedModelOutput ? {reused_model_output: true} : {})};
-                    void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status,result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence,timestamp_ms:Date.now()});
+                    void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status,result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`,usage:event.message.usage},evidence,timestamp_ms:Date.now()});
                 }
                 const started_at_ms=Number.isFinite(event.message.timestamp)?event.message.timestamp:(action?.started_at_ms??Date.now());
                 const duration_ms=Number.isFinite(event.message.durationMs)?event.message.durationMs:Math.max(0,Date.now()-started_at_ms);

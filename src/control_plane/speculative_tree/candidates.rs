@@ -121,6 +121,7 @@ impl SpeculativeTree {
             transcript_index,
         };
         branch.proposal_id = Some(proposal_id.clone());
+        branch.predict_chance_id = Some(chance_id.to_owned());
         branch.assumption_set = parent_assumptions;
         branch.assumption_set.push(Assumption {
             chance_id: chance_id.to_string(),
@@ -287,6 +288,18 @@ impl SpeculativeTree {
                 .deferred_validation
                 .as_ref()
                 .is_some_and(|saved| self.validation_deferred(candidate, saved))
+    }
+
+    pub(crate) fn sibling_outputs<'a>(&'a self, candidate: &'a BranchRecord) -> impl Iterator<Item = &'a BranchRecord> {
+        let chance = candidate.chance_id.as_ref()
+            .filter(|id| candidate.predict_chance_id.as_ref() == Some(*id))
+            .and_then(|id| self.chances.get(id));
+        chance.into_iter().flat_map(|chance| &chance.branch_ids)
+            .filter_map(|id| self.branches.get(id))
+            .filter(|branch| branch.branch_id != candidate.branch_id
+                && branch.role == BranchRole::Candidate
+                && branch.chance_id == candidate.chance_id
+                && branch.predict_chance_id == candidate.predict_chance_id)
     }
 
     pub(crate) fn candidate_model_fact(&self, candidate: &str) -> Option<&ActionFinishedFact> {
@@ -578,6 +591,7 @@ impl SpeculativeTree {
             .any(|fields| fields["truncated"].as_bool() == Some(true));
         let truncated = source_truncated || preview_truncated;
         let entry = SessionReusableTool {
+            started_at_ms: fact.started_at_ms,
             branch_id: branch_id.to_owned(), action_id: action_id.to_owned(),
             tool_name: result["tool_name"].as_str().unwrap_or_default().to_owned(),
             arguments: result["arguments"].clone(),
