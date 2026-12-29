@@ -599,7 +599,7 @@ def guest_export(folder):
 
 
 def collect_live(host, session, target, label, local):
-    # Both tar endpoints are on the server/guest; the client only receives lightweight files.
+    # Keep the full recording in the server corpus and return the two audit ledgers locally.
     area = BASE/'corpus'
     tmp = BASE/'tmp'/label
     exporter = script(host.guest(session, name=label), f'''cd {target}
@@ -621,17 +621,25 @@ if [[ -f {tmp}/run.tar ]]; then
 fi''')
     names = ('metrics.json', 'acceptance_exit', 'adapter.log', *LIFECYCLE_MARKERS,
              'control.log', 'acceptance.log', 'agent.log', 'ascout.log')
+    archive_paths = {name: name for name in names}
+    archive_paths.update({
+        'run/events.jsonl': 'events.jsonl',
+        'run/policy_evidence/records.jsonl': 'policy_evidence/records.jsonl',
+    })
     archive = host.run(f'''cd {tmp}
 files=()
-for name in {" ".join(names)}; do
+for name in {" ".join(archive_paths)}; do
     if [[ -f $name && ! -L $name ]]; then files+=("$name"); fi
 done
 tar -cf - --files-from /dev/null "${{files[@]}}"''', output=True).stdout
     with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as stream:
         for item in stream:
-            if item.name not in names or not item.isfile():
+            if item.name not in archive_paths or not item.isfile():
                 raise ValueError(f'unexpected result archive entry: {item.name}')
-            (local/item.name).write_bytes(stream.extractfile(item).read())
+            dest = local/archive_paths[item.name]
+            dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            with stream.extractfile(item) as source, dest.open('wb') as output:
+                shutil.copyfileobj(source, output)
     metrics = corpus.load(local/'metrics.json')
     if not metrics or not metrics.get('run_id'):
         return {'diagnostics': str(tmp)}

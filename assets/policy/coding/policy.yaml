@@ -68,9 +68,10 @@ rules:
         thinking: "low"
         provenance: {label: model_explore}
         candidate_guidance: >-
-          Explore the relevant source and tests. Once the cause is clear, apply a minimal fix
-          in this isolated workspace and run targeted verification. Stop after verification
-          without a prose summary.
+          Explore the relevant source and tests. Before editing, check whether the same bug or pattern
+          occurs in sibling files or callers, and fix and verify affected sites together.
+          Once the cause is clear, apply a minimal fix in this isolated workspace and run targeted
+          verification. Stop after verification without a prose summary.
     extent:
       function: model_explore_extent
       max_steps: 22
@@ -119,6 +120,11 @@ rules:
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         predictor_model: deepseek/deepseek-flash
+        on_pass:
+          guidance: >-
+            The previous verification command exited 0 with all tests passing; its verbose output
+            was omitted for brevity. Do not rerun the same verification command or redirect its
+            output to a file just to inspect counts or logs. Continue directly to the next step.
         on_failure:
           model: deepseek/deepseek-flash
           thinking: "low"

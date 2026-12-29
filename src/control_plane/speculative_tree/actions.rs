@@ -679,17 +679,23 @@ impl SpeculativeTree {
     /// action) is immediately scheduled for synchronous discard.
     pub fn on_fork_point_reached(
         &mut self,
-        branch_id: &str,
-        action_id: &str,
+        environment_id: &str,
+        identity: &crate::protocol::contract::ExecutionIdentity,
         forked_env_id: String,
     ) -> io::Result<ControlActions> {
         let mut actions = ControlActions::default();
-        let Some(lease) = self.pending_deferred_forks.remove(&(branch_id.to_owned(), action_id.to_owned())) else {
+        // The runtime identity predates any promotion onto this environment.
+        let branch = self.branch_id_for_environment(environment_id).map(str::to_owned);
+        let action_id = identity.action_id.as_str();
+        let Some((branch_id, lease)) = branch.and_then(|branch_id| {
+            let key = (branch_id, action_id.to_owned());
+            self.pending_deferred_forks.remove(&key).map(|lease| (key.0, lease))
+        }) else {
             self.schedule(ControlOperation::DiscardDeferredFork(forked_env_id), &mut actions);
             return Ok(actions);
         };
         let branch_eligible = !self.is_stopping()
-            && self.branches.get(branch_id).is_some_and(|branch| {
+            && self.branches.get(&branch_id).is_some_and(|branch| {
                 !branch.status.is_discarded()
                     && !branch.yielded
                     && branch.status != BranchStatus::Promoting
@@ -703,7 +709,7 @@ impl SpeculativeTree {
             return Ok(actions);
         }
         let chance_id = self.admit_chance(
-            branch_id,
+            &branch_id,
             action_id,
             &lease.name,
             Some(lease.rule_name),
@@ -2996,6 +3002,74 @@ mod cohort_tests {
             result: json!({"content":"actual"}), evidence: None, timestamp_ms: 2,
         }).unwrap();
         assert!(tree.chances.values().all(|chance| chance.authority == AuthorityState::Arrived));
+    }
+
+    #[test]
+    fn deferred_fork_follows_environment_after_promotion() {
+        use crate::protocol::contract::{ExecutionAccess, ExecutionIdentity, ForkTrigger};
+
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.bind_environment("authority", "authority-env".into()).unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        tree.continue_authority("prompt".into()).unwrap();
+        let chance = tree.admit_chance("authority", "model", "model", None, json!({}), None, Some(100)).unwrap();
+        let winner = tree.create_candidate(&chance, None, &json!({"kind":"model_output"})).unwrap().branch_id().to_owned();
+        tree.bind_environment(&winner, "candidate-env".into()).unwrap();
+        let branch = tree.branch_mut(&winner).unwrap();
+        branch.status = BranchStatus::Finished;
+        branch.execution_state.agent = AgentExecutionState::Running;
+        branch.execution_state.turn_active = true;
+        tree.record_authority_outcome(&chance, json!({}), None).unwrap();
+
+        // Model-free receipt for a full promotion back onto the authority environment.
+        let mut actions = ControlActions::default();
+        tree.complete_acceptance(winner.clone(), AcceptanceRequest {
+            kind: AcceptanceKind::Full,
+            previous_status: BranchStatus::Finished,
+            keep_candidate: false,
+            record: ValidationRecord {
+                validation_id: 1, branch_id: winner.clone(), hypothesis: None,
+                verdict: "compatible".into(), policy_error: None, accepted: true, notification: None,
+            },
+            yield_options: YieldOptions::default(),
+        }, Ok(ControlResult::Acceptance(Some(Acceptance::Full), Some(ExecutionAccess {
+            transport: "test".into(), address: "test".into(), environment_id: "authority-env".into(),
+        }), None)), &mut actions).unwrap();
+        let AgentCommand::Promote { command_id, generation, .. } = actions.commands.pop().unwrap() else {
+            panic!("expected promotion command");
+        };
+        tree.handle_message(AgentMessage::CommandResult {
+            branch_id: winner.clone(), command_id, generation, operation_id: None,
+            operation: CommandOperation::Promote, status: CommandStatus::Applied, reason: None,
+        }).unwrap();
+        assert_eq!(tree.branch_id_for_environment("authority-env"), Some(winner.as_str()));
+
+        for action_id in ["bash-live", "bash-finished"] {
+            let request: BeforeActionRequest = serde_json::from_value(json!({
+                "task_id": tree.execution_id(), "branch_id": winner, "action_id": action_id,
+                "action_kind": ActionKind::ToolExecution, "name": "bash",
+                "arguments": {"command": "cd repo; pytest"}, "timestamp_ms": 200,
+            })).unwrap();
+            tree.schedule_before_action(request.clone(), &mut ControlActions::default()).unwrap();
+            tree.complete_before_action(request, Ok(ControlResult::BeforeAction(BeforeActionOutcome::AdmitDeferred {
+                rule_name: "bash_verification".into(), trigger: ForkTrigger { statement_offset: 9 },
+            })), &mut ControlActions::default()).unwrap();
+        }
+        tree.branch_mut(&winner).unwrap().active_actions.remove("bash-finished");
+
+        let identity = |branch_id: &str, action_id: &str| ExecutionIdentity {
+            branch_id: branch_id.into(), action_id: action_id.into(),
+        };
+        for (env, id) in [("unknown-env", identity(&winner, "bash-live")),
+                         ("authority-env", identity("authority", "bash-finished"))] {
+            let actions = tree.on_fork_point_reached(env, &id, "discard-env".into()).unwrap();
+            assert!(matches!(actions.operations.as_slice(), [(_, ControlOperation::DiscardDeferredFork(env))] if env == "discard-env"));
+        }
+        let actions = tree.on_fork_point_reached("authority-env", &identity("authority", "bash-live"), "child-env".into()).unwrap();
+        assert!(actions.operations.is_empty());
+        assert!(tree.chances.values().any(|chance| chance.parent_branch_id == winner
+            && chance.operation_id == "bash-live" && chance.deferred_fork_env_id.as_deref() == Some("child-env")));
     }
 
     #[test]

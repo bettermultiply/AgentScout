@@ -300,7 +300,7 @@ def predict(
         guidance = (
             'If verification is next, emit one bash call with no extra text. Run the targeted '
             'test file or test module covering the edited code directly, without piping or '
-            "redirecting, using the repository's own test runner (e.g. pytest -q -p no:cacheprovider "
+            "redirecting, using the repository's own test runner (e.g. pytest -v -p no:cacheprovider "
             'or python tests/runtests.py). Do not edit '
             'or run other commands. If verification is not next, stop without a tool call.'
         )

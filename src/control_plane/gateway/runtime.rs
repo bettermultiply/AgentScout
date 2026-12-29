@@ -443,11 +443,7 @@ impl ControlSession {
         let sent = self.send(&id, target, operation);
         let accepted = self.wait_result(
             &id,
-            Some(if sent.is_ok() {
-                self.result_timeout
-            } else {
-                Duration::ZERO
-            }),
+            if sent.is_ok() { None } else { Some(Duration::ZERO) },
         );
         resume_acceptance_target(self, target)?;
         // Resume is queued on the same target. Its receipt follows the original
@@ -567,9 +563,9 @@ mod tests {
         }
     }
 
-    fn completed_result() -> OperationResult {
+    fn completed_result_for(request_id: &str) -> OperationResult {
         OperationResult {
-            request_id: REQUEST_ID.into(),
+            request_id: request_id.into(),
             environment_id: ENVIRONMENT_ID.into(),
             execution_access: None,
             status: ResultStatus::Completed,
@@ -586,6 +582,10 @@ mod tests {
         }
     }
 
+    fn completed_result() -> OperationResult {
+        completed_result_for(REQUEST_ID)
+    }
+
     fn send_late_result(mut peer: UnixStream) -> UnixStream {
         thread::sleep(TEST_TIMEOUT * 3);
         transport::write_message(
@@ -594,6 +594,52 @@ mod tests {
         )
         .unwrap();
         peer
+    }
+
+    #[test]
+    fn acceptance_waits_for_result_before_resuming_target() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(WATCHDOG)).unwrap();
+        let mut session = ControlSession::start(Stream::Unix(stream)).unwrap();
+        session.result_timeout = TEST_TIMEOUT;
+        let session = Arc::new(session);
+        let caller = Arc::clone(&session);
+        let call = thread::spawn(move || {
+            caller.accept_suspended(
+                ENVIRONMENT_ID,
+                "source-1".into(),
+                true,
+                None,
+            )
+        });
+
+        let ControlMessage::Request(accept) = transport::read_message(&mut peer).unwrap().unwrap();
+        assert_eq!(accept.request_id, "req-1");
+        transport::write_message(&mut peer, &AdapterMessage::Received {
+            request_id: accept.request_id.clone(),
+        }).unwrap();
+        thread::sleep(TEST_TIMEOUT * 2);
+
+        // The acceptance result is late, but must be observed before resume is sent.
+        peer.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let early = transport::read_message::<_, ControlMessage>(&mut peer);
+        assert!(matches!(early, Err(ref error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)), "resume was sent before acceptance completed: {early:?}");
+        peer.set_read_timeout(Some(WATCHDOG)).unwrap();
+        transport::write_message(&mut peer, &AdapterMessage::Result(Box::new(
+            completed_result_for(&accept.request_id),
+        ))).unwrap();
+        let ControlMessage::Request(resume) = transport::read_message(&mut peer).unwrap().unwrap();
+        assert_eq!(resume.request_id, "req-2");
+        assert!(matches!(resume.operation, Operation::ResumeEnvironment));
+        transport::write_message(&mut peer, &AdapterMessage::Received {
+            request_id: resume.request_id.clone(),
+        }).unwrap();
+        transport::write_message(&mut peer, &AdapterMessage::Result(Box::new(
+            completed_result_for(&resume.request_id),
+        ))).unwrap();
+
+        let result = call.join().unwrap().unwrap();
+        assert_eq!(result.request_id, accept.request_id);
     }
 
     #[test]

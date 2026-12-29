@@ -11,6 +11,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 from ascout_policy import verification_matcher
+from ascout_policy.shell_split import split_pipeline_stages, top_level_statements
+from ascout_policy.verification import verification_outcome
 from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
 
 
@@ -20,6 +22,94 @@ OUTPUT = "============================== 1 passed in 0.01s =====================
 
 
 class CompoundReplayTests(unittest.TestCase):
+    def assert_replayed_status(self, command, plan):
+        self.assertIsNotNone(plan)
+        self.assertIn('<ascout-replay>', plan.command)
+        for code in (0, 1):
+            records = []
+            for _, statement in top_level_statements(plan.command):
+                stages = split_pipeline_stages(statement)
+                statuses = [0] * len(stages)
+                if '<ascout-replay>' in stages[0]:
+                    statuses[0] = code
+                records.append(dict(command=stages[0], pipeline_commands=stages,
+                                    pipestatus=statuses, exit_code=0))
+            for compound in (False, True):
+                with self.subTest(code=code, compound=compound):
+                    self.assertEqual(verification_outcome(command, dict(exit_code=0, subcommands=records),
+                                                          compound=compound), code)
+
+    def test_readonly_filter_tails_preserve_all_stages(self):
+        for command, donor in (
+            ('python -m pytest tests/test_x.py -q -k "expr"', CachedRun(
+                'python -m pytest tests/test_x.py -v',
+                'rootdir: /ws\ntests/test_x.py::test_expr PASSED [100%]\n1 passed in 0.01s\n', 0)),
+            ('python tests/runtests.py sample --verbosity 1', CachedRun(
+                'python tests/runtests.py sample --verbosity 2',
+                'test_one (sample.Case) ... ok\n' + '-' * 70 + '\nRan 1 test in 0.001s\n\nOK\n', 0)),
+            ('./bin/test sample', CachedRun('./bin/test sample', 'sample ok\n', 0)),
+        ):
+            with self.subTest(command=command):
+                suffix = ' 2>&1 | grep -v "^\\s*$" | sed -n 1,60p | sort | tail -30'
+                target = 'cd /ws && echo checking; ' + command + suffix
+                self.assertTrue(DEFAULT_REGISTRY.overlaps(donor.command, target, '/ws'))
+                plan = DEFAULT_REGISTRY.match(donor, target, '/ws')
+                self.assert_replayed_status(target, plan)
+                self.assertTrue(plan.command.endswith(suffix))
+                for unsafe in ('sed -i s/x/y/', 'tee output', 'tail -2 > /tmp/output'):
+                    target = 'cd /ws && ' + command + suffix + ' | ' + unsafe
+                    self.assertFalse(DEFAULT_REGISTRY.overlaps(donor.command, target, '/ws'))
+                    self.assertIsNone(DEFAULT_REGISTRY.match(donor, target, '/ws'))
+
+    def test_compound_readonly_prefix_and_unmodified_suffix(self):
+        donor = CachedRun('pytest tests/test_x.py -q', OUTPUT, 0)
+        runner = donor.command + ' 2>&1 | tail -3'
+        for prefix, suffix in (
+            ("ls tests/*.py | tr '\\n' ' '; echo; ", ''),
+            ('cd /ws && sed -n 236,262p tests/test_x.py; ', '; echo done'),
+            ('cd /ws && ', '; python -c "print(1)"'),
+        ):
+            with self.subTest(prefix=prefix, suffix=suffix):
+                command = prefix + runner + suffix
+                self.assertTrue(DEFAULT_REGISTRY.overlaps(donor.command, command, '/ws'))
+                plan = DEFAULT_REGISTRY.match(donor, command, '/ws')
+                self.assert_replayed_status(command, plan)
+                self.assertTrue(plan.command.startswith(prefix))
+                self.assertTrue(plan.command.endswith(suffix))
+        for prefix in ('sed -i s/x/y/ sample; ', 'cp a b; ', 'echo x > output; ', 'git checkout main; '):
+            command = prefix + runner
+            self.assertFalse(DEFAULT_REGISTRY.overlaps(donor.command, command, '/ws'))
+            self.assertIsNone(DEFAULT_REGISTRY.match(donor, command, '/ws'))
+
+    def test_conventional_test_runner_exact_copy_and_compound_pipe(self):
+        for runner in ('python bin/test sample', './bin/test sample', 'python -m unittest sample'):
+            with self.subTest(runner=runner):
+                donor = CachedRun(runner, 'sample ok\n', 0)
+                if runner.startswith('python -m '):
+                    runner += ' -v'
+                    donor = CachedRun(runner, 'test_one (sample.Case) ... ok\n' + '-' * 70
+                                      + '\nRan 1 test in 0.001s\n\nOK\n', 0)
+                exact = DEFAULT_REGISTRY.match(donor, runner, '/ws')
+                self.assertIsNotNone(exact)
+                self.assertTrue(exact.direct_copy)
+                command = 'echo checking; ' + runner + ' 2>&1 | tail -4; echo done'
+                self.assertTrue(DEFAULT_REGISTRY.overlaps(runner, command, '/ws'))
+                plain = 'echo checking; ' + runner + '; echo done'
+                self.assertIn('<ascout-replay>', DEFAULT_REGISTRY.match(donor, plain, '/ws').command)
+                self.assert_replayed_status(command, DEFAULT_REGISTRY.match(donor, command, '/ws'))
+
+    def test_configured_bin_test_reuses_reported_targets_from_superset(self):
+        spec = verification_matcher.RunnerSpec.from_dict(verification_matcher.runner_spec_template('bin/test').to_dict())
+        registry, _ = verification_matcher.registry_with_runner_specs((spec,), '/ws')
+        donor = CachedRun('python bin/test a b', 'a PASS\nb FAIL\n', 1)
+        command = 'echo checking; python bin/test a 2>&1 | grep PASS | tail -3; echo done'
+        self.assertTrue(registry.overlaps(donor.command, command, '/ws'))
+        plan = registry.match(donor, command, '/ws')
+        self.assertIsNotNone(plan)
+        self.assertFalse(plan.partial_reuse)
+        self.assertEqual(tuple(unit.nodeid for unit in plan.units), ('a',))
+        self.assertIsNone(DEFAULT_REGISTRY.match(donor, command, '/ws'))
+
     def test_pylint_matches_safe_python_flags_and_rejects_semantic_flags(self):
         with tempfile.TemporaryDirectory() as workspace:
             Path(workspace, 'sample.py').touch()
@@ -222,11 +312,13 @@ class CompoundReplayTests(unittest.TestCase):
         commands = (
             'cd /tmp/project\npython -m pytest tests/test_sample.py -q 2>&1 | tail -2',
             'python -m pytest tests/test_sample.py -q 2>&1 > /tmp/pt.log; echo "exit=$?" > /tmp/pt.status; cat /tmp/pt.status; tail -3 /tmp/pt.log',
-            'python -m pytest tests/test_sample.py -q 2>&1 | tail -1 > /tmp/broad.txt; cat /tmp/broad.txt',
         )
         for command in commands:
             with self.subTest(command=command):
                 self.assertIsNotNone(DEFAULT_REGISTRY.match(source, command, '/tmp/project'))
+
+        unsafe = 'python -m pytest tests/test_sample.py -q 2>&1 | tail -1 > /tmp/broad.txt; cat /tmp/broad.txt'
+        self.assertIsNone(DEFAULT_REGISTRY.match(source, unsafe, '/tmp/project'))
 
     def test_compound_workspace_redirect_remains_rejected(self):
         source = CachedRun(COMMAND, OUTPUT, 0)
