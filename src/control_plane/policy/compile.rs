@@ -665,6 +665,8 @@ pub struct PolicyModelGrant {
     pub models: Vec<String>,
     pub max_requests: usize,
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub max_prompt_bytes: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

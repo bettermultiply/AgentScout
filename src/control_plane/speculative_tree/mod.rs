@@ -189,6 +189,8 @@ pub(crate) struct SessionReusableTool {
     pub exit_code: Option<i64>,
     pub is_error: bool,
     pub output_text: String,
+    pub source_truncated: bool,
+    pub preview_truncated: bool,
     pub truncated: bool,
     pub action_reads: Value,
     #[serde(skip)]

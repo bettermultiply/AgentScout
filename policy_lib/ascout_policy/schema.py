@@ -202,6 +202,15 @@ def _extract_exit_code(raw: Mapping[str, Any]) -> int | None:
     return None
 
 
+def _truncation_flags(raw: Mapping[str, Any]) -> tuple[bool, bool, bool]:
+    nested = raw.get('result')
+    fields = nested if isinstance(nested, Mapping) else raw
+    legacy = bool(fields.get('truncated', raw.get('truncated', False)))
+    source = bool(fields.get('source_truncated', legacy))
+    preview = bool(fields.get('preview_truncated', False))
+    return source, preview, bool(fields.get('truncated', source or preview))
+
+
 @dataclass(frozen=True, slots=True)
 class ToolRecord:
     action_id: str
@@ -221,6 +230,9 @@ class ToolRecord:
     evidence: Any = None
     source_branch_id: str | None = None
     notification: str | None = None
+    source_truncated: bool = False
+    preview_truncated: bool = False
+    truncated: bool = False
 
     @classmethod
     def _from_raw(cls, raw: Any) -> ToolRecord:
@@ -230,6 +242,7 @@ class ToolRecord:
             return cls('', '', None, None, _EMPTY_MAP, None, '', None, 0, None)
         kind = str(raw.get('kind') or raw.get('action_kind') or raw.get('role') or '')
         tool_name = raw.get('tool_name') or raw.get('name')
+        source_truncated, preview_truncated, truncated = _truncation_flags(raw)
         return cls(
             action_id=str(raw.get('action_id') or ''),
             kind=kind,
@@ -248,6 +261,9 @@ class ToolRecord:
             evidence=raw.get('evidence'),
             source_branch_id=raw.get('source_branch_id'),
             notification=raw.get('notification'),
+            source_truncated=source_truncated,
+            preview_truncated=preview_truncated,
+            truncated=truncated,
         )
 
 
@@ -1277,6 +1293,8 @@ class InFlightContent:
     thinking: str
     text: str
     toolcall: str
+    source_truncated: bool
+    preview_truncated: bool
     truncated: bool
 
     @classmethod
@@ -1287,6 +1305,8 @@ class InFlightContent:
             thinking=str(raw.get('thinking') or ''),
             text=str(raw.get('text') or ''),
             toolcall=str(raw.get('toolcall') or ''),
+            source_truncated=bool(raw.get('source_truncated', raw.get('truncated', False))),
+            preview_truncated=bool(raw.get('preview_truncated', False)),
             truncated=bool(raw.get('truncated', False)),
         )
 

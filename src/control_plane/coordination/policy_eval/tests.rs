@@ -875,7 +875,7 @@ fn session_tool_match_validates_and_delivers_reuse_without_live_candidates() {
         exit_code: Some(0),
         is_error: false,
         output_text: "1 passed in 0.10s\n".into(),
-        truncated: false,
+        source_truncated: false, preview_truncated: false, truncated: false,
         action_reads: json!({"paths": [], "truncated": true}),
         read_paths: Default::default(),
         read_dirs: Default::default(),

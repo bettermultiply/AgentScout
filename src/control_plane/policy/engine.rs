@@ -134,8 +134,8 @@ impl PolicyEngine {
                 if std::time::Instant::now() >= deadline {
                     return Err(invalid("Policy deadline exceeded"));
                 }
-                if prompt.len() > 131072 {
-                    return Err(invalid("Policy prompt exceeds 128 KiB limit"));
+                if prompt.len() > grant.max_prompt_bytes.unwrap_or(128 * 1024) {
+                    return Err(invalid("Policy prompt exceeds configured limit"));
                 }
                 if tokens == 0 || tokens > 1024 {
                     return Err(invalid("Policy max_tokens must be between 1 and 1024"));

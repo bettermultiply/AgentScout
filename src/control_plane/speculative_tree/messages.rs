@@ -1928,7 +1928,7 @@ mod delivery_tests {
         tree.session_reusable_tools.push_back(SessionReusableTool {
             branch_id: donor.clone(), action_id: "a".into(), tool_name: "bash".into(),
             arguments: json!({"command":"pytest"}), exit_code: Some(0), is_error: false,
-            output_text: "ok".into(), truncated: false,
+            output_text: "ok".into(), source_truncated: false, preview_truncated: false, truncated: false,
             action_reads: json!({"paths":["/work/a"],"truncated":true}),
             read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(), reads_incomplete: true,
         });
@@ -2042,7 +2042,7 @@ mod delivery_tests {
             tree.session_reusable_tools.push_back(SessionReusableTool {
                 branch_id: "old".into(), action_id: "test".into(), tool_name: "bash".into(),
                 arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: String::new(),
-                truncated: false, action_reads: Value::Null, read_paths: BTreeSet::from(["/work/a".into()]),
+                source_truncated: false, preview_truncated: false, truncated: false, action_reads: Value::Null, read_paths: BTreeSet::from(["/work/a".into()]),
                 read_dirs: BTreeSet::new(), reads_incomplete: false,
             });
             let mut evidence = json!({"action_writes":{"paths":["/work/a"],"truncated":true}});
@@ -2062,7 +2062,7 @@ mod delivery_tests {
         tree.session_reusable_tools.push_back(SessionReusableTool {
             branch_id: "old".into(), action_id: "a".into(), tool_name: "bash".into(),
             arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: "".into(),
-            truncated: false, action_reads: json!({}),
+            source_truncated: false, preview_truncated: false, truncated: false, action_reads: json!({}),
             read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(), reads_incomplete: false,
         });
         tree.create_authority("authority", "").unwrap();

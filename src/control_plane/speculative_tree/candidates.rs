@@ -572,17 +572,18 @@ impl SpeculativeTree {
                 child = parent;
             }
         }
-        let (output_text, truncated) = crate::control_plane::extract_output_text_with_truncated(
+        let (output_text, preview_truncated) = crate::control_plane::extract_output_text_with_truncated(
             result.get("content").unwrap_or(&result["payload"]));
-        let truncated = truncated || [result, &result["details"], &result["payload"]].iter()
-            .any(|fields| fields["truncated"] == true);
+        let source_truncated = [result, &result["details"], &result["payload"]].iter()
+            .any(|fields| fields["truncated"].as_bool() == Some(true));
+        let truncated = source_truncated || preview_truncated;
         let entry = SessionReusableTool {
             branch_id: branch_id.to_owned(), action_id: action_id.to_owned(),
             tool_name: result["tool_name"].as_str().unwrap_or_default().to_owned(),
             arguments: result["arguments"].clone(),
             exit_code: crate::control_plane::action_exit_code(result),
             is_error: result["is_error"].as_bool().unwrap_or(fact.status == ActionStatus::Failed),
-            output_text, truncated, action_reads: fact.evidence.as_ref()
+            output_text, source_truncated, preview_truncated, truncated, action_reads: fact.evidence.as_ref()
                 .and_then(|e| e.get("action_reads")).cloned().unwrap_or(Value::Null),
             read_paths, read_dirs, reads_incomplete,
         };

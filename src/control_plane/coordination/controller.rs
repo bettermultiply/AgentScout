@@ -1300,13 +1300,13 @@ impl SpeculationCoordinator {
                 let (output_text, truncated) = content_with_truncated(
                     result.get("content").unwrap_or(&result["payload"]),
                 );
-                let exit_code = crate::control_plane::action_exit_code(result);
+                let source_truncated = [result, &result["details"], &result["payload"]].iter()
+                    .any(|fields| fields["truncated"].as_bool() == Some(true));
                 json!({"branch_id": branch_id, "action_id": fact.action_id, "status": fact.status,
                     "tool_name": result["tool_name"], "arguments": result["arguments"],
                     "exit_code": exit_code, "is_error": result["is_error"], "output_text": output_text,
-                    "result": {"exit_code": exit_code, "truncated": truncated
-                        || [result, &result["details"], &result["payload"]].iter()
-                            .any(|fields| fields["truncated"].as_bool() == Some(true))}})
+                    "result": {"exit_code": exit_code, "source_truncated": source_truncated,
+                        "preview_truncated": truncated, "truncated": truncated || source_truncated}})
             }).collect();
             candidate_facts["sibling_reusable_tools"] = json!(sources);
             candidate_facts["session_reusable_tools"] = session_tool_facts(tree);
@@ -2411,7 +2411,8 @@ fn session_tool_facts(tree: &SpeculativeTree) -> Value {
             "status": if tool.is_error { ActionStatus::Failed } else { ActionStatus::Succeeded },
             "exit_code": tool.exit_code, "is_error": tool.is_error,
             "output_text": tool.output_text,
-            "result": {"exit_code": tool.exit_code, "truncated": tool.truncated},
+            "result": {"exit_code": tool.exit_code, "source_truncated": tool.source_truncated,
+                "preview_truncated": tool.preview_truncated, "truncated": tool.truncated},
             "action_reads": tool.action_reads})
     }).collect())
 }
