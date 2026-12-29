@@ -1087,6 +1087,14 @@ function prepareReusedToolResult(branch: string, parent: string, mapping: ToolRe
         || (mapping.output_position === 'pipe' && (target.type !== 'toolCall' || target.name !== 'bash'))) {
         throw Error('Accepted tool result pairing unavailable');
     }
+    const ids = reuseSourceIds(branch, mapping);
+    const sources = ids.map(id => {
+        const result = reusedToolResult(id.branch_id, id.action_id);
+        if (!result || (mapping.output_position === 'before' && result.isError)) {
+            throw Error('Accepted tool result pairing unavailable');
+        }
+        return {...id, result};
+    });
     if (mapping.derived_output !== undefined) {
         const derived = typeof mapping.derived_output === 'string'
             ? {text: mapping.derived_output, isError: false, exitCode: undefined}
@@ -1096,14 +1104,6 @@ function prepareReusedToolResult(branch: string, parent: string, mapping: ToolRe
             ...(derived.exitCode === undefined ? {} : {details:{exitCode:derived.exitCode}})},
             remainder: undefined, origin: {command_id:commandId, sources:reuseSourceIds(branch, mapping)}};
     }
-    const ids = reuseSourceIds(branch, mapping);
-    const sources = ids.map(id => {
-        const result = reusedToolResult(id.branch_id, id.action_id);
-        if (!result || (mapping.output_position === 'before' && result.isError)) {
-            throw Error('Accepted tool result pairing unavailable');
-        }
-        return {...id, result};
-    });
     const remainder = mapping.arguments ? mapping : undefined;
     if (!mapping.arguments && ids.length === 1) {
         return {source: {...structuredClone(sources[0].result), toolCallId: target_action_id}, remainder,

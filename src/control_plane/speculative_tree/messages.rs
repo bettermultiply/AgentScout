@@ -1662,7 +1662,7 @@ mod delivery_tests {
         assert!(tree.candidate_due(&branch));
         let options = YieldOptions {
             authority_results: ["read-1", "bash-1", "not-completed", "inference"].into_iter().map(|id| NotifiedResult {
-                id:id.into(), files:Vec::new(), notification:"Authority result".into(),
+                id:id.into(), files:Vec::new(), notification:"Authority result".into(), include_assistant_text: false, include_thinking: false,
             }).collect(),
             ..Default::default()
         };
@@ -1766,7 +1766,7 @@ mod delivery_tests {
                 assert!(tree.candidate_due(&sibling));
                 let mut actions = ControlActions::default();
                 let part = PartialDisposition { results: vec![NotifiedResult {
-                    id: "observation".into(), notification: "Read-only observation".into(), files: vec![],
+                    id: "observation".into(), notification: "Read-only observation".into(), files: vec![], include_assistant_text: false, include_thinking: false,
                 }], ..Default::default() };
                 assert!(tree.apply_partial_delivery(&sibling, &old_chance, &part, true, true, &mut actions).unwrap());
                 assert!(matches!(actions.commands.as_slice(), [AgentCommand::ResolvePending { branch_id, .. }] if branch_id == &winner));
@@ -1870,7 +1870,7 @@ mod delivery_tests {
         tree.create_authority("authority", "").unwrap();
         let sibling = candidate(&mut tree, "fallback-model");
         let winner = candidate(&mut tree, "fallback-model");
-        let part = PartialDisposition { results: vec![NotifiedResult { id: "remaining".into(), files: vec![], notification: "new".into() }],
+        let part = PartialDisposition { results: vec![NotifiedResult { id: "remaining".into(), files: vec![], notification: "new".into(), include_assistant_text: false, include_thinking: false }],
             reuse: None, model_output: None };
         tree.pending_post_promote.insert(winner.clone(), vec![PostPromoteFollowup {
             branch_id: sibling.clone(), part: part.clone(), validation_id: 17,

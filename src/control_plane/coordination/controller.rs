@@ -1894,7 +1894,7 @@ impl SpeculationCoordinator {
                 Some("Promote") if premise_ok && meta.full_acceptance_eligible => DispositionIntent::Promote {
                     notification: action["notification"].as_str().map(str::to_owned),
                 },
-                Some("Promote") => DispositionIntent::Discard,
+                Some("Promote") => DispositionIntent::Discard { notification: None },
                 Some(intent @ ("Salvage" | "Yield")) => {
                     let is_salvage = intent == "Salvage";
                     let part = resolve_partial_acceptance(
@@ -1906,7 +1906,7 @@ impl SpeculationCoordinator {
                         is_salvage && meta.model_output_eligible,
                     )?;
                     match part {
-                        None => DispositionIntent::Discard,
+                        None => DispositionIntent::Discard { notification: None },
                         Some(part) if is_salvage => DispositionIntent::Salvage(part),
                         Some(part) => DispositionIntent::Yield(part, crate::control_plane::speculative_tree::YieldOptions {
                             model: action["model"].as_str().map(str::to_owned),
@@ -1918,13 +1918,15 @@ impl SpeculationCoordinator {
                                     id: result["id"].as_str()?.to_owned(),
                                     files: Vec::new(),
                                     notification: result["notification"].as_str()?.to_owned(),
+                                    include_assistant_text: result["include_assistant_text"].as_bool().unwrap_or(false),
+                                    include_thinking: result["include_thinking"].as_bool().unwrap_or(false),
                                 })
                             }).collect(),
                             candidate_policy_state: action["candidate_policy_state"].as_object().cloned().unwrap_or_default(),
                         }),
                     }
                 }
-                Some("Discard") => DispositionIntent::Discard,
+                Some("Discard") => DispositionIntent::Discard { notification: action["notification"].as_str().map(str::to_owned) },
                 _ => DispositionIntent::Wait,
             };
             resolved.push(intent);
@@ -1942,7 +1944,7 @@ impl SpeculationCoordinator {
                     if p.reuse.is_some() || p.results.iter().any(|r| !r.files.is_empty()) => 2,
                 DispositionIntent::Salvage(_) | DispositionIntent::Yield(..) => 3,
                 DispositionIntent::Wait => 4,
-                DispositionIntent::Discard => 5,
+                DispositionIntent::Discard { .. } => 5,
             }
         };
         let mut order: Vec<usize> = (0..resolved.len()).collect();
@@ -1955,7 +1957,7 @@ impl SpeculationCoordinator {
         let mut claimed_reuse_targets = std::collections::BTreeSet::new();
 
         for idx in order {
-            let current = std::mem::replace(&mut resolved[idx], DispositionIntent::Discard);
+            let current = std::mem::replace(&mut resolved[idx], DispositionIntent::Discard { notification: None });
             resolved[idx] = match current {
                 DispositionIntent::Promote { notification } if promote_winner.is_none() => {
                     let wid = candidates[idx].branch_id.clone();
@@ -1981,7 +1983,7 @@ impl SpeculationCoordinator {
                             && r.files.is_empty()
                             && !candidates[idx].conflicts_with(&r.id, wid)
                     });
-                    if part.results.is_empty() { DispositionIntent::Discard } else { DispositionIntent::Salvage(part) }
+                    if part.results.is_empty() { DispositionIntent::Discard { notification: None } } else { DispositionIntent::Salvage(part) }
                 }
                 DispositionIntent::Salvage(mut part) => {
                     if part.model_output.is_some() && model_output_winner_chance.is_none() {
@@ -1994,7 +1996,7 @@ impl SpeculationCoordinator {
                         &mut writer_branch, &mut accepted_actions, &mut claimed_reuse_targets,
                     );
                     if part.results.is_empty() && part.reuse.is_none() && part.model_output.is_none() {
-                        DispositionIntent::Discard
+                        DispositionIntent::Discard { notification: None }
                     } else {
                         DispositionIntent::Salvage(part)
                     }
@@ -2006,7 +2008,7 @@ impl SpeculationCoordinator {
                         &mut writer_branch, &mut accepted_actions, &mut claimed_reuse_targets,
                     );
                     if proposed_reuse && part.reuse.is_none() && part.results.is_empty() && options == Default::default() {
-                        DispositionIntent::Discard
+                        DispositionIntent::Discard { notification: None }
                     } else {
                         DispositionIntent::Yield(part, options)
                     }
@@ -2017,7 +2019,7 @@ impl SpeculationCoordinator {
                 {
                     DispositionIntent::Wait
                 }
-                _ => DispositionIntent::Discard,
+                _ => DispositionIntent::Discard { notification: None },
             };
         }
 
@@ -2033,7 +2035,7 @@ impl SpeculationCoordinator {
                 if has_promote && let DispositionIntent::Salvage(part) = &mut intent {
                     part.results.retain(|r| !meta.yielded_action_ids.contains(&r.id));
                     if part.results.is_empty() {
-                        intent = DispositionIntent::Discard;
+                        intent = DispositionIntent::Discard { notification: None };
                     }
                 }
                 let builtin_dispose = if policy.has_global_dispose() {
@@ -2047,7 +2049,7 @@ impl SpeculationCoordinator {
                 let accepted = premise_ok && (full || (!has_promote && matches!(intent, DispositionIntent::Salvage(_))));
                 let verdict = if matches!(intent, DispositionIntent::Wait) {
                     ValidationVerdict::Wait
-                } else if matches!(intent, DispositionIntent::Discard) && builtin_dispose && meta.yielded {
+                } else if matches!(intent, DispositionIntent::Discard { .. }) && builtin_dispose && meta.yielded {
                     ValidationVerdict::Discard
                 } else {
                     meta.verdict.as_str().into()
@@ -2222,6 +2224,10 @@ struct PolicyPartResult {
     id: String,
     files: Option<Vec<String>>,
     notification: String,
+    #[serde(default)]
+    include_assistant_text: bool,
+    #[serde(default)]
+    include_thinking: bool,
 }
 
 fn resolve_partial_acceptance(
@@ -2236,7 +2242,7 @@ fn resolve_partial_acceptance(
     if model_output.is_some() && (!model_output_eligible || reuse_tool_result.is_some()) {
         return Err("invalid model output handoff at the current Authority boundary".into());
     }
-    let mut results = results.into_iter().map(|PolicyPartResult { id, files, notification }| {
+    let mut results = results.into_iter().map(|PolicyPartResult { id, files, notification, include_assistant_text, include_thinking }| {
         let notification_only = files.as_ref().is_some_and(Vec::is_empty);
         if notification_only && !notification.trim().is_empty() && !facts.contains_key(&id)
             && id.split_once(':').is_some_and(|(namespace, source)| {
@@ -2246,7 +2252,7 @@ fn resolve_partial_acceptance(
                 })
             })
         {
-            return Ok(NotifiedResult { id, files: Vec::new(), notification });
+            return Ok(NotifiedResult { id, files: Vec::new(), notification, include_assistant_text, include_thinking });
         }
         let fact = facts.get(&id).filter(|fact| match fact.kind {
             ActionKind::ModelInference => notification_only && fact.status == ActionStatus::Succeeded,
@@ -2273,7 +2279,7 @@ fn resolve_partial_acceptance(
                 path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
             }).collect::<Result<_, _>>()?,
         };
-        Ok::<_, &str>(NotifiedResult { id, files, notification })
+        Ok::<_, &str>(NotifiedResult { id, files, notification, include_assistant_text, include_thinking })
     }).collect::<Result<Vec<_>, _>>()?;
     let mut lost_claim = false;
     let mut retained = Vec::new();
@@ -2305,6 +2311,7 @@ fn resolve_partial_acceptance(
                     results.push(NotifiedResult {
                         id: action.to_owned(), files: Vec::new(),
                         notification: "Matching tool result transferred.".into(),
+                        include_assistant_text: false, include_thinking: false,
                     });
                 }
             }

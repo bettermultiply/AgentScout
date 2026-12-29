@@ -1867,7 +1867,7 @@ impl SpeculativeTree {
                         verdict: "incompatible".into(),
                         validated_at_ms: None,
                         validation_duration_ms: None,
-                        intent: DispositionIntent::Discard,
+                        intent: DispositionIntent::Discard { notification: None },
                         audit: None,
                         policy_error: None,
                     },
@@ -1891,7 +1891,7 @@ impl SpeculativeTree {
                 }
             }
             if matches!(&intent, DispositionIntent::Salvage(part) if part.results.is_empty() && part.model_output.is_none() && part.reuse.is_none()) {
-                intent = DispositionIntent::Discard;
+                intent = DispositionIntent::Discard { notification: None };
             }
         }
         let Some(chance_id) = branch.chance_id.clone() else {
@@ -1993,7 +1993,7 @@ impl SpeculativeTree {
             && !stopped
             && !preempted
             && !cross_boundary_salvage
-            && !matches!(intent, DispositionIntent::Promote { .. } | DispositionIntent::Discard)
+            && !matches!(intent, DispositionIntent::Promote { .. } | DispositionIntent::Discard { .. })
             && record.policy_error.is_none()
             && verdict != ValidationVerdict::Discard
         {
@@ -2064,12 +2064,12 @@ impl SpeculativeTree {
             return Ok(());
         }
         let branch = self.branch(&candidate)?;
-        let requested = match intent {
+        let requested = match &intent {
             // Reattachment changes arbitration, not the Runtime fork base or Pi history.
-            DispositionIntent::Promote { notification } => Some((AcceptanceKind::Full, notification)),
-            DispositionIntent::Salvage(part) if part.reuse.as_deref().is_none_or(|reuse| self.valid_tool_reuse(branch, reuse)) => Some((AcceptanceKind::Part(part), None)),
+            DispositionIntent::Promote { notification } => Some((AcceptanceKind::Full, notification.clone())),
+            DispositionIntent::Salvage(part) if part.reuse.as_deref().is_none_or(|reuse| self.valid_tool_reuse(branch, reuse)) => Some((AcceptanceKind::Part(part.clone()), None)),
             DispositionIntent::Salvage(_) => None,
-            DispositionIntent::Wait | DispositionIntent::Discard | DispositionIntent::Yield(..) => None,
+            DispositionIntent::Wait | DispositionIntent::Discard { .. } | DispositionIntent::Yield(..) => None,
         };
         let ancestor_unresolved = salvage && self.ancestor_assumptions_unresolved(branch);
         if let Some((kind, notification)) = requested
@@ -2090,6 +2090,16 @@ impl SpeculativeTree {
                 YieldOptions::default(),
                 actions,
             );
+        }
+        if let DispositionIntent::Discard { notification: Some(notification) } = &intent {
+            let part = PartialDisposition {
+                results: vec![NotifiedResult {
+                    id: format!("discard:{}", candidate), files: Vec::new(),
+                    notification: notification.clone(), include_assistant_text: false, include_thinking: false,
+                }],
+                ..Default::default()
+            };
+            let _ = self.apply_partial_delivery(&candidate, &chance_id, &part, false, true, actions)?;
         }
         self.discard_after_validation(
             &candidate,
