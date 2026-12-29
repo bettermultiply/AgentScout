@@ -388,10 +388,54 @@ pub(crate) struct TaskEndTrace {
     pub settlements: BTreeMap<String, Vec<Value>>,
 }
 
+const TASK_END_SUMMARY_MAX_BYTES: usize = 16 * 1024;
+
 pub(crate) fn task_end_summary(value: &Value) -> Value {
-    // Limit encoded bytes (including escaping) and nesting for the worker IPC.
-    let text = value.to_string();
-    Value::String(text[..text.floor_char_boundary(1024)].into())
+    fn encoded_len(value: &Value) -> usize {
+        serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+    }
+
+    fn cap(value: &Value) -> Value {
+        if encoded_len(value) <= TASK_END_SUMMARY_MAX_BYTES {
+            return value.clone();
+        }
+        match value {
+            Value::String(text) => {
+                let mut end = text.floor_char_boundary(TASK_END_SUMMARY_MAX_BYTES.saturating_sub(2));
+                while serde_json::to_vec(&text[..end]).map_or(true, |bytes| bytes.len() > TASK_END_SUMMARY_MAX_BYTES) {
+                    if end == 0 { break; }
+                    end = text[..end].floor_char_boundary(end - 1);
+                }
+                Value::String(text[..end].to_owned())
+            }
+            Value::Array(items) => {
+                let mut result = Vec::new();
+                for item in items {
+                    let candidate = cap(item);
+                    result.push(candidate);
+                    if encoded_len(&Value::Array(result.clone())) > TASK_END_SUMMARY_MAX_BYTES {
+                        result.pop();
+                        break;
+                    }
+                }
+                Value::Array(result)
+            }
+            Value::Object(entries) => {
+                let mut result = serde_json::Map::new();
+                for (key, item) in entries {
+                    result.insert(key.clone(), cap(item));
+                    if encoded_len(&Value::Object(result.clone())) > TASK_END_SUMMARY_MAX_BYTES {
+                        result.remove(key);
+                        break;
+                    }
+                }
+                Value::Object(result)
+            }
+            _ => value.clone(),
+        }
+    }
+
+    cap(value)
 }
 
 impl ChanceRecord {
@@ -399,6 +443,14 @@ impl ChanceRecord {
         json!({
             "chance_id": self.chance_id, "rule_name": self.rule_name,
             "prediction": self.proposals.first().and_then(|p| p.payload.as_ref()).map(task_end_summary),
+            "proposals": self.proposals.iter().map(|proposal| json!({
+                "proposal_id": proposal.proposal_id,
+                "rule_name": proposal.rule_name,
+                "payload": proposal.payload.as_ref().map(task_end_summary),
+                "base_chance_id": proposal.base_chance_id,
+                "provenance": proposal.provenance.as_ref().map(task_end_summary),
+                "model_options": (!proposal.model_options.is_null()).then(|| task_end_summary(&proposal.model_options)),
+            })).collect::<Vec<_>>(),
             "real_result": self.authority_outcome.as_ref().map(task_end_summary),
             "stage": self.stage,
         })
@@ -416,5 +468,21 @@ impl ActionFinishedFact {
             "duration_ms": self.started_at_ms.and_then(|start| self.timestamp_ms.checked_sub(start)),
             "status": self.status,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::task_end_summary;
+    use serde_json::json;
+
+    #[test]
+    fn task_end_summary_preserves_json_shape_and_caps_bytes() {
+        let value = json!({"nested": {"items": ["x".repeat(20 * 1024)]}, "status": "ok"});
+        let summary = task_end_summary(&value);
+        assert!(serde_json::to_vec(&summary).unwrap().len() <= 16 * 1024);
+        assert!(summary["nested"].is_object());
+        assert!(summary["nested"]["items"].is_array());
+        assert!(summary["status"].is_string());
     }
 }

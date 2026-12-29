@@ -964,6 +964,7 @@ class ProposalView:
     base_chance_id: str | None
     model: str | None = None
     thinking: str | None = None
+    rule_name: str | None = None
 
     @property
     def label(self) -> str | None:
@@ -982,13 +983,14 @@ class ProposalView:
         if thinking_val is None and isinstance(model_opts, Mapping):
             thinking_val = model_opts.get('thinking')
         return cls(
-            id=str(raw.get('id') or ''),
+            id=str(raw.get('id') or raw.get('proposal_id') or ''),
             payload=raw.get('payload'),
             provenance=_freeze_map(raw.get('provenance')) if raw.get('provenance') is not None else None,
             model_options=_freeze_map(model_opts) if model_opts is not None else None,
             base_chance_id=raw.get('base_chance_id'),
             model=model_val,
             thinking=thinking_val,
+            rule_name=raw.get('rule_name'),
         )
 
 

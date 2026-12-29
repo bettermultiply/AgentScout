@@ -8,9 +8,21 @@ from ascout_policy.info_match import filter_novel_readonly
 from ascout_policy.readonly_salvage import collect_readonly_salvage
 from ascout_policy.guards import is_workspace_write
 from ascout_policy.verification import is_workspace_mutation, verification_outcome
-
-
 class VerificationOutcomeTest(unittest.TestCase):
+    def test_task_end_proposal_schema_accepts_rust_summary_fields(self):
+        proposal = ap.ProposalView._from_raw({
+            'proposal_id': 'proposal-1',
+            'rule_name': 'predict',
+            'payload': {'tool_calls': []},
+            'provenance': {'label': 'test'},
+            'base_chance_id': 'chance-0',
+            'model_options': {'model': 'fake/model', 'thinking': 'low'},
+        })
+        self.assertEqual(proposal.id, 'proposal-1')
+        self.assertEqual(proposal.rule_name, 'predict')
+        self.assertEqual(proposal.model, 'fake/model')
+        self.assertEqual(proposal.thinking, 'low')
+
     def test_expected_failure_stops_before_workspace_mutation(self):
         for command, expected in (
             ('git stash && git status --short && git stash list', ap.Extent.STOP),
