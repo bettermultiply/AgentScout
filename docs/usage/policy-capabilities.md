@@ -125,7 +125,7 @@ AScout 在控制面统一求值 9 类可替换决策（另加 1 个任务级收�
 | 意图 / 动作 | 终止候选 | 核心语义与可移交资产 | 关键约束与源码入口 |
 |---|---|---|---|
 | `Promote` | 接替父分支 | 全量接管会话与环境；常规晋升合入增量并恢复权威模型，已 `Yield`/重挂接候选走 `replace: true` 整环境与会话替换 | 需 `verdict == compatible`、`full_acceptance_eligible` 且满足延迟分叉后段无冲突（`candidates.rs:365-445`、`controller.rs:652-735`、`main.ts:1573`） |
-| `Salvage` | 是 | 保留父会话，移交获准的（1）文件子集（省略 `files` 默认全量 `publish: true` 写入）、（2）工具复用（`reuse_tool_result`）、（3）纯排查通知（`files: []`，支持 `namespace:action_id` 策划通知）或（4）`lazy` 边界 `model_output` | 不得越过 `match` 资产上限；`model_output` 与 `reuse_tool_result` 互斥（`contract.rs:409-425`、`controller.rs:2204-2305`） |
+| `Salvage` | 是 | 保留父会话，移交获准资产：（1）传入候选**真实已完成动作 ID** 时，Pi 接入层从候选历史克隆该步原生 **`(assistant toolCall, toolResult)` 消息对**（或模型纯文本回复）直接追加进主线对话历史（`instrumentation/pi/main.ts:1008-1021`、`session-tree.ts:76-88`），并同步移交获准的文件子集（省略 `files` 默认全量 `publish: true` 写入），其中工具消息对当前固定剥离 `assistant` 的 `text`/`thinking` 段（仅保留 `[call]`）；（2）仅传入合成键 `namespace:action_id` 且 `files: []` 时，退化为不追加原生消息的纯通知条目（`session-tree.ts:88-93`）；（3）工具复用（`reuse_tool_result`）；（4）`lazy` 边界 `model_output` | 不得越过 `match` 资产上限；`model_output` 与 `reuse_tool_result` 互斥（`contract.rs:409-425`、`controller.rs:2204-2305`） |
 | `Yield` | 否 | 非终止交付资产或保持存活；支持 `authority_results` 反向同步父分支只读结果、`candidate_policy_state` 推进候选私有阶段、`model`/`thinking`/`candidate_guidance` 触发 `ContinueCandidate` 在原环境续跑、`survive_promotion: true` 跨常规晋升存活 | 候选已停止且无续跑配置及可复用资产时自动回收（`actions.rs:1724-1740, 2150-2200`） |
 | `Wait` | 否 | 父分支停驻当前边界，等待候选产出新进展或停止后重走 `match -> dispose` | 仅 `!is_finished` 合法（`contract.rs:535-536`、`actions.rs:1994, 2059`） |
 | `Discard` | 是 | 淘汰候选及其子树并释放环境资源 | `actions.rs:2201`、`candidates.rs:743` |
@@ -183,6 +183,7 @@ CLI 入口位于 `src/bin/ascout-control-plane/policy_cmd.rs:13`：
 6. **内存态与容量限制**：`policy_state` 与 `session_reusable_tools` 均为 `#[serde(skip)]` 纯内存态，不跨进程持久化；会话池控制面 128 条而 Pi 原文池 64 条 / 64 MiB，且仅缓存无工作区写入的纯净工具（`speculative_tree/mod.rs:397, 756`、`candidates.rs:535-595`、`instrumentation/pi/retained-tool-results.ts:25`）。
 7. **Python Worker 与模型调用硬限**：仅支持同步、顶层、无装饰器的 Python 函数（禁 async/generator、`*args`/`**kwargs`）；源码上限 128 文件 / 1 MiB、IPC 单帧 ≤ 8 MiB、JSON 嵌套 ≤ 32 层、默认决策超时 5s、`history.max_entries` `1..=64`、`policy.yaml` 禁 anchor/alias/tag/merge key；`policy_model_grant` 限 `max_requests` `1..=16`、`timeout_ms` `100..=300_000`、`prompt <= 128 KiB`、`max_tokens` `1..=1024` 且 `maxRetries: 0`（`policy/mod.rs:15`、`engine.rs:49, 133-147`、`validation.rs:246, 358, 387, 443`、`runner.py:83-112`、`main.ts:1685`）。
 8. **延迟分叉前提限制**：`ForkTrigger` 仅支持 `bash` 且要求 `statement_offset > 0`；延迟分叉候选要 `Promote` 须后段写集完整且为空（或与候选 I/O 无交集且无在飞工具），遇写集缺失或截断一律 fail-closed（`protocol/contract.rs:437`、`actions.rs:715`、`candidates.rs:420`）。
+9. **`Salvage` 原生消息剥离推理文本**：`Salvage` 追加原生 `(toolCall, toolResult)` 消息对时当前固定剥离候选 `assistant` 的 `text`/`thinking` 段，仅保留 `[call]`（`instrumentation/pi/main.ts:1016-1017`）。
 
 ---
 
