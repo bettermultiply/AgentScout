@@ -2172,6 +2172,62 @@ mod delivery_tests {
     }
 
     #[test]
+    fn lazy_tool_boundary_releases_pending_tool_after_salvage_reuse() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        let model_chance = tree.admit_chance("authority", "model", "model", None, json!({}), None, Some(1)).unwrap();
+        let AgentCommand::StartCandidate { branch_id: winner, .. } = tree.create_candidate(&model_chance, None, &json!({"kind":"predicted_tool_calls"})).unwrap() else { unreachable!() };
+        {
+            let branch = tree.branch_mut(&winner).unwrap();
+            branch.status = BranchStatus::Finished;
+            branch.execution_state.agent = AgentExecutionState::Stopped;
+            branch.yielded = true;
+            branch.environment_id = Some("winner-env".into());
+            branch.action_facts.insert("source".into(), ActionFinishedFact {
+                usage: None, action_id: "source".into(), action_kind: ActionKind::ToolExecution,
+                status: ActionStatus::Succeeded, timestamp_ms: 2, started_at_ms: None,
+                result: Some(json!({"tool_name":"bash", "content":"source result"})), evidence: None, tool_calls: None,
+            });
+        }
+        let model = tree.chance_mut(&model_chance).unwrap();
+        model.speculation_kind = Some(ActionKind::ModelInference);
+        model.authority = AuthorityState::Arrived;
+        model.authority_outcome = Some(json!({"tool_calls": []}));
+        let task_id = tree.execution_id().to_owned();
+        tree.handle_action_started(&task_id, "authority", "target".into(), ActionKind::ToolExecution,
+            "bash".into(), None, json!({}), 3).unwrap();
+        let lazy = tree.admit_chance("authority", "target", "bash", None, json!({}), None, Some(3)).unwrap();
+        assert_eq!(tree.chance(&lazy).unwrap().authority, AuthorityState::NotRequested);
+        let boundary = tree.tool_reuse_boundary(tree.branch(&winner).unwrap()).unwrap();
+        assert_eq!(boundary.0, "target");
+        assert_eq!(boundary.1[0]["id"], "target");
+        assert!(tree.cross_boundary_tool_reuse_due(tree.branch(&winner).unwrap()));
+
+        let reuse: ToolReuse = serde_json::from_value(json!({
+            "sources":[{"action_id":"source"}], "target_action_id":"target",
+            "model_action_id":"target", "derived_output":"reused output"
+        })).unwrap();
+        let outcome = BranchDispositionOutcome { branch_id: winner.clone(), outcome: ValidationOutcome {
+            compatible: false, verdict: "incompatible".into(), validated_at_ms: None, validation_duration_ms: None,
+            intent: DispositionIntent::Salvage(PartialDisposition { results: vec![], reuse: Some(vec![reuse.clone()]), model_output: None }),
+            audit: None, policy_error: None,
+        }};
+        let mut actions = ControlActions::default();
+        tree.complete_dispose(1, "authority".into(), vec![winner.clone()], Ok(ControlResult::Dispositions(vec![outcome])), &mut actions).unwrap();
+        assert!(tree.pending_acceptance.is_some());
+        tree.pending_acceptance.as_mut().unwrap().stage = AcceptanceStage::Committing {
+            outcome: Acceptance::PartResults { results: vec![] }, kept_source_environment: false,
+            previous_status: BranchStatus::Finished, accepted: true, yielded: None,
+            reuse: vec![reuse], model_output: None, validation_id: 1, yield_options: YieldOptions::default(),
+        };
+        let commands = tree.apply_command_result(&winner, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
+        assert!(commands.iter().any(|command| matches!(command,
+            AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
+                if branch_id == "authority" && operation_id == "target" && outcome["phase"] == "execute")));
+    }
+
+    #[test]
     fn mixed_salvage_records_model_command_after_agent_promote() {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.create_authority("authority", "").unwrap();

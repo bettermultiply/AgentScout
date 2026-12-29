@@ -1087,7 +1087,7 @@ function prepareReusedToolResult(branch: string, parent: string, mapping: ToolRe
         ?? (pendingTool?.id === target_action_id
             ? {type:'toolCall' as const, id:target_action_id, name:pendingTool.name}
             : undefined);
-    if (!gate.has(parent, 'result_arbitration', model_action_id) || !target
+    if ((!gate.has(parent, 'result_arbitration', model_action_id) && pendingTool?.id !== target_action_id) || !target
         || (mapping.output_position === 'pipe' && (target.type !== 'toolCall' || target.name !== 'bash'))) {
         throw Error('Accepted tool result pairing unavailable');
     }
