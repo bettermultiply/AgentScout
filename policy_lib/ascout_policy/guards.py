@@ -198,6 +198,41 @@ def workspace_shell_boundary(command: str | None) -> bool:
     return inspect(command[start:]) and not stack
 
 
+def is_readonly_bash(command: str | None) -> bool:
+    """Return whether a bash command is composed only of conservative read operations."""
+    if not isinstance(command, str) or not workspace_shell_boundary(command):
+        return False
+    if any(marker in command for marker in ('>', '$(', '`', '<<')):
+        return False
+
+    readonly = frozenset({
+        'cd', 'ls', 'pwd', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg',
+        'find', 'stat', 'file', 'nl', 'cut', 'sort', 'uniq', 'tr', 'diff', 'which', 'echo', 'true',
+    })
+    git_readonly = frozenset({'status', 'diff', 'log', 'show', 'grep', 'branch', 'rev-parse', 'ls-files'})
+    saw_command = False
+    for words in bash_commands(command):
+        if not words:
+            continue
+        saw_command = True
+        name, *operands = words
+        name = name.rsplit('/', 1)[-1]
+        if name == 'git':
+            if not operands or operands[0] not in git_readonly:
+                return False
+            if operands[0] == 'branch' and any(arg in ('-d', '-D', '-m', '-M', '-f') for arg in operands[1:]):
+                return False
+        elif name == 'find':
+            if any(arg in ('-delete', '-exec', '-execdir', '-ok', '-okdir') for arg in operands):
+                return False
+        elif name == 'sed':
+            if '-n' not in operands or '-i' in operands or '--in-place' in operands:
+                return False
+        elif name not in readonly:
+            return False
+    return saw_command
+
+
 def check_workspace_effect(effect: EffectAction) -> Effect:
     tool = effect.tool
     args = effect.arguments

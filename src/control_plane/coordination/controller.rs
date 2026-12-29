@@ -1091,16 +1091,25 @@ impl SpeculationCoordinator {
                 .map(|branch| tree.candidate_summary(branch))).collect::<Vec<_>>()),
         );
         ctx.insert("steps_completed".into(), json!(completed_rounds(tree, &tool.branch_id)));
+        let speculation_kind = tree
+            .chances
+            .get(&tool.chance_id)
+            .and_then(|chance| chance.speculation_kind);
+        let legacy_kind = speculation_kind.map(|kind| format!("{kind:?}").to_lowercase());
         let data = json!({
             "chance": {
                 "chance_id": tool.chance_id,
                 "tool_name": tool.tool_name,
                 "arguments": tool.arguments,
-                "kind": tree
-                    .chances
-                    .get(&tool.chance_id)
-                    .and_then(|chance| chance.speculation_kind)
-                    .map(|kind| format!("{kind:?}").to_lowercase()),
+                "kind": legacy_kind,
+                "operation_id": tool.operation_id,
+                "action_kind": speculation_kind,
+                "speculation_kind": speculation_kind,
+                "parent_branch_id": tool.branch_id,
+                "assumption_depth": tree
+                    .branches
+                    .get(&tool.branch_id)
+                    .map_or(0, |branch| branch.assumption_set.len()),
             },
             "assumption_set": assumptions,
             "context": ctx,
@@ -3001,6 +3010,36 @@ mod policy_span_tests {
         tree.branches.get_mut(&outsider).unwrap().chance_id = Some(chance.clone());
         tree.chance_mut(&chance).unwrap().branch_ids.push(outsider);
         assert_eq!(lookup(&tree), outputs);
+    }
+
+    #[test]
+    fn prepare_predict_populates_chance_protocol_fields() {
+        let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/policy/coding/policy.yaml")).unwrap();
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("root", "").unwrap();
+        let model_chance = tree.admit_chance("root", "model-op", "model", None, json!({}), None, Some(1)).unwrap();
+        let tool_chance = tree.admit_chance("root", "tool-op", "bash", None, json!({"command":"pwd"}), None, Some(2)).unwrap();
+        tree.chance_mut(&model_chance).unwrap().speculation_kind = Some(ActionKind::ModelInference);
+        tree.chance_mut(&tool_chance).unwrap().speculation_kind = Some(ActionKind::ToolExecution);
+
+        for (chance_id, operation_id, expected_kind) in [
+            (model_chance, "model-op", "model_inference"),
+            (tool_chance, "tool-op", "tool_execution"),
+        ] {
+            let prepared = SpeculationCoordinator::prepare_predict(&tree, &policy, &ToolPending {
+                chance_id,
+                branch_id: "root".into(),
+                operation_id: operation_id.into(),
+                tool_name: "action".into(),
+                arguments: json!({}),
+            }).unwrap();
+            let chance = &prepared.data["chance"];
+            assert_eq!(chance["action_kind"], expected_kind);
+            assert_eq!(chance["operation_id"], operation_id);
+            assert_eq!(chance["parent_branch_id"], "root");
+            assert_eq!(chance["assumption_depth"], 0);
+        }
     }
 
     #[test]

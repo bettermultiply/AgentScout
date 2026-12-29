@@ -1,0 +1,31 @@
+from ascout_policy.guards import is_readonly_bash
+
+
+def test_readonly_bash_accepts_read_only_commands():
+    for command in (
+        "cd /workspace && grep -n foo a.py | head -n 20",
+        "sed -n '1,50p' a.py",
+        "git status && git log --oneline -3",
+        "find . -type f | sort",
+    ):
+        assert is_readonly_bash(command)
+
+
+def test_readonly_bash_rejects_side_effects_and_unsafe_syntax():
+    for command in (
+        "git status > status.txt",
+        "sed -i 's/a/b/' a.py",
+        "find . -delete",
+        "python -c 'print(1)'",
+        "curl https://example.com",
+        "rm a.py",
+        "git checkout -- a.py",
+        "echo $(pwd)",
+    ):
+        assert not is_readonly_bash(command)
+
+
+def test_readonly_bash_rejects_unknown_compound_segments():
+    assert not is_readonly_bash("pwd && pytest -q")
+    assert not is_readonly_bash("git branch -d old")
+    assert not is_readonly_bash("")
