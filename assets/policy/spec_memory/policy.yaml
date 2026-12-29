@@ -36,6 +36,7 @@ rules:
         readonly_tools: [read, grep, glob, ls, search, get, list, fetch_readonly, get_order_details, search_flights, click]
         readonly_prefixes: []
     extent:
+      function: extent
       max_steps: 6
     match:
       function: match

@@ -162,13 +162,29 @@ def predict(chance: ap.ChanceInfo, history: ap.History, policy_state: ap.PolicyS
 def effect(effect: ap.EffectAction, policy_config: Mapping[str,Any]) -> ap.Effect:
     return ap.Effect.allow('spec_memory readonly whitelist') if _is_readonly(str(effect.tool or ''),policy_config,effect.arguments) else ap.Effect.block('spec_memory readonly whitelist')
 
+def extent(progress: ap.Progress, semantic_facts: ap.SemanticFacts, resource_counters: ap.ResourceCounters) -> ap.Extent:
+    if semantic_facts.prediction_kind == 'predicted_tool_calls':
+        if progress.phase == ap.Phase.MODEL_INFERENCE or resource_counters.tool_executions >= 1:
+            return ap.Extent.STOP
+    elif semantic_facts.prediction_kind == 'tool_result':
+        if resource_counters.model_inferences >= 1 or progress.phase == ap.Phase.TOOL_EXECUTION:
+            return ap.Extent.STOP
+    return ap.Extent.CONTINUE
+
+
 def match(proposal: ap.ProposalView, candidate: ap.CandidateFacts, authority: ap.CandidateFacts, authority_outcome: Any, candidate_results: Sequence[ap.ToolRecord], history: ap.History, authority_observations: Sequence[ap.ToolRecord], action_freshness: ap.ActionFreshness, workspace: str, policy_config: Mapping[str,Any]) -> ap.Match:
     if authority.status is not ap.ActionStatus.SUCCEEDED and not (isinstance(authority_outcome,Mapping) and not authority_outcome.get('error')): return ap.Match.incompatible({'reason':'authority failed'})
     p=proposal.payload; calls=p.get('tool_calls',()) if isinstance(p,Mapping) else ()
     if isinstance(p,Mapping) and p.get('kind')=='predicted_tool_calls':
         if not calls or not authority.tool_calls: return ap.Match.incompatible({'reason':'missing tool call'})
         exp,act=calls[0],authority.tool_calls[0]; en=exp.get('name') or exp.get('tool_name'); an=act.get('name') or act.get('tool_name')
-        if str(en)!=str(an) or _plain(exp.get('arguments') or {})!=_plain(act.get('arguments') or {}): return ap.Match.incompatible({'reason':'exact action mismatch'})
+        exp_args, act_args = _plain(exp.get('arguments') or {}), _plain(act.get('arguments') or {})
+        if en == an == 'read' and workspace:
+            prefix = workspace.rstrip('/') + '/'
+            for args in (exp_args, act_args):
+                if isinstance(args, dict) and isinstance(args.get('path'), str):
+                    args['path'] = args['path'].removeprefix(prefix)
+        if str(en)!=str(an) or exp_args!=act_args: return ap.Match.incompatible({'reason':'exact action mismatch'})
         target=str(act.get('id') or '')
         if not target or target in authority.claimed_targets: return ap.Match.incompatible({'reason':'missing or claimed tool call'})
         safe=[r for r in candidate_results if (r.action_id==target or r.tool_name==str(an)) and r.status is ap.ActionStatus.SUCCEEDED and not r.source_truncated and action_freshness.is_fresh(r.action_id)]
