@@ -771,20 +771,27 @@ class PendingChance:
     speculation_kind: str | None
     parent_branch_id: str
     rule_name: str | None = None
+    tool_name: str | None = None
+    arguments: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
 
     @classmethod
     def _from_raw(cls, raw: Any) -> PendingChance:
         if isinstance(raw, PendingChance):
             return raw
+        raw = raw or {}
+        name = raw.get('name') or raw.get('tool_name')
+        tool_name = raw.get('tool_name') or raw.get('name')
         return cls(
             chance_id=str(raw.get('chance_id') or ''),
             operation_id=str(raw.get('operation_id') or ''),
             action_kind=str(raw.get('action_kind') or ''),
-            name=raw.get('name'),
+            name=name,
             assumption_depth=int(raw.get('assumption_depth', 0)),
             speculation_kind=raw.get('speculation_kind'),
             parent_branch_id=str(raw.get('parent_branch_id') or ''),
             rule_name=raw.get('rule_name'),
+            tool_name=tool_name,
+            arguments=_freeze_map(raw.get('arguments')),
         )
 
 
