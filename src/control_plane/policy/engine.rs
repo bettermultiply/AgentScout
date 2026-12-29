@@ -107,7 +107,7 @@ impl PolicyEngine {
         let deadline = Instant::now() + capability.as_ref().and_then(|grant| grant.timeout).unwrap_or(self.timeout);
         let cancelled = capability.as_ref().and_then(|grant| grant.cancelled);
         let route = decision.route(rule_name);
-        let request = json!({"decision": route, "data": data, "capabilities": capability.is_some() || record_dir.is_some()});
+        let request = json!({"decision": route, "data": data, "_run_id": data["task"]["task_id"].as_str(), "capabilities": capability.is_some() || record_dir.is_some()});
         let mut result = self.worker(policy)?.evaluate(
             request,
             deadline,
@@ -115,6 +115,7 @@ impl PolicyEngine {
                 match operation {
                     "record_read" | "record_write" | "record_delete" | "record_list" =>
                         return super::record::access(record_dir, operation, request),
+                    "model_embed" => return Err(invalid("model_embed is not supported by this policy host")),
                     "model_complete" => {},
                     _ => return Err(invalid("unknown Policy capability")),
                 }

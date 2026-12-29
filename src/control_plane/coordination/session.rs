@@ -52,6 +52,10 @@ impl Prepared {
         }
         let engine = PolicyEngine::default();
         let mut policy = engine.compile(&selected_policy)?;
+        if policy.record_dir().is_some_and(|dir| dir == selected_policy.parent().unwrap_or(Path::new(".")).join(".state")) {
+            let name = selected_policy.file_stem().and_then(|s| s.to_str()).unwrap_or("policy");
+            policy.set_record_dir(run_dir.parent().unwrap_or(Path::new(".")).join("policy_state").join(name));
+        }
         if let Some(saved_policy) = &saved_policy {
             policy.apply_parameters(saved_policy)?;
         }

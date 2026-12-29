@@ -663,6 +663,8 @@ fn effect_options(binding: Option<&Binding>) -> (Cow<'_, EffectOptions>, bool) {
 pub struct PolicyModelGrant {
     pub decisions: Vec<Decision>,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub embed_models: Vec<String>,
     pub max_requests: usize,
     pub timeout_ms: u64,
     #[serde(default)]
@@ -974,6 +976,10 @@ impl CompiledPolicy {
     pub(crate) fn required_models(&self) -> &[String] {
         &self.requires.models
     }
+
+    pub fn set_record_dir(&mut self, dir: PathBuf) { self.record_dir = Some(dir); }
+
+    pub fn record_dir(&self) -> Option<&Path> { self.record_dir.as_deref() }
 
     pub fn policy_model_grant(&self) -> Option<&PolicyModelGrant> {
         self.policy_model_grant.as_ref()

@@ -170,8 +170,9 @@ def _serialize_result(value):
 
 
 class Capabilities:
-    def __init__(self, request_id, replies):
+    def __init__(self, request_id, replies, run_id=None):
         self.request_id = request_id
+        self.run_id = run_id
         self.replies = replies
         self.active = True
         self.owner = threading.get_ident()
@@ -179,6 +180,9 @@ class Capabilities:
     def _call(self, capability, request):
         if not self.active or self.owner != threading.get_ident():
             raise PermissionError('Policy capability expired')
+        request = dict(request)
+        if self.run_id is not None:
+            request['_run_id'] = self.run_id
         send({'type': 'capability', 'request_id': self.request_id,
               'capability': capability, 'request': request})
         reply = self.replies.get()
@@ -191,8 +195,8 @@ class Capabilities:
     def model_complete(self, request):
         return self._call('model_complete', request)
 
-    def record_read(self, key):
-        return self._call('record_read', {'key': key})
+    def record_read(self, key, scope='latest'):
+        return self._call('record_read', {'key': key, 'scope': scope})
 
     def record_write(self, key, value):
         json_value(value)
@@ -201,8 +205,8 @@ class Capabilities:
     def record_delete(self, key):
         return self._call('record_delete', {'key': key})
 
-    def record_list(self, prefix=None):
-        return self._call('record_list', {'prefix': prefix})
+    def record_list(self, prefix=None, scope='all'):
+        return self._call('record_list', {'prefix': prefix, 'scope': scope})
 
 
 def main():
@@ -234,7 +238,7 @@ def main():
 
     def evaluate(request, replies):
         request_id = request['request_id']
-        capabilities = Capabilities(request_id, replies) if request.get('capabilities') else None
+        capabilities = Capabilities(request_id, replies, request.get('_run_id')) if request.get('capabilities') else None
         try:
             if load_error is not None:
                 raise ValueError(load_error)
