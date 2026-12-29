@@ -1192,10 +1192,11 @@ impl SpeculativeTree {
                     return Ok(actions.commands);
                 }
                 if part {
+                    let lazy_chance_id = self.lazy_tool_reuse_chance(&old).map(|chance| chance.chance_id.clone());
+                    let mut commands = Vec::new();
                     if let Some(model_output) = model_output
                         && let Some(chance_id) = self.branch(branch_id)?.chance_id.clone()
                     {
-                        let mut commands = Vec::new();
                         let mut record = serde_json::json!({
                             "branch_id": branch_id, "validation_id": validation_id,
                             "disposition": "Salvage", "promote_command_id": command_id,
@@ -1223,10 +1224,13 @@ impl SpeculativeTree {
                         }
                     }
                     self.queue_disposition_settlement(branch_id, accepted, "Salvage")?;
-                    // This Promote already applied the salvaged notification and files.
-                    // Release the target before the salvaged candidate's discard and
-                    // cleanup, which can outlast the transfer by seconds.
-                    let mut commands = Vec::new();
+                    if !reuse.is_empty() {
+                        if let Some(chance_id) = lazy_chance_id.as_deref() {
+                            let mut authority_actions = ControlActions::default();
+                            self.authorize_authority(chance_id, &mut authority_actions)?;
+                            commands.extend(authority_actions.commands);
+                        }
+                    }
                     if !self.is_stopping() {
                         commands.push(self.make_cancel_acceptance(&old)?);
                     }

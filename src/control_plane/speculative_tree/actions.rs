@@ -1327,7 +1327,7 @@ impl SpeculativeTree {
             .copied().unwrap_or_default()
     }
 
-    fn authorize_authority(&mut self, id: &str, actions: &mut ControlActions) -> io::Result<()> {
+    pub(crate) fn authorize_authority(&mut self, id: &str, actions: &mut ControlActions) -> io::Result<()> {
         let chance = self.chance(id)?;
         if chance.authority != AuthorityState::NotRequested || !self.chance_waiting_live(chance) {
             return Ok(());
@@ -1905,21 +1905,6 @@ impl SpeculativeTree {
         let cross_boundary = self.cross_boundary_tool_reuse_due(branch);
         let cross_boundary_salvage = cross_boundary && matches!(&intent,
             DispositionIntent::Salvage(part) if part.reuse.as_deref().is_some_and(|reuse| self.valid_tool_reuse(branch, reuse)));
-        let lazy_tool_reuse = matches!(&intent,
-            DispositionIntent::Salvage(part) if self.tool_reuse_boundary(branch).is_some()
-                && part.reuse.as_deref().is_some_and(|reuse| self.valid_tool_reuse(branch, reuse)));
-        let lazy_chance_id = branch.chance_id.clone();
-        if lazy_tool_reuse {
-            if let Some(chance_id) = lazy_chance_id.as_deref()
-                && self.chances.get(chance_id).is_some_and(|chance| {
-                    chance.speculation_kind == Some(ActionKind::ToolExecution)
-                        && chance.authority == AuthorityState::NotRequested
-                        && self.authority_branch_id.as_deref() == Some(chance.parent_branch_id.as_str())
-                })
-            {
-                self.change_authority_state(chance_id, AuthorityState::Arrived)?;
-            }
-        }
         if cross_boundary && let Some(pending) = &mut self.pending_tool_reuse {
             pending.evaluated_candidates.insert(candidate.clone());
         }

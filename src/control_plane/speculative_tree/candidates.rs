@@ -473,6 +473,16 @@ impl SpeculativeTree {
                 || self.sibling_tool_sources(candidate).next().is_some())
     }
 
+    pub(crate) fn lazy_tool_reuse_chance(&self, parent: &str) -> Option<&ChanceRecord> {
+        self.chances.values().find(|chance| {
+            chance.parent_branch_id == parent
+                && chance.speculation_kind == Some(ActionKind::ToolExecution)
+                && chance.authority == AuthorityState::NotRequested
+                && self.chance_waiting_live(chance)
+                && !chance.tool_calls.is_empty()
+        })
+    }
+
     pub(crate) fn tool_reuse_boundary(&self, candidate: &BranchRecord) -> Option<(&str, &[Value])> {
         if candidate.yielded {
             if let Some(pending) = self.pending_tool_reuse.as_ref() {
@@ -483,6 +493,13 @@ impl SpeculativeTree {
                 {
                     return Some((&pending.model_action_id, pending.tool_calls.as_slice()));
                 }
+            }
+            if let Some(parent) = self.chance_parent(candidate)
+                && let Some(chance) = self.lazy_tool_reuse_chance(parent)
+                && self.transfer_target(candidate, true) == Some(parent)
+                && !candidate.status.is_discarded()
+            {
+                return Some((&chance.operation_id, chance.tool_calls.as_slice()));
             }
         }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
