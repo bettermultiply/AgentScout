@@ -1,15 +1,9 @@
 version: 1
 language: python
 files: [decisions.py]
-ignore_globs:
-  - "**/__pycache__/**"
-  - "**/.pytest_cache/**"
-  - "**/.mypy_cache/**"
-  - "**/.ruff_cache/**"
-  - "**/.tox/**"
-  - "**/.nox/**"
 requires:
   models: [deepseek/deepseek-flash]
+  runtime_features: [branch_environment, net_isolation]
 policy_model_grant:
   decisions: [predict]
   models: [deepseek/deepseek-flash]
@@ -18,44 +12,44 @@ policy_model_grant:
 
 select:
   function: select_weighted
-  max_active_candidates: 6
+  max_active_candidates: 3
   policy_config:
-    max_active_candidates: 6
+    max_active_candidates: 3
+    max_select_batch: 2
 
 rules:
   - name: tool_runahead
     admit:
-      include: [{kind: tool, name: bash, max_depth: 3}]
+      include:
+        - {kind: tool, name: bash, max_depth: 1}
+        - {kind: tool, name: read, max_depth: 6}
       function: admit_tool_runahead
       policy_config:
-        chain_depth: 3
+        chain_depth: 6
     launch: eager
     predict:
       function: predict_tool_runahead
-      history: {mode: transcript_tail, max_entries: 20}
+      history: {mode: transcript_tail, max_entries: 12}
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
+        candidate_guidance: Predict the next action using the available observation. Use at most one workspace text read; never run a shell command or call a service.
       policy_config:
-        chain_depth: 3
+        max_live_candidates: 3
         obs_drafter_model: deepseek/deepseek-flash
     extent:
       function: extent_runahead
-      max_steps: 6
-      policy_config:
-        chain_depth: 3
+      max_steps: 2
     effect:
       function: effect_runahead
-      fs_write: allow
+      fs_write: deny
+      net_access: deny
     match:
       function: match_runahead
       outcome: tool_output
       action_io_scope: since_chance
     dispose:
       function: dispose_runahead
-      policy_config:
-        chain_depth: 3
-        partial_acceptance: false
 
   - name: model_action_draft
     admit:
@@ -67,22 +61,18 @@ rules:
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
+        candidate_guidance: Predict the next action. Use at most one workspace text read; never run a shell command or call a service.
       policy_config:
-        chain_depth: 3
+        max_live_candidates: 3
     extent:
       function: extent_runahead
-      max_steps: 6
-      policy_config:
-        chain_depth: 3
+      max_steps: 2
     effect:
       function: effect_runahead
-      fs_write: allow
+      fs_write: deny
+      net_access: deny
     match:
       function: match_runahead
-      outcome: tool_output
       action_io_scope: since_chance
     dispose:
       function: dispose_runahead
-      policy_config:
-        chain_depth: 3
-        partial_acceptance: false

@@ -1,0 +1,41 @@
+version: 1
+language: python
+files: [decisions.py]
+requires:
+  runtime_features: [branch_environment, net_isolation]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+record: true
+select:
+  function: select
+  max_active_candidates: 8
+  policy_config:
+    cpu_budget: 8
+rebalance:
+  function: rebalance
+  policy_config: {cpu_budget: 8}
+rules:
+  - name: paste_tool_speculation
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      history: {mode: transcript_tail, max_entries: 32}
+      function: admit
+    launch: eager
+    predict:
+      function: predict
+      history: {mode: transcript_tail, max_entries: 32}
+    extent:
+      function: extent
+      max_steps: 2
+    effect:
+      function: effect
+      net_access: block
+      policy_config:
+        readonly_external_tools: [search, visit, fetch]
+    match:
+      function: match
+      action_io_scope: full
+    dispose: dispose
+on_task_end: on_task_end

@@ -1,0 +1,46 @@
+version: 1
+language: python
+files: [decisions.py]
+record: true
+requires:
+  models: [deepseek/deepseek-flash]
+policy_model_grant:
+  decisions: [predict]
+  models: [deepseek/deepseek-flash]
+  max_requests: 1
+  timeout_ms: 10000
+select:
+  max_active_candidates: 3
+rebalance: false
+rules:
+  - name: spec_memory
+    admit:
+      include:
+        - {kind: model_inference, max_depth: 1}
+        - {kind: tool, max_depth: 1}
+    launch: eager
+    predict:
+      function: predict
+      history: {mode: transcript_tail, max_entries: 32}
+      policy_config:
+        model: deepseek/deepseek-flash
+        k: 3
+        top_k: 3
+        avoid_threshold: 0.6
+        confusion_threshold: 3
+        readonly_tools: [read, grep, glob, ls, search, get, list, fetch_readonly, get_order_details, search_flights, click]
+        readonly_prefixes: []
+    effect:
+      function: effect
+      policy_config:
+        readonly_tools: [read, grep, glob, ls, search, get, list, fetch_readonly, get_order_details, search_flights, click]
+        readonly_prefixes: []
+    extent:
+      max_steps: 6
+    match:
+      function: match
+      outcome: tool_output
+      history: {mode: transcript_tail, max_entries: 32}
+    dispose: dispose
+on_task_end:
+  function: on_task_end

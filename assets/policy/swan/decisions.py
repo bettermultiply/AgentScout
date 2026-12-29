@@ -1,0 +1,72 @@
+from __future__ import annotations
+import json
+from collections.abc import Mapping, Sequence
+from typing import Any
+import ascout_policy as ap
+from narrowing import command_region, narrow, output_for, choose_rung, affordable
+_GRID=(0,200,400,800); _RO={'read','pytest','web','sql','bash','grep','glob'}
+
+def admit(op: ap.AdmitOp, in_flight_inference: ap.InFlightInference|None=None, policy_config: Mapping[str,Any]|None=None)->bool|dict[str,Any]:
+    if op.kind=='tool_execution': return op.name in _RO
+    if op.kind!='model_inference': return False
+    p=in_flight_inference
+    approx=p.approx_tokens if p else 0
+    for point in _GRID:
+        if approx<point: return ap.Admit.admit_and_recheck(int((policy_config or {}).get('recheck_ms',300)))
+    return True
+
+def predict(chance: ap.ChanceInfo, in_flight_content: ap.InFlightContent|None, in_flight_inference: ap.InFlightInference|None, session_reusable_tools: Sequence[ap.ToolRecord], capabilities: ap.Capabilities|None, policy_config: Mapping[str,Any])->ap.PredictBatch|ap.Abstain:
+    content=in_flight_content; prompt=(content.text or content.thinking or content.toolcall) if content else ''
+    calls=[]; provider,_,model=str(policy_config.get('model','deepseek/deepseek-flash')).partition('/')
+    if capabilities and prompt:
+        try:
+            r=capabilities.model_complete({'provider':provider,'model':model,'prompt':prompt[-12000:],'max_tokens':128})
+            if isinstance(r,Mapping) and isinstance(r.get('text'),str):
+                r=json.loads(r['text'])
+            if isinstance(r,Mapping):
+                calls=[c for c in (r.get('tool_calls') or [r]) if isinstance(c,Mapping) and (c.get('name') or c.get('tool_name'))][:1]
+        except Exception: pass
+    last_edit=int(policy_config.get('last_edit_ms',0)); requested=None
+    if calls:
+        c=calls[0]; requested=(str(c.get('name') or c.get('tool_name') or ''),c.get('arguments') or {})
+    if requested is None:
+        for rec in session_reusable_tools:
+            if (rec.started_at_ms or rec.timestamp_ms)>=last_edit and rec.tool_name in _RO and rec.arguments:
+                requested=(str(rec.tool_name),dict(rec.arguments)); break
+    if requested is None: return ap.Abstain('no tool prediction')
+    name,args=requested
+    rungs=policy_config.get('rungs') or []
+    rung=choose_rung(rungs,policy_config.get('spec_cost',1),float(policy_config.get('confidence',1))) if rungs else None
+    if rung and affordable(rung.get('cost'),policy_config.get('spec_cost',1)): args=dict(rung.get('arguments',args))
+    return ap.PredictBatch([ap.Proposal({'kind':'predicted_tool_calls','tool_calls':[{'name':name,'arguments':dict(args)}]},ap.Provenance('swan','probe'))])
+
+def extent(progress: ap.Progress,result_facts: ap.ResultFacts,semantic_facts: ap.SemanticFacts)->ap.Extent: return ap.Extent.CONTINUE if semantic_facts.next_action_name in _RO else ap.Extent.STOP
+
+def match(authority: ap.CandidateFacts, authority_suffix: ap.AuthoritySuffix, candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecord], action_freshness: ap.ActionFreshness, workspace: str, history: ap.History, authority_observations: Sequence[ap.ToolRecord])->ap.Match:
+    calls=authority.tool_calls or ()
+    if not calls: return ap.Match.incompatible({'derived':False})
+    available=[c for c in calls if c.get('id') not in authority.claimed_targets]
+    if not available: return ap.Match.incompatible({'derived':False,'reason':'claimed target'})
+    target=available[0]; tool=str(target.get('name') or target.get('tool_name') or '')
+    requested=command_region(tool,target.get('arguments') or {})
+    for rec in tuple(candidate_results)+tuple(authority_observations):
+        if rec.tool_name!=tool or rec.source_truncated or rec.status is not ap.ActionStatus.SUCCEEDED or not action_freshness.is_fresh(rec.action_id): continue
+        raw=rec.result if isinstance(rec.result,Mapping) else {}
+        region=raw.get('region') if isinstance(raw.get('region'),Mapping) else command_region(tool,rec.arguments)
+        value=narrow(tool,requested,{'region':region,'result':raw.get('result',rec.output_text or rec.result),'source_truncated':rec.source_truncated})
+        if value is not None and target.get('id'):
+            reuse=ap.ToolReuse((ap.ToolReuseSource(rec.action_id,rec.source_branch_id),),str(target['id']),derived_output=value)
+            return ap.Match.compatible({'derived':True},reusable_tools=(reuse,))
+    return ap.Match.incompatible({'derived':False})
+
+def dispose(candidates:list[ap.DisposeCandidate])->ap.Dispose:
+    out={}
+    claimed_targets=set()
+    for c in candidates:
+        reuses=[]
+        for reuse in c.match.reusable_tools:
+            if reuse.target_action_id not in claimed_targets:
+                claimed_targets.add(reuse.target_action_id)
+                reuses.append(reuse)
+        out[c.branch_id]=ap.Salvage(reuse_tool_result=reuses) if reuses else (ap.Yield() if not c.is_finished else ap.Discard())
+    return ap.Dispose(out)

@@ -15,6 +15,13 @@ node_modules/
 !/assets/policy/test_ahead/
 !/assets/policy/readonly_handoff/
 !/assets/policy/tomasullm/*
+!/assets/policy/swan/
+!/assets/policy/sherlock/
+!/assets/policy/cost_aware/
+!/assets/policy/specagent/
+!/assets/policy/spec_memory/
+!/assets/policy/paste/
+!/assets/policy/spec_actions/
 /docs/survey/[0-9]*.pdf
 /docs/survey/[0-9]*.txt
 __pycache__/

@@ -1,0 +1,52 @@
+version: 1
+language: python
+files: [decisions.py]
+requires:
+  models: [deepseek/deepseek-flash]
+policy_model_grant:
+  decisions: [match]
+  models: [deepseek/deepseek-flash]
+  max_requests: 1
+  timeout_ms: 10000
+  max_prompt_bytes: 524288
+select:
+  max_active_candidates: 1
+rebalance: false
+rules:
+  - name: specagent
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      function: admit
+    launch: lazy
+    predict:
+      draft:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
+          Draft up to the configured number of useful read-only tool calls. Execute reads with
+          real observations. Stop immediately before the first configured write or held final answer.
+    extent:
+      function: extent
+      max_steps: 6
+    effect:
+      function: effect
+      policy_config:
+        adapter: tau2
+        readonly_tools: [read, grep, glob, ls]
+        readonly_prefixes: [get_, search_, list_, lookup_, airline.get_, airline.list_, airline.lookup_, airline.search_, retail.get_, retail.lookup_, billing.get_, billing.lookup_, delivery.get_, delivery.lookup_]
+        write_tools: [write, transfer, airline.change_flight, retail.create_return, billing.cancel_charge, delivery.reschedule]
+        hold_final_answer: false
+    match:
+      function: match
+      history: {mode: transcript_tail, max_entries: 64}
+      policy_config:
+        adapter: tau2
+        max_steps: 6
+        readonly_tools: [read, grep, glob, ls]
+        readonly_prefixes: [get_, search_, list_, lookup_, airline.get_, airline.list_, airline.lookup_, airline.search_, retail.get_, retail.lookup_, billing.get_, billing.lookup_, delivery.get_, delivery.lookup_]
+        verifier_model: deepseek/deepseek-flash
+        write_tools: [write, transfer, airline.change_flight, retail.create_return, billing.cancel_charge, delivery.reschedule]
+        hold_final_answer: false
+    dispose: dispose
+record: true
+on_task_end: on_task_end

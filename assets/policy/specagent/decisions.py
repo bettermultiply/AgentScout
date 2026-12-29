@@ -1,0 +1,173 @@
+"""SpecAgent trajectory drafting, semantic review, and prefix disposal."""
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import ascout_policy as ap
+
+
+def _cfg(config: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    return config or {}
+
+
+def _tool_name(action: Any) -> str:
+    if isinstance(action, Mapping):
+        return str(action.get('tool') or action.get('name') or action.get('tool_name') or '')
+    return str(getattr(action, 'tool_name', '') or getattr(action, 'tool', '') or '')
+
+
+def _args(action: Any) -> Mapping[str, Any]:
+    value = action.get('arguments', action.get('input', {})) if isinstance(action, Mapping) else getattr(action, 'arguments', {})
+    return value if isinstance(value, Mapping) else {}
+
+
+def _is_readonly(action: Any, config: Mapping[str, Any]) -> bool:
+    name = _tool_name(action)
+    if not name:
+        return False
+    exact = {str(v) for v in config.get('readonly_tools', ())}
+    prefixes = tuple(str(v) for v in config.get('readonly_prefixes', ()))
+    if name in exact or any(name.startswith(prefix) for prefix in prefixes):
+        return True
+    return False
+
+
+def _is_held(action: Any, config: Mapping[str, Any]) -> bool:
+    name = _tool_name(action)
+    return name in {str(v) for v in config.get('write_tools', ())} or (
+        bool(config.get('hold_final_answer', False)) and str(action.get('kind', '') if isinstance(action, Mapping) else '') in ('final', 'message', 'text')
+    )
+
+
+def admit(op: ap.AdmitOp) -> bool:
+    return True
+
+
+def predict(chance: ap.ChanceInfo, history: ap.History, policy_config: Mapping[str, Any], capabilities: ap.Capabilities | None = None) -> ap.PredictBatch:
+    return ap.PredictBatch([ap.Proposal(candidate_guidance='Draft sequential read-only steps and stop before the first held action.')])
+
+
+def extent(progress: ap.Progress, result_facts: ap.ResultFacts, semantic_facts: ap.SemanticFacts) -> ap.Extent:
+    return ap.Extent.CONTINUE
+
+
+def effect(effect: ap.EffectAction, policy_config: Mapping[str, Any] | None = None) -> ap.Effect:
+    config = _cfg(policy_config)
+    if _is_held(effect, config):
+        return ap.Effect.block('specagent_pending_strong_review')
+    if _is_readonly(effect, config):
+        return ap.Effect.allow()
+    return ap.Effect.block('specagent_pending_strong_review')
+
+
+def _record_action(record: Any) -> Mapping[str, Any]:
+    return {
+        'tool': _tool_name(record),
+        'arguments': dict(_args(record)),
+        'action_id': str(getattr(record, 'action_id', '') or (record.get('action_id', '') if isinstance(record, Mapping) else '')),
+    }
+
+
+def _valid_replacement(value: Any, config: Mapping[str, Any]) -> bool:
+    if not isinstance(value, Mapping) or not _tool_name(value) or not isinstance(value.get('arguments', value.get('input', {})), Mapping):
+        return False
+    if any(value == 'missing' for value in value.get('arguments', value.get('input', {})).values()):
+        return False
+    return _is_readonly(value, config) or _is_held(value, config)
+
+
+def _verdict(raw: Any, n: int) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        text = raw.get('text', raw.get('output_text', raw.get('content', raw.get('result', ''))))
+    else:
+        text = raw
+    if isinstance(text, Mapping):
+        text = text.get('text', text.get('content', text.get('output_text', '')))
+    if isinstance(text, list):
+        text = ''.join(str(x.get('text', '')) for x in text if isinstance(x, Mapping))
+    value = json.loads(str(text).strip())
+    if set(value) != {'accepted_steps', 'reason', 'replacement_action'}:
+        raise ValueError('unknown verdict fields')
+    j = value['accepted_steps']
+    if type(j) is not int or not 0 <= j <= n:
+        raise ValueError('accepted_steps out of range')
+    if j == n:
+        if value['reason'] is not None or value['replacement_action'] is not None:
+            raise ValueError('full verdict must have null repair fields')
+    elif not isinstance(value['reason'], str) or not value['reason'].strip():
+        raise ValueError('partial verdict requires reason')
+    if value['replacement_action'] is not None and not isinstance(value['replacement_action'], Mapping):
+        raise ValueError('replacement_action must be object or null')
+    return value
+
+
+def _prompt(candidate_results: Sequence[Any], config: Mapping[str, Any]) -> str:
+    return json.dumps({'role': 'Strong trajectory reviewer', 'trajectory': [_record_action(x) for x in candidate_results], 'policy': dict(config)}, sort_keys=True)
+
+
+def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecord], policy_config: Mapping[str, Any], capabilities: ap.Capabilities | None = None) -> ap.Match:
+    config = _cfg(policy_config)
+    n = len(candidate_results)
+    readonly_count = sum(_is_readonly(item, config) for item in candidate_results)
+    if n >= int(config.get('max_steps', 6)) and n > 0 and readonly_count == n and not any(_is_held(item, config) for item in candidate_results):
+        return ap.Match.compatible({'accepted_steps': n, 'reason': None, 'replacement_action': None, 'strong_review': False, 'readonly_commit': True})
+    if capabilities is None:
+        return ap.Match.incompatible({'accepted_steps': 0, 'reason': 'missing verifier', 'replacement_action': None, 'strong_review': True})
+    verifier_model = str(config.get('verifier_model', 'deepseek/deepseek-flash'))
+    provider, separator, model = verifier_model.partition('/')
+    if not separator:
+        model = provider
+        provider = 'deepseek'
+    raw = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': _prompt(candidate_results, config), 'max_tokens': 256})
+    try:
+        verdict = _verdict(raw, n)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        verdict = {'accepted_steps': 0, 'reason': f'Invalid verifier verdict: {exc}', 'replacement_action': None}
+    verdict['strong_review'] = True
+    verdict['policy_config'] = dict(config)
+    return ap.Match.compatible(verdict) if verdict['accepted_steps'] == n else ap.Match.incompatible(verdict)
+
+
+def _prefix(cand: ap.DisposeCandidate, j: int) -> list[ap.DeliveredResult]:
+    records = getattr(cand, 'candidate_results', ())
+    out = []
+    for item in list(records)[:j]:
+        action_id = str(getattr(item, 'action_id', '') or '')
+        if action_id:
+            out.append(ap.DeliveredResult(id=action_id, notification='', files=()))
+    return out
+
+
+def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+    output: dict[str, ap.Disposition] = {}
+    for cand in candidates:
+        details = cand.match.details or {}
+        j = int(details.get('accepted_steps', 0))
+        n = len(getattr(cand, 'candidate_results', ()) or ())
+        if details.get('readonly_commit') or (cand.match.premise_compatible and n > 0 and j == n):
+            output[cand.branch_id] = ap.Promote()
+            continue
+        reason = str(details.get('reason') or 'Strong rejected the next action.')
+        replacement = details.get('replacement_action')
+        config = details.get('policy_config', {})
+        results = _prefix(cand, j)
+        if _valid_replacement(replacement, config):
+            output[cand.branch_id] = ap.Salvage(results=results, model_output=ap.ModelOutput(kind='tool_calls', tool_calls=[dict(replacement)]))
+        elif j == 0:
+            output[cand.branch_id] = ap.Discard(notification=reason)
+        else:
+            results.append(ap.DeliveredResult(id='specagent:repair_reason', notification=reason, files=()))
+            output[cand.branch_id] = ap.Salvage(results=results, model_output=None)
+    return ap.Dispose(output)
+
+
+def on_task_end(task: Any, authority_actions: Sequence[Any], speculations: Sequence[Any], meta: Any, capabilities: ap.Capabilities) -> None:
+    accepted = sum(1 for item in speculations if isinstance(item, Mapping) and item.get('accepted_steps') is not None)
+    reviews = sum(1 for item in speculations if isinstance(item, Mapping) and item.get('strong_review'))
+    repairs = sum(1 for item in speculations if isinstance(item, Mapping) and item.get('repair'))
+    capabilities.record_write('specagent/latest', {
+        'accepted_steps': accepted, 'review_calls': reviews, 'repair_calls': repairs,
+        'acceptance_rate': accepted / reviews if reviews else 0.0,
+    })
