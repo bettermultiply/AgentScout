@@ -124,9 +124,10 @@ def _prompt(candidate_results: Sequence[Any], config: Mapping[str, Any], history
 
 def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecord], policy_config: Mapping[str, Any], capabilities: ap.Capabilities | None = None, history: ap.History = ()) -> ap.Match:
     config = _cfg(policy_config)
-    n = len(candidate_results)
-    readonly_count = sum(_is_readonly(item, config) for item in candidate_results)
-    if n >= int(config.get('max_steps', 6)) and n > 0 and readonly_count == n and not any(_is_held(item, config) for item in candidate_results):
+    tool_results = [r for r in candidate_results if getattr(r, 'kind', '') != 'model_inference' and _tool_name(r)]
+    n = len(tool_results)
+    readonly_count = sum(_is_readonly(item, config) for item in tool_results)
+    if n >= int(config.get('max_steps', 6)) and n > 0 and readonly_count == n and not any(_is_held(item, config) for item in tool_results):
         return ap.Match.compatible({'accepted_steps': n, 'reason': None, 'replacement_action': None, 'strong_review': False, 'readonly_commit': True})
     if capabilities is None:
         return ap.Match.incompatible({'accepted_steps': 0, 'reason': 'missing verifier', 'replacement_action': None, 'strong_review': True})
@@ -135,7 +136,7 @@ def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecor
     if not separator:
         model = provider
         provider = 'deepseek'
-    raw = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': _prompt(candidate_results, config, history), 'max_tokens': 1024})
+    raw = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': _prompt(tool_results, config, history), 'max_tokens': 1024})
     try:
         verdict = _verdict(raw, n)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -146,9 +147,9 @@ def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecor
 
 
 def _prefix(cand: ap.DisposeCandidate, j: int) -> list[ap.DeliveredResult]:
-    records = getattr(cand, 'candidate_results', ())
+    records = [r for r in (getattr(cand, 'candidate_results', ()) or ()) if getattr(r, 'kind', '') != 'model_inference' and _tool_name(r)]
     out = []
-    for item in list(records)[:j]:
+    for item in records[:j]:
         action_id = str(getattr(item, 'action_id', '') or '')
         if action_id:
             out.append(ap.DeliveredResult(id=action_id, notification='', files=()))
@@ -160,7 +161,9 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     for cand in candidates:
         details = cand.match.details or {}
         j = int(details.get('accepted_steps', 0))
-        n = len(getattr(cand, 'candidate_results', ()) or ())
+        records = [r for r in (getattr(cand, 'candidate_results', ()) or ()) if getattr(r, 'kind', '') != 'model_inference' and _tool_name(r)]
+        n = len(records)
+
         if details.get('readonly_commit') or (cand.match.premise_compatible and n > 0 and j == n):
             output[cand.branch_id] = ap.Promote()
             continue

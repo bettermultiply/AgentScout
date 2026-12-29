@@ -7,10 +7,10 @@ requires:
   runtime_features: [branch_environment]
 policy_model_grant:
   decisions: [predict]
-  models: [deepseek/deepseek-flash, openai/gpt-5-mini, google/gemini-2.5-flash, deepseek/deepseek-chat]
+  models: [deepseek/deepseek-flash]
   max_requests: 4
   max_prompt_bytes: 262144
-  timeout_ms: 4000
+  timeout_ms: 20000
 select: {max_active_candidates: 6, order: shallowest_first}
 rebalance: false
 on_task_end:
@@ -34,8 +34,8 @@ rules:
       history: {mode: transcript_tail, max_entries: 12}
       policy_config:
         k: 3
-        predictor_models: [deepseek/deepseek-flash, openai/gpt-5-mini, google/gemini-2.5-flash, deepseek/deepseek-chat]
-        candidate_models: [deepseek/deepseek-flash, openai/gpt-5-mini, google/gemini-2.5-flash, deepseek/deepseek-chat]
+        predictor_models: [deepseek/deepseek-flash]
+        candidate_models: [deepseek/deepseek-flash]
         thinking: low
         readonly_tools: [read, grep, glob, ls]
         readonly_prefixes: [chess.respond, search, retail.get_, get_user_details, get_order_details]

@@ -2,7 +2,7 @@ version: 1
 language: python
 files: [decisions.py]
 requires:
-  models: [deepseek/deepseek-flash, deepseek/deepseek-chat]
+  models: [deepseek/deepseek-flash]
 policy_model_grant:
   decisions: [predict]
   models: [deepseek/deepseek-flash]
@@ -36,7 +36,7 @@ rules:
             throughput_max: 144
             cluster_utilization_avg: 0.5
           - name: Advanced-Refine
-            model: deepseek/deepseek-chat
+            model: deepseek/deepseek-flash
             P: 0.24
             num_gpus: 4
             num_tokens: 900
