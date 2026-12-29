@@ -482,6 +482,8 @@ pub struct ChanceRecord {
     pub operation_id: String,
     pub tool_name: String,
     pub arguments: Value,
+    #[serde(default)]
+    pub(crate) tool_calls: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Value>,
     pub stage: ChanceStage,

@@ -458,29 +458,43 @@ impl SpeculativeTree {
     }
 
     pub(super) fn cross_boundary_tool_reuse_due(&self, candidate: &BranchRecord) -> bool {
-        let Some(pending) = self.pending_tool_reuse.as_ref() else { return false };
-        !self.parent_is_in_flight(&pending.parent_branch_id)
+        let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };
+        let Some(parent) = self.chance_parent(candidate) else { return false };
+        let pending = self.pending_tool_reuse.as_ref();
+        !self.parent_is_in_flight(parent)
             && candidate.is_pending_candidate()
             && candidate.is_decidable()
             && candidate.yielded
-            && !pending.evaluated_candidates.contains(&candidate.branch_id)
-            && self.tool_reuse_boundary(candidate).is_some()
-            && pending.tool_calls.iter().any(|call| call["id"].as_str().is_some_and(|id| !pending.claimed_targets.contains(id)))
+            && pending.is_none_or(|pending| !pending.evaluated_candidates.contains(&candidate.branch_id))
+            && calls.iter().any(|call| call["id"].as_str().is_some_and(|id| {
+                pending.is_none_or(|pending| pending.model_action_id != model_action_id || !pending.claimed_targets.contains(id))
+            }))
             && (candidate.action_facts.values().any(|fact| Self::reusable_tool_source(candidate, fact))
                 || self.sibling_tool_sources(candidate).next().is_some())
     }
 
     pub(crate) fn tool_reuse_boundary(&self, candidate: &BranchRecord) -> Option<(&str, &[Value])> {
         if candidate.yielded {
-            let pending = self.pending_tool_reuse.as_ref()?;
-            return (!self.task_finishing()
-                && self.transfer_target(candidate, true) == Some(pending.parent_branch_id.as_str())
-                && !candidate.status.is_discarded()
-                && !pending.tool_calls.is_empty())
-                .then_some((&pending.model_action_id, pending.tool_calls.as_slice()));
+            if let Some(pending) = self.pending_tool_reuse.as_ref() {
+                if !self.task_finishing()
+                    && self.transfer_target(candidate, true) == Some(pending.parent_branch_id.as_str())
+                    && !candidate.status.is_discarded()
+                    && !pending.tool_calls.is_empty()
+                {
+                    return Some((&pending.model_action_id, pending.tool_calls.as_slice()));
+                }
+            }
         }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
-        let parent = self.transfer_target(candidate, false)?;
+        let parent = self.transfer_target(candidate, candidate.yielded)?;
+        if chance.speculation_kind == Some(ActionKind::ToolExecution)
+            && chance.authority == AuthorityState::NotRequested
+            && !self.task_finishing()
+            && self.authority_branch_id.as_deref() == Some(parent)
+            && self.chance_waiting_live(chance)
+        {
+            return (!chance.tool_calls.is_empty()).then_some((&chance.operation_id, chance.tool_calls.as_slice()));
+        }
         if chance.speculation_kind != Some(ActionKind::ModelInference)
             || chance.authority != AuthorityState::Arrived
             || self.authority_branch_id.as_deref() != Some(parent)

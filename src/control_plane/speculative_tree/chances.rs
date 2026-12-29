@@ -1,6 +1,7 @@
 
 use super::*;
 use crate::control_plane::observation::ObservationContent;
+use serde_json::json;
 
 impl SpeculativeTree {
     pub fn chance(&self, chance_id: &str) -> io::Result<&ChanceRecord> {
@@ -59,7 +60,12 @@ impl SpeculativeTree {
                 parent_chance_id: parent_chance_id.clone(),
                 operation_id: operation_id.to_string(),
                 tool_name: tool_name.to_string(),
-                arguments,
+                arguments: arguments.clone(),
+                tool_calls: if speculation_kind == Some(ActionKind::ToolExecution) {
+                    vec![json!({"id": operation_id, "name": tool_name, "arguments": arguments.clone()})]
+                } else {
+                    Vec::new()
+                },
                 checkpoint,
                 stage: ChanceStage::Pending,
                 authority: AuthorityState::NotRequested,

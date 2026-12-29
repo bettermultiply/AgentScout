@@ -559,6 +559,7 @@ mod tests {
             operation_id: "operation".into(),
             tool_name: "tool".into(),
             arguments: json!({}),
+            tool_calls: Vec::new(),
             checkpoint: None,
             stage: super::ChanceStage::Pending,
             authority: super::AuthorityState::NotRequested,
