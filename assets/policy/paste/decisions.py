@@ -127,6 +127,7 @@ def _bind(history, user_task, content, flight):
 
 def _mode(call):
     name = call["name"]
+    args = call.get("arguments") or {}
     command = str(args.get("command", ""))
     command_for_match = re.sub(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|[^;&]+?)\s*&&\s*", "", command)
     if name == "bash":
@@ -296,6 +297,7 @@ def extent(result_facts: ap.ResultFacts) -> ap.Extent:
 
 
 def effect(effect: ap.EffectAction, policy_config) -> ap.Effect:
+    workspace = ""
     tool = effect.tool
     external = tool in policy_config.get("readonly_external_tools", ())
     if effect.domain or effect.method:
@@ -305,11 +307,22 @@ def effect(effect: ap.EffectAction, policy_config) -> ap.Effect:
     args = effect.arguments
     command = str(args.get("command", ""))
     paths = (str(args.get(key, "")) for key in ("path", "cwd", "command", "token_file", "credential_file"))
+    if workspace:
+        import posixpath
+        ws = posixpath.normpath(workspace)
+        command = re.sub(re.escape(ws) + r"(?:/[^\s;&|'\"]*)?", lambda m: "." if m.group(0) == ws else m.group(0)[len(ws) + 1:], command)
+    if workspace:
+        import posixpath
+        ws = posixpath.normpath(workspace)
+        def relative(value):
+            for token in re.findall(r"/[^\s;&|'\"]+", value):
+                norm = posixpath.normpath(token)
+                if norm == ws or norm.startswith(ws + "/"):
+                    value = value.replace(token, "." if norm == ws else norm[len(ws) + 1:])
+            return value
+        paths = (relative(str(args.get(key, ""))) for key in ("path", "cwd", "command", "token_file", "credential_file"))
     if any(_SHARED.search(value) for value in paths) or args.get("token_file") or args.get("credential_file"):
         return ap.Effect.block("credential or shared path")
-    command_for_test = re.sub(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|[^;&]+?)\s*&&\s*", "", command)
-    if tool == "bash" and _TEST.match(command_for_test) and ".." not in command.split():
-        return ap.Effect.allow()
     command_for_test = re.sub(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|[^;&]+?)\s*&&\s*", "", command)
     if tool == "bash" and _TEST.match(command_for_test) and ".." not in command.split():
         return ap.Effect.allow()
@@ -317,6 +330,12 @@ def effect(effect: ap.EffectAction, policy_config) -> ap.Effect:
         return ap.Effect.block("external network or non-workspace shell path")
     for key in ("path", "cwd"):
         path = str(args.get(key, ""))
+        if workspace:
+            import posixpath
+            ws = posixpath.normpath(workspace)
+            norm = posixpath.normpath(path)
+            if norm == ws or norm.startswith(ws + "/"):
+                path = norm[len(ws) + 1:]
         if path.startswith("/") or ".." in path.split("/"):
             return ap.Effect.block("path is not workspace relative")
     if tool == "bash" and is_readonly_bash(command):

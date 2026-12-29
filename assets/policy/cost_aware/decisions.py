@@ -1,6 +1,7 @@
 """Speculate on one observed dependency at an AScout action boundary."""
 import ast
 import json
+import posixpath
 from collections import Counter
 from threading import Lock
 
@@ -14,7 +15,7 @@ MODEL = 'model_to_tool'
 FOLD_LOCK = Lock()
 
 
-def safe_tool(name, args):
+def safe_tool(name, args, workspace=''):
     keys = {'read': {'path', 'offset', 'limit'}, 'bash': {'command'}, 'write': {'path', 'content'},
             'edit': {'path', 'oldText', 'newText', 'edits'}}
     if name == 'bash':
@@ -22,6 +23,11 @@ def safe_tool(name, args):
     if name != 'read' and not (CONFIG['allow_workspace_writes'] and name in ('write', 'edit')):
         return False
     path = args.get('path')
+    if isinstance(path, str) and workspace and path.startswith('/'):
+        ws = posixpath.normpath(workspace); norm = posixpath.normpath(path)
+        if norm.startswith(ws + '/') and not set(norm[len(ws) + 1:].split('/')).intersection({'', '..', '.git'}):
+            args = dict(args); args['path'] = norm[len(ws) + 1:]
+            path = args['path']
     if name == 'read' and any(type(args[key]) is not int or args[key] < 1
                               for key in ('offset', 'limit') if key in args):
         return False
@@ -31,6 +37,7 @@ def safe_tool(name, args):
 
 
 def effect(effect):
+    workspace = ''
     if effect.kind == 'action_effect_held':
         return {'decision': 'discard'}
     if effect.domain is not None or not safe_tool(effect.tool, effect.arguments):
@@ -294,7 +301,7 @@ def tier(rule, predicted, actual):
     return 0
 
 
-def match_prediction(proposal, authority, candidate, candidate_results, action_freshness, policy_state, capabilities):
+def match_prediction(proposal, authority, candidate, candidate_results, action_freshness, policy_state, capabilities, workspace=''):
     provenance = proposal.provenance or {}
     trial = provenance.get('extra', {})
     rule = trial.get('rule')
@@ -313,10 +320,11 @@ def match_prediction(proposal, authority, candidate, candidate_results, action_f
         expected = single_read(proposal.payload.get('tool_calls'))
         if target and target not in authority.claimed_targets:
             for entry in candidate_results:
-                if entry.tool_name == 'read' and entry.status == ap.ActionStatus.SUCCEEDED:
+                if expected is not None and ((CONFIG.get('allow_readonly_bash') and entry.tool_name == expected['name']) or entry.tool_name == 'read') and entry.status == ap.ActionStatus.SUCCEEDED:
                     if not action_freshness.is_fresh(entry.action_id):
                         return ap.Match.incompatible({'reason': 'stale_tool_result'})
                     if expected is not None and expected['arguments'] == entry.arguments:
+
                         reuse.append(ap.ToolReuse([ap.ToolReuseSource(entry.action_id)], target))
                         break
     verdict = (ap.Match.compatible(details, reusable_tools=reuse) if result else ap.Match.incompatible(details))

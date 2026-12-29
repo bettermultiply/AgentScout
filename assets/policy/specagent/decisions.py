@@ -133,6 +133,8 @@ def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecor
     readonly_count = sum(_is_readonly(item, config) for item in tool_results)
     if n >= int(config.get('max_steps', 6)) and n > 0 and readonly_count == n and not any(_is_held(item, config) for item in tool_results):
         return ap.Match.compatible({'accepted_steps': n, 'reason': None, 'replacement_action': None, 'strong_review': False, 'readonly_commit': True})
+    if n == 0:
+        return ap.Match.incompatible({'accepted_steps': 0, 'reason': 'empty_draft', 'replacement_action': None, 'strong_review': False, 'policy_config': dict(config)})
     if capabilities is None:
         return ap.Match.incompatible({'accepted_steps': 0, 'reason': 'missing verifier', 'replacement_action': None, 'strong_review': True})
     verifier_model = str(config.get('verifier_model', 'deepseek/deepseek-flash'))

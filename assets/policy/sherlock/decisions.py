@@ -74,6 +74,8 @@ def predict(chance: ap.ChanceInfo, policy_config: Mapping[str, Any]) -> ap.Predi
         ap.Proposal(
             model=model,
             thinking=str(policy_config.get('verifier_thinking', 'low')),
+            label='verifier',
+            provenance=ap.Provenance('sherlock', 'verifier', extra={'verifier': name, 'utilities': utilities, 'advantages': advantages, 'original_output': str(getattr(chance, 'original_output', '') or '')}),
             candidate_guidance=(
                 'Verify the previous step output. Return ONLY a raw JSON object: '
                 '{"verdict":"success"|"fail","revised_output":""}. Do not wrap in markdown.'
@@ -82,6 +84,8 @@ def predict(chance: ap.ChanceInfo, policy_config: Mapping[str, Any]) -> ap.Predi
         ap.Proposal(
             model=str(policy_config.get('executor_model', 'deepseek/deepseek-flash')),
             thinking=str(policy_config.get('downstream_thinking', 'low')),
+            label='downstream',
+            provenance=ap.Provenance('sherlock', 'downstream', extra={'category': str(policy_config.get('category', ''))}),
             candidate_guidance='Execute downstream steps speculatively using the preceding output.',
         ),
     ])

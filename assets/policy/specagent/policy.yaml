@@ -25,7 +25,7 @@ rules:
         candidate_guidance: >-
           Draft up to the configured number of useful read-only tool calls using real observations.
           Use read, grep, glob, ls, or strictly read-only bash (git status, grep, sed -n, cat, find).
-          Stop immediately before any write, test or script run, or held final answer.
+          Advance the user task normally using tools. Read-only tool calls execute speculatively; any write, test, or state-changing action will be intercepted for review automatically.
     extent:
       function: extent
       max_steps: 6

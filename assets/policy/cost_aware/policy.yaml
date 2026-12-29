@@ -4,12 +4,15 @@ files: [decisions.py, estimates.py]
 record: true
 requires:
   runtime_features: [branch_environment]
+  models: [deepseek/deepseek-flash]
 
 select:
   function: select
   max_active_candidates: 2
+  policy_config: {model: deepseek/deepseek-flash}
 rebalance:
   function: rebalance
+  policy_config: {model: deepseek/deepseek-flash}
 on_task_end:
   function: on_task_end
 

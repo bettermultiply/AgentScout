@@ -98,11 +98,17 @@ def _retrieved(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabiliti
         vals.append((score,ep))
     return sorted(vals,key=lambda x:-x[0])[:limit]
 
-def _prompt(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabilities|None, config: Mapping[str,Any], user_task: ap.UserTask | None = None) -> str:
+def _prompt(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabilities|None, config: Mapping[str,Any], user_task: ap.UserTask | None = None, action_kind: str = '') -> str:
     current='\n'.join(f'{getattr(x,"tool_name",None) or getattr(x,"kind","")}: {(_text(x) or "")[:240]}' for x in list(history)[-8:]) or '(empty)'
     prompts=getattr(user_task, 'prompts', ()) if user_task is not None else ()
     task='\n'.join(str(x) for x in (prompts or ())) or '(empty)'
-    lines=['You are a fast speculative predictor. Return JSON only.','Schema: {mode:"type1"|"type2"|"type3", type:string, args:object, observation:string}.','Predict only actions permitted by the read-only whitelist. Use abstract action schemas and real paths only. ONLY use real file paths and symbols observed in Task/Context or retrieved examples; return {} if unsure.','Task:\n'+task,'Current context:\n'+current]
+    lines=['You are a fast speculative predictor. Return JSON only.']
+    if action_kind == 'model_inference':
+        lines.append('At this model boundary, predict only a read-only tool action; do not return an observation.')
+    elif action_kind == 'tool_execution':
+        lines.append('At this tool boundary, predict the exact observation text returned by the tool.')
+    lines.append('Schema: {mode:"type1"|"type2"|"type3", type:string, args:object, observation:string}.')
+    lines += ['Predict only actions permitted by the read-only whitelist. Use abstract action schemas and real paths only. ONLY use real file paths and symbols observed in Task/Context or retrieved examples; return {} if unsure.','Task:\n'+task,'Current context:\n'+current]
     for i,(score,ep) in enumerate(_retrieved(history,memory,cap,int(config.get('top_k',3)),config),1):
         lines += [f'--- Example {i} (similarity: {score:.2f}) ---',f'Situation: {ep.get("context","")}',f'Agent actions: {ep.get("actions",[])}',f'Argument sources: {ep.get("arg_sources",{})}',f'Outcome: {ep.get("outcome","")}',f'Takeaway: {ep.get("lesson","")}']
     for score,ep in _retrieved(history,{'episodes':memory.get('miss_episodes',[])},None,int(config.get('top_k',3)),config):
@@ -122,7 +128,7 @@ def _prompt(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabilities|
     return '\n'.join(lines)[:120000]
 
 def predict(chance: ap.ChanceInfo, history: ap.History, policy_state: ap.PolicyState, policy_config: Mapping[str,Any], capabilities: ap.Capabilities|None, user_task: ap.UserTask | None = None) -> ap.WithState[ap.PredictBatch|ap.Abstain]:
-    memory=_load(capabilities); prompt=_prompt(history,memory,capabilities,policy_config,user_task); value={}
+    memory=_load(capabilities); prompt=_prompt(history,memory,capabilities,policy_config,user_task, chance.action_kind); value={}
     if capabilities is not None:
         try:
             provider,_,model=str(policy_config.get('model','deepseek/deepseek-flash')).partition('/')
@@ -132,14 +138,24 @@ def predict(chance: ap.ChanceInfo, history: ap.History, policy_state: ap.PolicyS
             a,b=text.find('{'),text.rfind('}')
             if a>=0 and b>a: value=json.loads(text[a:b+1])
         except Exception: pass
-    k=max(1,min(16,int(policy_config.get('k',3)))); proposals=[]; seen=set(); kind=str(value.get('mode') or ('type2' if chance.action_kind=='tool_execution' else 'type1'))
+    if chance.action_kind not in ('tool_execution', 'model_inference'):
+        return ap.WithState(ap.Abstain('unsupported action boundary'), {'spec_memory': {'prompt': prompt, 'predicted': {}}})
+    kind = str(value.get('mode') or '')
+    forced_kind = 'type2' if chance.action_kind == 'tool_execution' else (kind if kind in ('type1', 'type3') else 'type1')
+    k=max(1,min(16,int(policy_config.get('k',3)))); proposals=[]; seen=set()
     candidates=value.get('candidates') if isinstance(value.get('candidates'),list) else [value]
     for item in candidates:
         if not isinstance(item,Mapping): continue
         typ=str(item.get('type') or ''); args=item.get('args') if isinstance(item.get('args'),Mapping) else {}; sig=json.dumps([typ,_plain(args)],sort_keys=True)
         if typ and _is_readonly(typ,policy_config,args) and sig not in seen and len(proposals)<k:
-            seen.add(sig); payload={'kind':'predicted_tool_calls','tool_calls':[{'name':typ,'arguments':dict(args)}]}
-            proposals.append(ap.Proposal(payload=ap.ToolOutput(str(item.get('observation',''))) if kind=='type2' else payload,provenance=ap.Provenance('spec_memory',kind)))
+            if chance.action_kind == 'tool_execution':
+                observation = str(item.get('observation', ''))
+                if not observation:
+                    continue
+                payload = ap.ToolOutput(observation)
+            else:
+                payload = {'kind':'predicted_tool_calls','tool_calls':[{'name':typ,'arguments':dict(args)}]}
+            proposals.append(ap.Proposal(payload=payload, provenance=ap.Provenance('spec_memory', forced_kind)))
     return ap.WithState(ap.PredictBatch(proposals) if proposals else ap.Abstain('no safe exact prediction'),{'spec_memory':{'prompt':prompt,'predicted':_plain(value)}})
 
 def effect(effect: ap.EffectAction, policy_config: Mapping[str,Any]) -> ap.Effect:

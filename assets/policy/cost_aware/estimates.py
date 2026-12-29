@@ -88,7 +88,7 @@ def read_posterior(capabilities):
     return {'types': types, 'tasks': list(tasks)}
 
 
-def settings(capabilities):
+def settings(capabilities, policy_config=None):
     # Only operational knobs can change mid-session. Classification and pricing
     # are versioned with the deployed policy.
     live = (capabilities.record_read('cost_aware.settings', scope='latest') or {}) if capabilities is not None else {}
@@ -98,8 +98,11 @@ def settings(capabilities):
     for key in ('model', 'allow_readonly_bash', 'alpha', 'lambda', 'max_speculative_usd'):
         if key in live:
             config[key] = live[key]
-    if config['model'] not in config['prices'] and config['model'] == 'deepseek/deepseek-v4-1-flash':
+    if policy_config and policy_config.get('model'):
+        config['model'] = policy_config['model']
+    if config['model'] not in config['prices'] and 'deepseek/deepseek-flash' in CONFIG['prices']:
         config['prices'][config['model']] = CONFIG['prices']['deepseek/deepseek-flash']
+
     return config
 
 

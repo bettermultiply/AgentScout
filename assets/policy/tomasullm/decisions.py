@@ -13,12 +13,22 @@ TOOL_RUNAHEAD = 'tool_runahead'
 MODEL_ACTION_DRAFT = 'model_action_draft'
 
 
-def _read_key(tool: str | None, arguments: Any) -> tuple[str, int | None, int | None] | None:
+def _read_key(tool: str | None, arguments: Any, workspace: str = '') -> tuple[str, int | None, int | None] | None:
     if tool != 'read' or not isinstance(arguments, Mapping) or set(arguments) - {'path', 'offset', 'limit'}:
         return None
     path = arguments.get('path')
+    if isinstance(path, str) and path.startswith('/') and workspace:
+        ws = normpath(workspace); norm = normpath(path)
+        if not norm.startswith(ws + '/'):
+            return None
+        relative = norm[len(ws) + 1:]
+        if set(relative.split('/')).intersection({'', '.', '..', '.git'}):
+            return None
+        arguments = dict(arguments)
+        arguments['path'] = relative
+        path = relative
     if (not isinstance(path, str) or '\x00' in path
-            or any(part in ('', '.', '..') for part in path.split('/'))
+            or any(part in ('.', '..') for part in path.split('/'))
             or path.startswith(('~', '@'))):
         return None
     for key, minimum in (('offset', 1), ('limit', 0)):
@@ -28,8 +38,8 @@ def _read_key(tool: str | None, arguments: Any) -> tuple[str, int | None, int | 
     return path, arguments.get('offset'), arguments.get('limit')
 
 
-def _speculatable_key(tool: str | None, arguments: Any) -> tuple[str, Any] | None:
-    read = _read_key(tool, arguments)
+def _speculatable_key(tool: str | None, arguments: Any, workspace: str = '') -> tuple[str, Any] | None:
+    read = _read_key(tool, arguments, workspace)
     if read is not None:
         return 'read', read
     if tool == 'bash' and isinstance(arguments, Mapping) and set(arguments) == {'command'}:
@@ -166,7 +176,8 @@ def extent_runahead(progress: ap.Progress, semantic_facts: ap.SemanticFacts, res
 
 
 def effect_runahead(effect: ap.EffectAction) -> ap.Effect:
-    if effect.kind == 'tool_execution' and effect.domain is None and _speculatable_key(effect.tool, effect.arguments):
+    workspace = ''
+    if effect.kind == 'tool_execution' and effect.domain is None and _speculatable_key(effect.tool, effect.arguments, workspace):
         return ap.Effect.allow('workspace read or readonly bash')
     return ap.Effect.deny('unverifiable_or_external_effect')
 
@@ -243,8 +254,8 @@ def match_runahead(
 
     call, source = calls[0], tools[0]
     target = call.get('id')
-    key = _speculatable_key(source.tool_name, source.arguments)
-    target_key = _speculatable_key(call.get('name'), call.get('arguments'))
+    key = _speculatable_key(source.tool_name, source.arguments, workspace)
+    target_key = _speculatable_key(call.get('name'), call.get('arguments'), workspace)
     v_act = (key is not None and key == target_key
              and isinstance(target, str) and bool(target) and target not in authority.claimed_targets)
     if not v_act or key is None or not workspace.startswith('/'):
