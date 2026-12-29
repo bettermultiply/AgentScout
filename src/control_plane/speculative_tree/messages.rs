@@ -2194,9 +2194,10 @@ mod delivery_tests {
         model.speculation_kind = Some(ActionKind::ModelInference);
         model.authority = AuthorityState::Arrived;
         model.authority_outcome = Some(json!({"tool_calls": []}));
-        let task_id = tree.execution_id().to_owned();
-        tree.handle_action_started(&task_id, "authority", "target".into(), ActionKind::ToolExecution,
-            "bash".into(), None, json!({}), 3).unwrap();
+        tree.register_action("authority", "target".into(), ActionRecord {
+            action_kind: ActionKind::ToolExecution, name: "bash".into(), parent_action_id: None,
+            arguments: Some(json!({})), started_at_ms: None, progress: None,
+        }).unwrap();
         let lazy = tree.admit_chance("authority", "target", "bash", None, json!({}), None, Some(3)).unwrap();
         assert_eq!(tree.chance(&lazy).unwrap().authority, AuthorityState::NotRequested);
         let boundary = tree.tool_reuse_boundary(tree.branch(&winner).unwrap()).unwrap();
@@ -2214,12 +2215,17 @@ mod delivery_tests {
             audit: None, policy_error: None,
         }};
         let mut actions = ControlActions::default();
-        tree.complete_dispose(1, "authority".into(), vec![winner.clone()], Ok(ControlResult::Dispositions(vec![outcome])), &mut actions).unwrap();
-        assert!(tree.pending_acceptance.is_some());
+        tree.schedule(ControlOperation::Dispose("authority".into(), vec![winner.clone()]), &mut actions);
+        let (work_id, _) = actions.operations.pop().unwrap();
+        let actions = tree.complete_work(work_id, Ok(ControlResult::Dispositions(vec![outcome]))).unwrap();
+        assert_eq!(tree.pending_acceptance.as_ref().map(|pending| &pending.branch_id), Some(&winner));
+        assert!(actions.commands.iter().any(|command| matches!(command,
+            AgentCommand::PrepareAcceptance { branch_id, reuse_tool_result: Some(mappings), .. }
+                if branch_id == &winner && mappings[0]["target_action_id"] == "target")));
         tree.pending_acceptance.as_mut().unwrap().stage = AcceptanceStage::Committing {
             outcome: Acceptance::PartResults { results: vec![] }, kept_source_environment: false,
             previous_status: BranchStatus::Finished, accepted: true, yielded: None,
-            reuse: vec![reuse], model_output: None, validation_id: 1, yield_options: YieldOptions::default(),
+            reuse: vec![reuse], model_output: None, validation_id: work_id, yield_options: YieldOptions::default(),
         };
         let commands = tree.apply_command_result(&winner, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
         assert!(commands.iter().any(|command| matches!(command,
