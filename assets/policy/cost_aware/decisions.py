@@ -95,17 +95,16 @@ def predict_read_call(history, progress, content):
             draft = None
         if draft is not None:
             return draft
-    values = [json.dumps(dict(entry.arguments), sort_keys=True) for entry in reversed(history)
-              if entry.tool_name == 'read' and entry.status == ap.ActionStatus.SUCCEEDED
-              and safe_tool('read', entry.arguments)]
+    values = [(entry.tool_name, json.dumps(dict(entry.arguments), sort_keys=True)) for entry in reversed(history)
+              if entry.tool_name in ('read', 'bash') and entry.status == ap.ActionStatus.SUCCEEDED
+              and not entry.is_error and safe_tool(entry.tool_name, entry.arguments)]
     modes = Counter(values)
     if modes:
-        args = json.loads(modes.most_common(1)[0][0])
-    elif progress is None and CONFIG['bootstrap_read']:
-        args = {'path': CONFIG['bootstrap_read']}
-    else:
-        return None
-    return single_read([{'name': 'read', 'arguments': args}])
+        name, args = modes.most_common(1)[0][0]
+        return {'name': name, 'arguments': json.loads(args)}
+    if CONFIG['bootstrap_read']:
+        return single_read([{'name': 'read', 'arguments': {'path': CONFIG['bootstrap_read']}}])
+    return None
 
 
 def quote(rule, config, saved, policy_state, usage, tool_latency, inference_load, elapsed=0):

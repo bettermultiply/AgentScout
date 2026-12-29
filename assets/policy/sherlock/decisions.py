@@ -151,21 +151,39 @@ def _candidate_text(candidate: ap.CandidateFacts, candidate_results: Sequence[ap
     return ''
 
 
-def match(proposal: ap.ProposalView, candidate: ap.CandidateFacts, policy_config: Mapping[str, Any] | None = None) -> ap.Match:
+def match(proposal: ap.ProposalView, candidate: ap.CandidateFacts, policy_config: Mapping[str, Any] | None = None,
+          policy_state: ap.PolicyState | None = None) -> ap.Match | ap.WithState[ap.Match]:
     label = proposal.label
+    op_key = str(candidate.branch.execution_position.get('operation_id') or '')
+    verdicts = (policy_state or {}).get('sherlock.verdicts', {})
     if label == 'verifier':
         verdict, revised = _verdict(_candidate_text(candidate))
-        return ap.Match.incompatible({
+        result = ap.Match.incompatible({
             'role': 'verifier', 'verdict': verdict, 'revised_output': revised,
             'salvage_as_text': bool((policy_config or {}).get('salvage_as_text', False)),
         })
+        if not op_key:
+            return result
+        # JSON object order need not survive a controller round trip.
+        recent = sorted(verdicts.items(), key=lambda item: item[1].get('sequence', 0))
+        sequence = recent[-1][1].get('sequence', 0) + 1 if recent else 1
+        retained = dict([(key, value) for key, value in recent if key != op_key][-31:])
+        retained[op_key] = {
+            'verdict': verdict, 'revised_output': revised, 'sequence': sequence,
+            'original_output': str((proposal.provenance or {}).get('original_output', '')),
+        }
+        return ap.WithState(result, {'sherlock.verdicts': retained})
     if label != 'downstream':
         return ap.Match.incompatible({'reason': 'unknown proposal role'})
-    verifier = next((s for s in candidate.sibling_outputs if s.provenance and s.provenance.get('label') == 'verifier'), None)
-    if verifier is None or not verifier.is_finished:
+    verifier = next((s for s in candidate.sibling_outputs if s.is_finished and s.provenance and s.provenance.get('label') == 'verifier'), None)
+    if verifier is not None:
+        verdict, revised = _verdict(verifier.output_text)
+        original = str((verifier.provenance or {}).get('original_output', ''))
+    elif (cached := verdicts.get(op_key)) is not None:
+        verdict, revised = cached['verdict'], cached['revised_output']
+        original = cached.get('original_output', '')
+    else:
         return ap.Match.incompatible({'await_verifier': True})
-    verdict, revised = _verdict(verifier.output_text)
-    original = str((verifier.provenance or {}).get('original_output', ''))
     unchanged = bool(revised and revised == original)
     details = {'role': 'downstream', 'verdict': verdict}
     if verdict == 'success' or unchanged:
