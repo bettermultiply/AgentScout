@@ -21,7 +21,7 @@ from .verification_matcher import RunnerSpec, runner_spec_template
 
 _CONFIGS = ('pyproject.toml', 'pytest.ini', 'setup.cfg', 'tox.ini', 'Makefile',
             'Cargo.toml', 'package.json')
-_PYTHON_TEST_ENTRIES = ('tests/runtests.py', 'runtests.py')
+_PYTHON_TEST_ENTRIES = ('tests/runtests.py', 'runtests.py', 'bin/test')
 _ENTRY_PATTERNS = (*_PYTHON_TEST_ENTRIES, 'scripts/test*.sh')
 _CACHE_VERSION = 1
 
@@ -39,7 +39,21 @@ def _is_repo_file(path: Path) -> bool:
 def detect_python_test_entry(repo_root: str | Path) -> str | None:
     """Find a conventional Python test script without indexing or reading configs."""
     root = Path(repo_root).resolve()
-    return next((name for name in _PYTHON_TEST_ENTRIES if _is_repo_file(root / name)), None)
+    return next((name for name in _PYTHON_TEST_ENTRIES if _is_python_test_entry(root / name)), None)
+
+
+def _is_python_test_entry(path):
+    if not _is_repo_file(path):
+        return False
+    if path.suffix == '.py':
+        return True
+    try:
+        with path.open('rb') as stream:
+            shebang = stream.readline(256).rstrip()
+    except OSError:
+        return False
+    return bool(re.fullmatch(rb'#![ \t]*(?:\S*/)?(?:env[ \t]+(?:-S[ \t]+)?)?'
+                             rb'python(?:[23](?:\.\d+)?)?(?:[ \t]+.*)?', shebang))
 
 
 def detect_test_config(repo_root: str | Path) -> StaticTestConfig:
@@ -80,6 +94,8 @@ def detect_test_config(repo_root: str | Path) -> StaticTestConfig:
     entries = {}
     for pattern in _ENTRY_PATTERNS:
         for path in root.glob(pattern):
+            if pattern in _PYTHON_TEST_ENTRIES and not _is_python_test_entry(path):
+                continue
             if (digest := _entry_digest(path)) is not None:
                 entries[path.relative_to(root).as_posix()] = digest
     return StaticTestConfig(configs, entries)

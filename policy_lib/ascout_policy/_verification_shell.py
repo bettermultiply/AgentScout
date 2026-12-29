@@ -7,12 +7,12 @@ import posixpath
 import re
 import shlex
 
+from .shell_parse import iter_shell_tokens
+
 
 _WORD = r"(?:[\w./:@%+,=~-]|'[^'\n]*'|\"[^\"$`\\\n]*\")+"
 
 _TOKEN = re.compile(rf"2>&1|>>?|&&|;|\||\$\?|{_WORD}")
-
-_READONLY = {'grep', 'tail', 'head', 'sed', 'awk'}
 
 _PATH = re.compile(r'[\w./+-]+')
 
@@ -123,26 +123,28 @@ def _split_compound(command, workspace):
     return prefix, segments
 
 def _readonly_segment(segment):
-    from .info_match import is_readonly_action
-    from .shell_split import split_pipeline_stages
-    from .verification import _readonly_pipe_stage, _stage_words, is_non_mutating_verification
+    from .verification import is_non_mutating_verification
 
     segment = segment.strip()
     safe_segment, _ = _temporary_redirect(segment)
-    if is_non_mutating_verification(safe_segment) or is_readonly_action('bash', {'command': segment}):
+    if is_non_mutating_verification(safe_segment) or _readonly_observation(segment):
         return True
-    tokens = [word for word, _ in _words(safe_segment)]
-    stages = split_pipeline_stages(safe_segment) if '|' in tokens else ()
-    if len(stages) > 1 and is_readonly_action('bash', {'command': stages[0]}):
-        try:
-            return all((words := _stage_words(stage)) and _readonly_pipe_stage(words[0], words[1:])
-                       for stage in stages[1:])
-        except (ValueError, IndexError):
-            return False
+    tokens = [word for word, _ in _words(segment)]
     if tokens[:1] == ['echo'] and not any(token in {'>', '>>', '2>&1', '|', '&&', ';'} for token in tokens):
         return True
     return bool(re.fullmatch(r'echo[ \t]+(?:[\w.:-]+\s*)?=?\$\?|echo[ \t]+"[\w .:=/-]*\$\?[\w .:=/-]*"',
-                             safe_segment))
+                             segment))
+
+
+def _readonly_observation(segment):
+    from .info_match import is_readonly_action
+    from .verification import _readonly_filter_pipeline
+
+    if is_readonly_action('bash', {'command': segment}):
+        return True
+    pipe = next((token for token in iter_shell_tokens(segment) if token['operator'] == '|'), None)
+    return bool(pipe and is_readonly_action('bash', {'command': segment[:pipe.start()].rstrip()})
+                and _readonly_filter_pipeline(segment[pipe.end():].strip()))
 
 @dataclass(frozen=True)
 class _Shell:
@@ -154,7 +156,13 @@ class _Shell:
 def _shell(command, workspace):
     if any(c in command for c in '\n\r\0') or not posixpath.isabs(workspace):
         return None
-    tokens = _words(command)
+    from .verification import _readonly_filter_pipeline
+
+    pipe = next((token for token in iter_shell_tokens(command) if token['operator'] == '|'), None)
+    head = command if pipe is None else command[:pipe.start()]
+    if pipe and not _readonly_filter_pipeline(command[pipe.end():].strip()):
+        return None
+    tokens = _words(head)
     raw = [t[0] for t in tokens]
     prefix = ''
     cwd = posixpath.normpath(workspace)
@@ -177,27 +185,10 @@ def _shell(command, workspace):
         rest = rest[2:]
     if rest[:1] == ['2>&1']:
         rest = rest[1:]
-    while rest[:1] == ['|']:
-        end = next((i for i in range(1, len(rest)) if rest[i] in operators), len(rest))
-        stage = rest[1:end]
-        if not stage or stage[0] not in _READONLY:
-            return None
-        # grep pattern and line-count options only, never file operands.
-        args = tuple(shlex.split(' '.join(stage[1:])))
-        if stage[0] == 'grep':
-            flags = r'-(?:[EFivnqx]|[ABC][0-9]+)'
-            if not args or args[-1].startswith('-') or any(not re.fullmatch(flags, x) for x in args[:-1]):
-                return None
-        elif stage[0] in {'sed', 'awk'}:
-            from .verification import _readonly_pipe_stage
-            if not _readonly_pipe_stage(stage[0], list(args)):
-                return None
-        elif not (not args or re.fullmatch(r'-\d+', ' '.join(args)) or re.fullmatch(r'-n \d+', ' '.join(args))):
-            return None
-        rest = rest[end:]
     if rest and not (rest == ['&&', 'echo', 'EXIT=', '$?'] or rest == ['&&', 'echo', '$?']):
         return None
-    suffix = ' ' + command[tokens[split][1]:] if split < len(tokens) else ''
+    suffix_start = len(command[:tokens[split][1]].rstrip()) if split < len(tokens) else len(head.rstrip())
+    suffix = command[suffix_start:] if split < len(tokens) or pipe else ''
     if not argv:
         return None
     return _Shell(argv, cwd, prefix, suffix)
@@ -220,6 +211,8 @@ def _unsafe_redirect(command, workspace):
     return False
 
 def _temporary_redirect(command):
+    if any(token['operator'] == '|' for token in iter_shell_tokens(command)):
+        return command, ''  # A final redirect would belong to the filter, not the runner.
     match = re.search(r'[ \t]+(?:2>&1[ \t]+)?(?:>{1,2})[ \t]+(?:/tmp|/var/tmp)/[^\s;]+(?:[ \t]+2>&1)?[ \t]*$', command)
     if not match:
         return command, ''
@@ -242,7 +235,7 @@ def _legacy_command(command, workspace):
     batch = legacy._command(command)
     core = _shell(command, workspace)
     if core:
-        end = len(command) - len(core.suffix.removeprefix(' '))
+        end = len(command) - len(core.suffix)
         first = command[len(core.prefix):end].rstrip()
         inner = core.prefix + first
         signature = legacy.normalize_verification_command(inner)
