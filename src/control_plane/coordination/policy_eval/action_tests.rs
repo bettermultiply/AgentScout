@@ -90,6 +90,66 @@ fn request(tree: &SpeculativeTree, branch: &str, id: &str, name: &str) -> Before
 }
 
 #[test]
+fn effect_receives_workspace() {
+    use crate::control_plane::gateway::agent::protocol::AgentCommand;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = policy(dir.path());
+    fs::write(
+        dir.path().join("actions.py"),
+        r#"import ascout_policy as ap
+
+def admit():
+    return False
+
+def extent():
+    return ap.Extent.CONTINUE
+
+def effect(effect, workspace):
+    if effect.arguments['path'] == workspace + '/example.py':
+        return ap.Effect.allow()
+    return ap.Effect.deny('wrong workspace')
+
+def matched():
+    return ap.Match.incompatible()
+
+def discard():
+    return ap.Dispose({})
+"#,
+    )
+    .unwrap();
+    let engine = PolicyEngine::new("/usr/bin/python3".into(), Duration::from_secs(2)).unwrap();
+    let policy = engine.compile(&path).unwrap();
+    let mut tree = SpeculativeTree::with_workspace("agent", dir.path()).unwrap();
+    tree.create_authority("root", "prompt").unwrap();
+    tree.bind_local_policy(policy.digest(), policy.launch_modes());
+    let chance = tree
+        .admit_chance("root", "earlier", "model", Some("test".into()), json!({}), None, Some(10))
+        .unwrap();
+    let AgentCommand::StartCandidate { branch_id, .. } = tree
+        .create_candidate(&chance, Some("test".into()), &json!({"payload":{"kind":"model_output"}}))
+        .unwrap()
+    else {
+        panic!("expected a candidate")
+    };
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() }).unwrap();
+    let mut req = request(&tree, &branch_id, "effect-workspace", "bash");
+    req.admit = false;
+    req.arguments = json!({"path": dir.path().join("workspace/example.py")});
+    let (id, work) = tree.before_action(req).unwrap().operations.pop().unwrap();
+    let mut capabilities = RuntimeCapabilities::default();
+    capabilities.effect_protection.fs_cow = true;
+    let input = SpeculationCoordinator::prepare(&tree, &policy, &capabilities, &work, 200).unwrap();
+    let result = SpeculationCoordinator::default().perform(&policy, &engine, &NoRuntime, input);
+    let actions = tree.complete_work(id, result).unwrap();
+    let [AgentCommand::ResolvePending { outcome: Some(outcome), .. }] = actions.commands.as_slice() else {
+        panic!("expected an action reply")
+    };
+    assert_eq!(outcome["phase"], "execute", "{outcome}");
+}
+
+#[test]
 fn before_action_admit_failure_releases_authority_but_gate_failures_deny() {
     use crate::control_plane::gateway::agent::protocol::AgentCommand;
     use std::time::Duration;

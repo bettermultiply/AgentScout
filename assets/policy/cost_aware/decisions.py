@@ -23,7 +23,7 @@ def safe_tool(name, args, workspace=''):
     if name != 'read' and not (CONFIG['allow_workspace_writes'] and name in ('write', 'edit')):
         return False
     path = args.get('path')
-    if isinstance(path, str) and workspace and path.startswith('/'):
+    if isinstance(path, str) and workspace and path.startswith('/') and '..' not in path.split('/'):
         ws = posixpath.normpath(workspace); norm = posixpath.normpath(path)
         if norm.startswith(ws + '/') and not set(norm[len(ws) + 1:].split('/')).intersection({'', '..', '.git'}):
             args = dict(args); args['path'] = norm[len(ws) + 1:]
@@ -36,11 +36,10 @@ def safe_tool(name, args, workspace=''):
             and '\x00' not in path and keys[name].issuperset(args))
 
 
-def effect(effect):
-    workspace = ''
+def effect(effect, workspace=''):
     if effect.kind == 'action_effect_held':
         return {'decision': 'discard'}
-    if effect.domain is not None or not safe_tool(effect.tool, effect.arguments):
+    if effect.domain is not None or not safe_tool(effect.tool, effect.arguments, workspace):
         return ap.Effect.deny('not a declared read or a workspace CoW operation')
     return ap.Effect.allow()
 
@@ -72,11 +71,11 @@ def output_text(raw):
     return output_text('\n'.join(part['text'] for part in content))
 
 
-def single_safe_call(calls):
+def single_safe_call(calls, workspace=''):
     if not isinstance(calls, (tuple, list)) or len(calls) != 1 or not isinstance(calls[0], dict):
         return None
     call = calls[0]; args = call.get('arguments')
-    if isinstance(args, dict) and safe_tool(call.get('name'), args):
+    if isinstance(args, dict) and safe_tool(call.get('name'), args, workspace):
         return {'name': call.get('name'), 'arguments': args}
     return None
 
@@ -84,26 +83,26 @@ def single_safe_call(calls):
 single_read = single_safe_call
 
 
-def predict_read_output(arguments, history):
+def predict_read_output(arguments, history, workspace=''):
     values = (output_text(entry.output_text) for entry in reversed(history)
-              if safe_tool(entry.tool_name, entry.arguments) and entry.arguments == arguments
+              if safe_tool(entry.tool_name, entry.arguments, workspace) and entry.arguments == arguments
               and entry.status == ap.ActionStatus.SUCCEEDED and not entry.is_error)
     modes = Counter(value for value in values if value is not None)
     return modes.most_common(1)[0][0] if modes else None
 
 
-def predict_read_call(history, progress, content):
+def predict_read_call(history, progress, content, workspace=''):
     if progress is not None and progress.tool_names and not (len(progress.tool_names) == 1 and progress.tool_names[0] in ('read', 'bash')):
         return None
     if progress is not None and len(progress.tool_names) == 1 and progress.tool_names[0] in ('read', 'bash') and content is not None and not getattr(content, 'source_truncated', getattr(content, 'truncated', False)):
         try:
-            draft = single_safe_call([{'name': progress.tool_names[0], 'arguments': json.loads(content.toolcall)}])
+            draft = single_safe_call([{'name': progress.tool_names[0], 'arguments': json.loads(content.toolcall)}], workspace)
         except ValueError:
             draft = None
         if draft is not None:
             return draft
     if not history and progress is None and CONFIG['bootstrap_read']:
-        return single_read([{'name': 'read', 'arguments': {'path': CONFIG['bootstrap_read']}}])
+        return single_read([{'name': 'read', 'arguments': {'path': CONFIG['bootstrap_read']}}], workspace)
     return None
 
 
@@ -116,8 +115,8 @@ def passes(estimate):
     return estimate is not None and not estimate['uncertain_cost'] and estimate['margin'] >= -1e-12
 
 
-def evaluate(rule, policy_state, model_usage, tool_latency, inference_load, capabilities, elapsed=0):
-    config = settings(capabilities)
+def evaluate(rule, policy_state, model_usage, tool_latency, inference_load, capabilities, elapsed=0, policy_config=None):
+    config = settings(capabilities, policy_config)
     if killed(config, model_usage) or policy_state.get('cost_aware.slo_killed'):
         return None
     if policy_state.get('cost_aware.low_streak', {}).get(rule, 0) >= config['low_bound_streak']:
@@ -126,31 +125,36 @@ def evaluate(rule, policy_state, model_usage, tool_latency, inference_load, capa
                  usage_sample(policy_state, model_usage), tool_latency, inference_load, elapsed)
 
 
-def admit_tool(op, history, runtime, policy_state, model_usage, tool_latency, inference_load, capabilities):
-    if (CONFIG['model'] not in runtime.models or not safe_tool(op.name, op.arguments)
-            or predict_read_output(op.arguments, history) is None):
+def admit_tool(op, history, runtime, policy_state, model_usage, tool_latency, inference_load, capabilities,
+               workspace='', policy_config=None):
+    config = settings(capabilities, policy_config)
+    if (config['model'] not in runtime.models or not safe_tool(op.name, op.arguments, workspace)
+            or predict_read_output(op.arguments, history, workspace) is None):
         return False
     usage = usage_sample(policy_state, model_usage)
-    estimate = evaluate(TOOL, policy_state, model_usage, tool_latency, inference_load, capabilities)
+    estimate = evaluate(TOOL, policy_state, model_usage, tool_latency, inference_load, capabilities,
+                        policy_config=policy_config)
     return ap.WithState(passes(estimate), {'cost_aware.usage': usage})
 
 
 def admit_model(history, in_flight_inference, in_flight_content, policy_state, model_usage,
-                tool_latency, inference_load, capabilities):
+                tool_latency, inference_load, capabilities, workspace='', policy_config=None):
     elapsed = in_flight_inference.elapsed_ms if in_flight_inference is not None else 0
     names = in_flight_inference.tool_names if in_flight_inference is not None else ()
     if names and names != ('read',) and not (len(names) == 1 and names[0] == 'bash'):
         return False
-    estimate = evaluate(MODEL, policy_state, model_usage, tool_latency, inference_load, capabilities, elapsed / 1000)
-    if passes(estimate) and predict_read_call(history, in_flight_inference, in_flight_content) is not None:
+    estimate = evaluate(MODEL, policy_state, model_usage, tool_latency, inference_load, capabilities,
+                        elapsed / 1000, policy_config)
+    if passes(estimate) and predict_read_call(history, in_flight_inference, in_flight_content, workspace) is not None:
         return True
     if elapsed < CONFIG['max_recheck_ms'] and not (killed(CONFIG, model_usage) or policy_state.get('cost_aware.slo_killed')):
         return ap.Admit.recheck(CONFIG['recheck_ms'])
     return False
 
 
-def select(pending_chances, scheduling, policy_state, model_usage, tool_latency, inference_load, capabilities):
-    config = settings(capabilities)
+def select(pending_chances, scheduling, policy_state, model_usage, tool_latency, inference_load, capabilities,
+           policy_config=None):
+    config = settings(capabilities, policy_config)
     usage = usage_sample(policy_state, model_usage)
     if killed(config, model_usage) or policy_state.get('cost_aware.slo_killed'):
         return ap.WithState([], {'cost_aware.slo_killed': True})
@@ -183,30 +187,33 @@ def proposal(chance, task_id, payload, estimate, elapsed, model=None):
          'elapsed': elapsed, 'estimate': estimate, 'prediction': payload}))])
 
 
-def predict_tool(chance, task_id, history, runtime, policy_state, model_usage, tool_latency, inference_load, capabilities):
-    model = CONFIG['model']
-    if model not in runtime.models or not safe_tool(chance.name, chance.arguments):
+def predict_tool(chance, task_id, history, runtime, policy_state, model_usage, tool_latency, inference_load, capabilities,
+                 workspace='', policy_config=None):
+    model = settings(capabilities, policy_config)['model']
+    if model not in runtime.models or not safe_tool(chance.name, chance.arguments, workspace):
         return ap.Abstain('unconfigured model or inadmissible read')
-    text = predict_read_output(chance.arguments, history)
-    estimate = evaluate(TOOL, policy_state, model_usage, tool_latency, inference_load, capabilities)
+    text = predict_read_output(chance.arguments, history, workspace)
+    estimate = evaluate(TOOL, policy_state, model_usage, tool_latency, inference_load, capabilities,
+                        policy_config=policy_config)
     if text is None or not passes(estimate):
         return ap.Abstain('no usable history or EV downgrade')
     return proposal(chance, task_id, ap.ToolOutput(text), estimate, 0, model)
 
 
 def predict_model(chance, task_id, history, in_flight_inference, in_flight_content, policy_state,
-                  model_usage, tool_latency, inference_load, capabilities):
+                  model_usage, tool_latency, inference_load, capabilities, workspace='', policy_config=None):
     elapsed = in_flight_inference.elapsed_ms / 1000 if in_flight_inference is not None else 0
-    call = predict_read_call(history, in_flight_inference, in_flight_content)
-    estimate = evaluate(MODEL, policy_state, model_usage, tool_latency, inference_load, capabilities, elapsed)
+    call = predict_read_call(history, in_flight_inference, in_flight_content, workspace)
+    estimate = evaluate(MODEL, policy_state, model_usage, tool_latency, inference_load, capabilities,
+                        elapsed, policy_config)
     if call is None or not passes(estimate):
         return ap.Abstain('no admissible prediction or EV downgrade')
     return proposal(chance, task_id, {'kind': 'predicted_tool_calls', 'tool_calls': [call]}, estimate, elapsed)
 
 
 def rebalance(active, paused, scheduling, policy_state, model_usage, tool_latency, inference_load,
-              in_flight_inference=None, in_flight_content=None, capabilities=None):
-    config = settings(capabilities)
+              in_flight_inference=None, in_flight_content=None, capabilities=None, workspace='', policy_config=None):
+    config = settings(capabilities, policy_config)
     usage = usage_sample(policy_state, model_usage)
     kill = killed(config, model_usage) or policy_state.get('cost_aware.slo_killed', False)
     saved = read_posterior(capabilities)
@@ -218,14 +225,14 @@ def rebalance(active, paused, scheduling, policy_state, model_usage, tool_latenc
     stream_conflict = bool(stream_names and not (len(stream_names) == 1 and stream_names[0] in ('read', 'bash')))
     stream_complete = False
     actual_stream = None
-    if not stream_conflict and in_flight_content is not None and in_flight_content.toolcall:
+    if stream_names and not stream_conflict and in_flight_content is not None and in_flight_content.toolcall:
         try:
             parsed = json.loads(in_flight_content.toolcall)
         except ValueError:
             pass  # Partial tool arguments are normal during streaming.
         else:
             stream_complete = True
-            actual_stream = single_safe_call([{'name': stream_names[0], 'arguments': parsed}])
+            actual_stream = single_safe_call([{'name': stream_names[0], 'arguments': parsed}], workspace)
             stream_conflict = actual_stream is None
     for branch in (*active, *paused):
         if kill or stream_conflict:
@@ -238,7 +245,7 @@ def rebalance(active, paused, scheduling, policy_state, model_usage, tool_latenc
         trial = provenance['extra']
         rule = trial['rule']
         if rule == MODEL and stream_complete:
-            expected = single_read((trial.get('prediction') or {}).get('tool_calls', ()))
+            expected = single_read((trial.get('prediction') or {}).get('tool_calls', ()), workspace)
             if actual_stream != expected:
                 actions.append(ap.RebalanceAction(branch.branch_id, ap.RebalanceOp.PREEMPT))
                 continue
@@ -270,12 +277,12 @@ def semantic_json_equal(left, right):
         return False
 
 
-def tier(rule, predicted, actual):
+def tier(rule, predicted, actual, workspace=''):
     if rule == MODEL:
-        expected = single_read(predicted.get('tool_calls'))
+        expected = single_read(predicted.get('tool_calls'), workspace)
         if expected is None or not isinstance(actual.get('tool_calls'), (tuple, list)):
             return None
-        observed = single_read(actual['tool_calls'])
+        observed = single_read(actual['tool_calls'], workspace)
         if observed == expected:
             return 1
         # Read's omitted defaults are equivalent to the explicit first-line offset.
@@ -312,12 +319,12 @@ def match_prediction(proposal, authority, candidate, candidate_results, action_f
     actual = {'tool_calls': authority.tool_calls} if rule == MODEL else authority.result
     if not isinstance(actual, dict):
         return ap.Match.incompatible()
-    result = tier(rule, proposal.payload, actual)
+    result = tier(rule, proposal.payload, actual, workspace)
     details = {'tier': result, 'rule': rule}
     reuse = []
     if result and rule == MODEL and candidate.tool_reuse_eligible and authority.tool_calls:
         target = authority.tool_calls[0].get('id')
-        expected = single_read(proposal.payload.get('tool_calls'))
+        expected = single_read(proposal.payload.get('tool_calls'), workspace)
         if target and target not in authority.claimed_targets:
             for entry in candidate_results:
                 if expected is not None and ((CONFIG.get('allow_readonly_bash') and entry.tool_name == expected['name']) or entry.tool_name == 'read') and entry.status == ap.ActionStatus.SUCCEEDED:

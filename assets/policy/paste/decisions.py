@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -296,8 +297,16 @@ def extent(result_facts: ap.ResultFacts) -> ap.Extent:
     return ap.Extent.STOP if result_facts.completed_tools else ap.Extent.CONTINUE
 
 
-def effect(effect: ap.EffectAction, policy_config) -> ap.Effect:
-    workspace = ""
+def _strip_workspace(path: str, workspace: str) -> str:
+    if workspace and path.startswith("/") and ".." not in path.split("/"):
+        ws = posixpath.normpath(workspace)
+        norm = posixpath.normpath(path)
+        if norm == ws or norm.startswith(ws.rstrip("/") + "/"):
+            return norm[len(ws):].lstrip("/") or "."
+    return path
+
+
+def effect(effect: ap.EffectAction, policy_config, workspace: str = "") -> ap.Effect:
     tool = effect.tool
     external = tool in policy_config.get("readonly_external_tools", ())
     if effect.domain or effect.method:
@@ -305,39 +314,19 @@ def effect(effect: ap.EffectAction, policy_config) -> ap.Effect:
     if tool not in _WORKSPACE and not external:
         return ap.Effect.block("undeclared tool")
     args = effect.arguments
-    command = str(args.get("command", ""))
-    paths = (str(args.get(key, "")) for key in ("path", "cwd", "command", "token_file", "credential_file"))
-    if workspace:
-        import posixpath
-        ws = posixpath.normpath(workspace)
-        command = re.sub(re.escape(ws) + r"(?:/[^\s;&|'\"]*)?", lambda m: "." if m.group(0) == ws else m.group(0)[len(ws) + 1:], command)
-    if workspace:
-        import posixpath
-        ws = posixpath.normpath(workspace)
-        def relative(value):
-            for token in re.findall(r"/[^\s;&|'\"]+", value):
-                norm = posixpath.normpath(token)
-                if norm == ws or norm.startswith(ws + "/"):
-                    value = value.replace(token, "." if norm == ws else norm[len(ws) + 1:])
-            return value
-        paths = (relative(str(args.get(key, ""))) for key in ("path", "cwd", "command", "token_file", "credential_file"))
-    if any(_SHARED.search(value) for value in paths) or args.get("token_file") or args.get("credential_file"):
+    command = re.sub(r"(?<![^\s=;&|'\"])/[^\s;&|'\"]*",
+                     lambda match: _strip_workspace(match[0], workspace), str(args.get("command", "")))
+    paths = [_strip_workspace(str(args.get(key, "")), workspace) for key in ("path", "cwd")]
+    if any(_SHARED.search(value) for value in (*paths, command)) or args.get("token_file") or args.get("credential_file"):
         return ap.Effect.block("credential or shared path")
-    command_for_test = re.sub(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|[^;&]+?)\s*&&\s*", "", command)
-    if tool == "bash" and _TEST.match(command_for_test) and ".." not in command.split():
-        return ap.Effect.allow()
-    if _NETWORK.search(command) or re.search(r"(?:^|[\s='\"])(?:/[^\s;&|]+|\.\./)", command):
+    if any(path.startswith("/") or ".." in path.split("/") for path in paths):
+        return ap.Effect.block("path is not workspace relative")
+    shell_paths = re.split(r"[\s=;&|'\"]+", command)
+    if _NETWORK.search(command) or any(path.startswith("/") or ".." in path.split("/") for path in shell_paths):
         return ap.Effect.block("external network or non-workspace shell path")
-    for key in ("path", "cwd"):
-        path = str(args.get(key, ""))
-        if workspace:
-            import posixpath
-            ws = posixpath.normpath(workspace)
-            norm = posixpath.normpath(path)
-            if norm == ws or norm.startswith(ws + "/"):
-                path = norm[len(ws) + 1:]
-        if path.startswith("/") or ".." in path.split("/"):
-            return ap.Effect.block("path is not workspace relative")
+    command_for_test = re.sub(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|[^;&]+?)\s*&&\s*", "", command)
+    if tool == "bash" and _TEST.match(command_for_test):
+        return ap.Effect.allow()
     if tool == "bash" and is_readonly_bash(command):
         return ap.Effect.allow()
     if tool == "bash":

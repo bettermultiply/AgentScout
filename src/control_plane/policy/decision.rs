@@ -244,7 +244,7 @@ impl Decision {
             Self::Extent => &[Branch, PolicyState],
             Self::Predict => &[UserTask, Branch, Workspace, Runtime, PolicyState],
             Self::Launch => &[Branch, PolicyState],
-            Self::Effect => &[UserTask, Branch, Runtime, PolicyState],
+            Self::Effect => &[UserTask, Branch, Workspace, Runtime, PolicyState],
             Self::Match => &[UserTask, Branch, Workspace, PolicyState],
             Self::Dispose => &[UserTask, Workspace, PolicyState],
             Self::OnTaskEnd => &[],
@@ -276,6 +276,7 @@ impl Decision {
             ],
             Self::Rebalance => &[
                 UserTask,
+                Workspace,
                 ActionWrites,
                 ActionReads,
                 ActionNetAccesses,

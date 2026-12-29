@@ -148,6 +148,7 @@ def predict(chance: ap.ChanceInfo, history: ap.History, policy_state: ap.PolicyS
         if not isinstance(item,Mapping): continue
         typ=str(item.get('type') or ''); args=item.get('args') if isinstance(item.get('args'),Mapping) else {}; sig=json.dumps([typ,_plain(args)],sort_keys=True)
         if typ and _is_readonly(typ,policy_config,args) and sig not in seen and len(proposals)<k:
+            seen.add(sig)
             if chance.action_kind == 'tool_execution':
                 observation = str(item.get('observation', ''))
                 if not observation:

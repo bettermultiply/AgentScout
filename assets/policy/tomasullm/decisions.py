@@ -18,17 +18,12 @@ def _read_key(tool: str | None, arguments: Any, workspace: str = '') -> tuple[st
         return None
     path = arguments.get('path')
     if isinstance(path, str) and path.startswith('/') and workspace:
-        ws = normpath(workspace); norm = normpath(path)
-        if not norm.startswith(ws + '/'):
-            return None
-        relative = norm[len(ws) + 1:]
-        if set(relative.split('/')).intersection({'', '.', '..', '.git'}):
-            return None
-        arguments = dict(arguments)
-        arguments['path'] = relative
-        path = relative
+        ws = normpath(workspace)
+        norm = normpath(path)
+        if norm.startswith(ws + '/') and '..' not in path.split('/'):
+            path = norm[len(ws) + 1:]
     if (not isinstance(path, str) or '\x00' in path
-            or any(part in ('.', '..') for part in path.split('/'))
+            or any(part in ('', '.', '..', '.git') for part in path.split('/'))
             or path.startswith(('~', '@'))):
         return None
     for key, minimum in (('offset', 1), ('limit', 0)):
@@ -175,8 +170,7 @@ def extent_runahead(progress: ap.Progress, semantic_facts: ap.SemanticFacts, res
     return ap.Extent.STOP
 
 
-def effect_runahead(effect: ap.EffectAction) -> ap.Effect:
-    workspace = ''
+def effect_runahead(effect: ap.EffectAction, workspace: str = '') -> ap.Effect:
     if effect.kind == 'tool_execution' and effect.domain is None and _speculatable_key(effect.tool, effect.arguments, workspace):
         return ap.Effect.allow('workspace read or readonly bash')
     return ap.Effect.deny('unverifiable_or_external_effect')

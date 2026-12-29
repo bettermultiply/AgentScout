@@ -21,9 +21,11 @@ rules:
     admit:
       include: [{kind: tool, name: read, max_depth: 1}, {kind: tool, name: bash, max_depth: 1}]
       function: admit_tool
+      policy_config: {model: deepseek/deepseek-flash}
       history: {mode: transcript_tail, max_entries: 48}
     predict:
       function: predict_tool
+      policy_config: {model: deepseek/deepseek-flash}
       history: {mode: transcript_tail, max_entries: 48}
     launch: eager
     extent:
@@ -42,9 +44,11 @@ rules:
     admit:
       include: [{kind: model_inference, max_depth: 1}]
       function: admit_model
+      policy_config: {model: deepseek/deepseek-flash}
       history: {mode: transcript_tail, max_entries: 48}
     predict:
       function: predict_model
+      policy_config: {model: deepseek/deepseek-flash}
       history: {mode: transcript_tail, max_entries: 48}
     launch: eager
     extent: {max_steps: 1, stop_at: model_inference}
