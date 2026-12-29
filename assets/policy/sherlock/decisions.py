@@ -30,9 +30,14 @@ def _graph_order(graph: Mapping[str, Any], k: int) -> list[str]:
     return order[:max(0, int(k))]
 
 
-def admit(op: ap.AdmitOp, policy_config: Mapping[str, Any] | None = None) -> bool:
+def admit(op: ap.AdmitOp, policy_config: Mapping[str, Any] | None = None, policy_state: ap.PolicyState | None = None) -> bool | ap.WithState:
     cfg = policy_config or {}
     graph = cfg.get('graph', {})
+    if not graph:
+        state = policy_state or {}
+        count = int(state.get('sherlock.verified_count', 0))
+        limit = max(0, int(cfg.get('k', 2)))
+        return ap.WithState(True, {'sherlock.verified_count': count + 1}) if count < limit else False
     selected = _graph_order(graph, int(cfg.get('k', 0))) if isinstance(graph, Mapping) else []
     node = str(op.arguments.get('node_id') or op.arguments.get('node') or '')
     return not selected or node in selected
@@ -68,7 +73,7 @@ def predict(chance: ap.ChanceInfo, policy_config: Mapping[str, Any]) -> ap.Predi
     return ap.PredictBatch([
         ap.Proposal(
             model=model,
-            provenance=ap.Provenance('sherlock', 'verifier', extra={'validator': name, 'utility': utilities, 'advantage': advantages}),
+            thinking=str(policy_config.get('verifier_thinking', 'low')),
             candidate_guidance=(
                 'Verify the previous step output. Return ONLY a raw JSON object: '
                 '{"verdict":"success"|"fail","revised_output":""}. Do not wrap in markdown.'
@@ -76,7 +81,7 @@ def predict(chance: ap.ChanceInfo, policy_config: Mapping[str, Any]) -> ap.Predi
         ),
         ap.Proposal(
             model=str(policy_config.get('executor_model', 'deepseek/deepseek-flash')),
-            provenance=ap.Provenance('sherlock', 'downstream', extra={'extent_budget': policy_config.get('budget', 0)}),
+            thinking=str(policy_config.get('downstream_thinking', 'low')),
             candidate_guidance='Execute downstream steps speculatively using the preceding output.',
         ),
     ])

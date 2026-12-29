@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 import ascout_policy as ap
 from ascout_policy.guards import is_readonly_bash
-from narrowing import command_region, narrow, choose_rung, affordable
+from narrowing import command_region, narrow, choose_rung, affordable, contains
 _GRID=(0,200,400,800); _RO={'read','pytest','web','sql','bash','grep','glob'}
 
 
@@ -37,18 +37,19 @@ def admit(op: ap.AdmitOp, in_flight_inference: ap.InFlightInference | None = Non
     result = True if index == len(_GRID) - 1 else ap.Admit.admit_and_recheck(recheck_ms)
     return ap.WithState(result, {'swan_grid': grid})
 
-def predict(chance: ap.ChanceInfo, in_flight_content: ap.InFlightContent|None, in_flight_inference: ap.InFlightInference|None, session_reusable_tools: Sequence[ap.ToolRecord], capabilities: ap.Capabilities|None, policy_config: Mapping[str,Any])->ap.PredictBatch|ap.Abstain:
+def predict(chance: ap.ChanceInfo, in_flight_content: ap.InFlightContent|None, in_flight_inference: ap.InFlightInference|None, session_reusable_tools: Sequence[ap.ToolRecord], capabilities: ap.Capabilities|None, policy_config: Mapping[str,Any], history: ap.History, user_task: ap.UserTask)->ap.PredictBatch|ap.Abstain:
     content=in_flight_content
     context=(content.text or content.thinking or content.toolcall) if content else ''
+    recent='\n'.join(f'{getattr(x, "tool_name", None) or getattr(x, "kind", "")}: {getattr(x, "arguments", {})}' for x in list(history)[-12:])
+    prompts=getattr(user_task, 'prompts', ()) or ()
+    task='\n'.join(str(x) for x in prompts)
     calls=[]; provider,_,model=str(policy_config.get('model','deepseek/deepseek-flash')).partition('/')
     if capabilities and context:
         prompt = (
-            'From the in-flight inference context, predict one read-only probe broader than the likely next tool call. '
-            'For a ranged file read, probe the whole file with read or bash cat. For a single pytest test, '
-            'probe the whole test file with bash pytest. Never predict a write or unrelated command. '
-            'Return only a raw JSON object in the form {"name":"read"|"bash","arguments":{...}}. '
-            'Use "path" for read or "command" for bash. No Markdown or prose.\n\n'
-            f'Inference context:\n{context[-12000:]}'
+            'Predict one wider read-only probe for the next tool call using the real task and recent context. '
+            'Use a whole file read/cat for a ranged read, or the whole test file for a single pytest target. '
+            'Return only raw JSON: {"name":"read"|"bash","arguments":{...}}. Never write or use unrelated paths.\n'
+            f'User task:\n{task[-4000:]}\nRecent history:\n{recent}\nIn-flight inference:\n{context[-12000:]}'
         )
         try:
             r=capabilities.model_complete({'provider':provider,'model':model,'prompt':prompt,'max_tokens':1024})
@@ -66,12 +67,14 @@ def predict(chance: ap.ChanceInfo, in_flight_content: ap.InFlightContent|None, i
     last_edit=int(policy_config.get('last_edit_ms',0)); requested=None
     if calls:
         c=calls[0]; requested=(str(c.get('name') or c.get('tool_name') or ''),c.get('arguments') or {})
-    if requested is None:
-        for rec in session_reusable_tools:
-            if (rec.started_at_ms or rec.timestamp_ms)>=last_edit and rec.arguments and _allows_tool(rec.tool_name, rec.arguments):
-                requested=(str(rec.tool_name),dict(rec.arguments)); break
-    if requested is None: return ap.Abstain('no tool prediction')
+    if requested is None: return ap.Abstain('no_wide_probe')
     name,args=requested
+    requested_region=command_region(name,args)
+    for rec in session_reusable_tools:
+        if (rec.started_at_ms or rec.timestamp_ms) >= last_edit and rec.arguments and rec.tool_name == name:
+            covered=command_region(name, rec.arguments)
+            if contains(name, requested_region, covered):
+                return ap.Abstain('already_covered')
     rungs=policy_config.get('rungs') or []
     rung=choose_rung(rungs,policy_config.get('spec_cost',1),float(policy_config.get('confidence',1))) if rungs else None
     if rung and affordable(rung.get('cost'),policy_config.get('spec_cost',1)): args=dict(rung.get('arguments',args))

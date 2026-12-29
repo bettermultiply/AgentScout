@@ -24,6 +24,7 @@ rules:
     launch: eager
     predict:
       function: predict
+      history: {mode: transcript_tail, max_entries: 12}
       policy_config:
         model: deepseek/deepseek-flash
     extent:
@@ -49,6 +50,7 @@ rules:
     launch: lazy
     predict:
       function: predict
+      history: {mode: transcript_tail, max_entries: 12}
       policy_config:
         model: deepseek/deepseek-flash
     extent:

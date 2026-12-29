@@ -49,7 +49,7 @@ def _dispatch_weight(tool: str | None, arguments: Mapping[str, Any]) -> int:
             weights.append(30)
         elif binary in ('mypy', 'pyright', 'ruff', 'flake8', 'eslint', 'tsc'):
             weights.append(3)
-        elif binary in ('rg', 'grep', 'find', 'cat', 'head', 'tail', 'ls'):
+        elif binary in ('rg', 'grep', 'find', 'cat', 'head', 'tail', 'ls', 'git', 'sed'):
             weights.append(1)
         else:
             weights.append(5)
@@ -83,13 +83,15 @@ def select_weighted(
 
 
 def admit_tool_runahead(op: ap.AdmitOp, branch: ap.BranchView, policy_config: Mapping[str, Any]) -> bool:
+    if op.name != 'bash' or (branch.assumption_depth == 0 and _dispatch_weight(op.name, op.arguments) < 5):
+        return False
     if branch.assumption_depth >= policy_config['chain_depth']:
         return False
-    if _speculatable_key(op.name, op.arguments) is not None:
-        return True
-    # This command is the parent's real call, never a candidate execution request.
-    command = op.arguments.get('command')
-    return op.name == 'bash' and isinstance(command, str) and workspace_shell_boundary(command) and bool(command.strip())
+    return _speculatable_key(op.name, op.arguments) is not None or (
+        isinstance(op.arguments.get('command'), str)
+        and workspace_shell_boundary(op.arguments['command'])
+        and bool(op.arguments['command'].strip())
+    )
 
 
 def admit_model_draft(branch: ap.BranchView) -> bool:
