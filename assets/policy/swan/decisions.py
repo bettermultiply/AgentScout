@@ -3,14 +3,27 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 import ascout_policy as ap
-from narrowing import command_region, narrow, output_for, choose_rung, affordable
+from ascout_policy.guards import is_readonly_bash
+from narrowing import command_region, narrow, choose_rung, affordable
 _GRID=(0,200,400,800); _RO={'read','pytest','web','sql','bash','grep','glob'}
+
+
+def _allows_tool(name: str | None, args: Mapping[str, Any]) -> bool:
+    if name == 'bash':
+        return is_readonly_bash(args.get('command')) or command_region('bash', args).get('kind') == 'pytest'
+    return name in _RO
+
+
+def effect(effect: ap.EffectAction) -> ap.Effect:
+    if _allows_tool(effect.tool, effect.arguments):
+        return ap.Effect.allow()
+    return ap.Effect.deny('swan_probe_requires_read_or_pytest')
 
 def admit(op: ap.AdmitOp, in_flight_inference: ap.InFlightInference | None = None,
           policy_config: Mapping[str, Any] | None = None,
           policy_state: ap.PolicyState | None = None) -> bool | dict[str, Any] | ap.WithState:
     if op.kind == 'tool_execution':
-        return op.name in _RO
+        return _allows_tool(op.name, op.arguments)
     if op.kind != 'model_inference' or not op.action_id:
         return False
     recheck_ms = int((policy_config or {}).get('recheck_ms', 300))
@@ -30,8 +43,10 @@ def predict(chance: ap.ChanceInfo, in_flight_content: ap.InFlightContent|None, i
     calls=[]; provider,_,model=str(policy_config.get('model','deepseek/deepseek-flash')).partition('/')
     if capabilities and context:
         prompt = (
-            'Predict the next tool call from the inference context below. Return only a JSON object '
-            'in the form {"name":"read"|"bash", "arguments":{...}}. '
+            'From the in-flight inference context, predict one read-only probe broader than the likely next tool call. '
+            'For a ranged file read, probe the whole file with read or bash cat. For a single pytest test, '
+            'probe the whole test file with bash pytest. Never predict a write or unrelated command. '
+            'Return only a raw JSON object in the form {"name":"read"|"bash","arguments":{...}}. '
             'Use "path" for read or "command" for bash. No Markdown or prose.\n\n'
             f'Inference context:\n{context[-12000:]}'
         )
@@ -45,20 +60,22 @@ def predict(chance: ap.ChanceInfo, in_flight_content: ap.InFlightContent|None, i
             if isinstance(r,Mapping):
                 calls=[c for c in (r.get('tool_calls') or [r]) if isinstance(c,Mapping)
                        and (c.get('name') or c.get('tool_name')) in ('read','bash')
-                       and isinstance(c.get('arguments'),Mapping)][:1]
+                       and isinstance(c.get('arguments'),Mapping)
+                       and _allows_tool(c.get('name') or c.get('tool_name'), c['arguments'])][:1]
         except Exception: pass
     last_edit=int(policy_config.get('last_edit_ms',0)); requested=None
     if calls:
         c=calls[0]; requested=(str(c.get('name') or c.get('tool_name') or ''),c.get('arguments') or {})
     if requested is None:
         for rec in session_reusable_tools:
-            if (rec.started_at_ms or rec.timestamp_ms)>=last_edit and rec.tool_name in _RO and rec.arguments:
+            if (rec.started_at_ms or rec.timestamp_ms)>=last_edit and rec.arguments and _allows_tool(rec.tool_name, rec.arguments):
                 requested=(str(rec.tool_name),dict(rec.arguments)); break
     if requested is None: return ap.Abstain('no tool prediction')
     name,args=requested
     rungs=policy_config.get('rungs') or []
     rung=choose_rung(rungs,policy_config.get('spec_cost',1),float(policy_config.get('confidence',1))) if rungs else None
     if rung and affordable(rung.get('cost'),policy_config.get('spec_cost',1)): args=dict(rung.get('arguments',args))
+    if not _allows_tool(name, args): return ap.Abstain('unsafe probe')
     return ap.PredictBatch([ap.Proposal({'kind':'predicted_tool_calls','tool_calls':[{'name':name,'arguments':dict(args)}]},ap.Provenance('swan','probe'))])
 
 def extent(progress: ap.Progress,result_facts: ap.ResultFacts,semantic_facts: ap.SemanticFacts)->ap.Extent: return ap.Extent.CONTINUE if semantic_facts.next_action_name in _RO else ap.Extent.STOP
@@ -69,12 +86,17 @@ def match(authority: ap.CandidateFacts, authority_suffix: ap.AuthoritySuffix, ca
     available=[c for c in calls if c.get('id') not in authority.claimed_targets]
     if not available: return ap.Match.incompatible({'derived':False,'reason':'claimed target'})
     target=available[0]; tool=str(target.get('name') or target.get('tool_name') or '')
-    requested=command_region(tool,target.get('arguments') or {})
+    args=target.get('arguments') or {}
+    if not _allows_tool(tool, args): return ap.Match.incompatible({'derived':False})
+    requested=command_region(tool,args,workspace=workspace)
     for rec in tuple(candidate_results)+tuple(authority_observations):
-        if rec.tool_name!=tool or rec.source_truncated or rec.status is not ap.ActionStatus.SUCCEEDED or not action_freshness.is_fresh(rec.action_id): continue
+        if rec.tool_name!=tool or rec.is_error or rec.source_truncated or rec.status is not ap.ActionStatus.SUCCEEDED or not action_freshness.is_fresh(rec.action_id): continue
         raw=rec.result if isinstance(rec.result,Mapping) else {}
-        region=raw.get('region') if isinstance(raw.get('region'),Mapping) else command_region(tool,rec.arguments)
-        value=narrow(tool,requested,{'region':region,'result':raw.get('result',rec.output_text or rec.result),'source_truncated':rec.source_truncated})
+        region=raw.get('region') if tool != 'bash' and isinstance(raw.get('region'),Mapping) else command_region(tool,rec.arguments,workspace=workspace)
+        result = raw.get('result', raw if isinstance(raw.get('tests'), (list, tuple)) else rec.output_text or rec.result)
+        if tool == 'bash' and region.get('kind') == 'pytest' and isinstance(result, str) and rec.arguments != args:
+            continue
+        value=narrow(tool,requested,{'region':region,'result':result,'source_truncated':rec.source_truncated})
         if value is not None and target.get('id'):
             reuse=ap.ToolReuse((ap.ToolReuseSource(rec.action_id,rec.source_branch_id),),str(target['id']),derived_output=value)
             return ap.Match.compatible({'derived':True},reusable_tools=(reuse,))

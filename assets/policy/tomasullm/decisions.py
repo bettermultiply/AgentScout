@@ -7,7 +7,7 @@ from posixpath import join, normpath
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.guards import bash_commands, workspace_shell_boundary
+from ascout_policy.guards import bash_commands, is_readonly_bash, workspace_shell_boundary
 
 TOOL_RUNAHEAD = 'tool_runahead'
 MODEL_ACTION_DRAFT = 'model_action_draft'
@@ -28,6 +28,15 @@ def _read_key(tool: str | None, arguments: Any) -> tuple[str, int | None, int | 
     return path, arguments.get('offset'), arguments.get('limit')
 
 
+def _speculatable_key(tool: str | None, arguments: Any) -> tuple[str, Any] | None:
+    read = _read_key(tool, arguments)
+    if read is not None:
+        return 'read', read
+    if tool == 'bash' and isinstance(arguments, Mapping) and set(arguments) == {'command'}:
+        command = arguments.get('command')
+        if is_readonly_bash(command):
+            return 'bash', ' '.join(command.split())
+    return None
 def _dispatch_weight(tool: str | None, arguments: Mapping[str, Any]) -> int:
     if tool != 'bash':
         return 1
@@ -76,7 +85,7 @@ def select_weighted(
 def admit_tool_runahead(op: ap.AdmitOp, branch: ap.BranchView, policy_config: Mapping[str, Any]) -> bool:
     if branch.assumption_depth >= policy_config['chain_depth']:
         return False
-    if _read_key(op.name, op.arguments) is not None:
+    if _speculatable_key(op.name, op.arguments) is not None:
         return True
     # This command is the parent's real call, never a candidate execution request.
     command = op.arguments.get('command')
@@ -149,14 +158,14 @@ def extent_runahead(progress: ap.Progress, semantic_facts: ap.SemanticFacts, res
     if not result_facts.completed_tools:
         if progress.phase is ap.Phase.MODEL_INFERENCE:
             return ap.Extent.CONTINUE
-        if progress.phase is ap.Phase.TOOL_EXECUTION and _read_key(semantic_facts.next_action_name, semantic_facts.arguments):
+        if progress.phase is ap.Phase.TOOL_EXECUTION and _speculatable_key(semantic_facts.next_action_name, semantic_facts.arguments):
             return ap.Extent.CONTINUE
     return ap.Extent.STOP
 
 
 def effect_runahead(effect: ap.EffectAction) -> ap.Effect:
-    if effect.kind == 'tool_execution' and effect.domain is None and _read_key(effect.tool, effect.arguments):
-        return ap.Effect.allow('workspace_text_read')
+    if effect.kind == 'tool_execution' and effect.domain is None and _speculatable_key(effect.tool, effect.arguments):
+        return ap.Effect.allow('workspace read or readonly bash')
     return ap.Effect.deny('unverifiable_or_external_effect')
 
 
@@ -232,17 +241,22 @@ def match_runahead(
 
     call, source = calls[0], tools[0]
     target = call.get('id')
-    key = _read_key(source.tool_name, source.arguments)
-    v_act = (key is not None and key == _read_key(call.get('name'), call.get('arguments'))
+    key = _speculatable_key(source.tool_name, source.arguments)
+    target_key = _speculatable_key(call.get('name'), call.get('arguments'))
+    v_act = (key is not None and key == target_key
              and isinstance(target, str) and bool(target) and target not in authority.claimed_targets)
     if not v_act or key is None or not workspace.startswith('/'):
         return ap.Match.incompatible(details)
     aid = source.action_id
     reads = next((entry for entry in action_reads.by_action if entry.action_id == aid), None)
+    if key[0] == 'read':
+        dep_ok = (not reads.dirs and set(reads.published_paths) == {normpath(join(workspace, key[1][0]))}
+                  and not reads.unpublished_paths)
+    else:
+        dep_ok = not reads.unpublished_paths
     v_dep = (
-        not action_reads.truncated and reads is not None and not reads.truncated and not reads.dirs
-        and set(reads.published_paths) == {normpath(join(workspace, key[0]))}
-        and not reads.unpublished_paths and action_freshness.is_fresh(aid)
+        not action_reads.truncated and reads is not None and not reads.truncated
+        and dep_ok and action_freshness.is_fresh(aid)
         and not action_freshness.raw_deps_for(aid) and not action_freshness.waw_deps_for(aid)
     )
     observation = _text_observation(source.result)

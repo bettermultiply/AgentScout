@@ -5,8 +5,8 @@ import time
 # Deployment-local settings. Rates are USD/token, latency fallbacks are seconds.
 # No real provider rate is assumed; set model and prices to enable tool_to_model.
 CONFIG = {
-    'alpha': 0.5, 'lambda': 0.01, 'gamma': 0.1, 'max_active': 2,
-    'model': None, 'prices': {}, 'input_tokens': 4000, 'output_tokens': 500,
+    'alpha': 0.5, 'lambda': 1.0, 'gamma': 0.1, 'max_active': 2,
+    'model': 'deepseek/deepseek-flash', 'prices': {'deepseek/deepseek-flash': {'input': 0.0000003, 'output': 0.0000012}}, 'allow_readonly_bash': True, 'input_tokens': 4000, 'output_tokens': 500,
     'read_cost': 0.00001, 'read_seconds': 0.03, 'model_seconds': 2.0, 'bootstrap_read': 'README.md',
     'min_probability_for_uncertain_cost': 0.5, 'output_cv_limit': 0.6,
     'output_min_samples': 5, 'max_speculative_usd': None,
@@ -93,9 +93,13 @@ def settings(capabilities):
     # are versioned with the deployed policy.
     live = (capabilities.record_read('cost_aware.settings', scope='latest') or {}) if capabilities is not None else {}
     config = dict(CONFIG)
-    for key in ('alpha', 'lambda', 'max_speculative_usd'):
+    config['prices'] = dict(CONFIG['prices'])
+    config['prices'].update(live.get('prices', {}))
+    for key in ('model', 'allow_readonly_bash', 'alpha', 'lambda', 'max_speculative_usd'):
         if key in live:
             config[key] = live[key]
+    if config['model'] not in config['prices'] and config['model'] == 'deepseek/deepseek-v4-1-flash':
+        config['prices'][config['model']] = CONFIG['prices']['deepseek/deepseek-flash']
     return config
 
 

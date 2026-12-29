@@ -5,6 +5,7 @@ from collections import Counter
 from threading import Lock
 
 import ascout_policy as ap
+from ascout_policy.guards import is_readonly_bash
 from estimates import (CONFIG, LIVE, POSTERIOR, WINDOW, dependence, economics,
                        killed, now_ms, observe, posterior, read_posterior, settings, usage_sample)
 
@@ -14,8 +15,10 @@ FOLD_LOCK = Lock()
 
 
 def safe_tool(name, args):
-    keys = {'read': {'path', 'offset', 'limit'}, 'write': {'path', 'content'},
+    keys = {'read': {'path', 'offset', 'limit'}, 'bash': {'command'}, 'write': {'path', 'content'},
             'edit': {'path', 'oldText', 'newText', 'edits'}}
+    if name == 'bash':
+        return bool(CONFIG.get('allow_readonly_bash') and is_readonly_bash(args.get('command')) and set(args) == {'command'})
     if name != 'read' and not (CONFIG['allow_workspace_writes'] and name in ('write', 'edit')):
         return False
     path = args.get('path')
@@ -62,30 +65,32 @@ def output_text(raw):
     return output_text('\n'.join(part['text'] for part in content))
 
 
-def single_read(calls):
+def single_safe_call(calls):
     if not isinstance(calls, (tuple, list)) or len(calls) != 1 or not isinstance(calls[0], dict):
         return None
-    call = calls[0]
-    args = call.get('arguments')
-    if call.get('name') == 'read' and isinstance(args, dict) and safe_tool('read', args):
-        return {'name': 'read', 'arguments': args}
+    call = calls[0]; args = call.get('arguments')
+    if isinstance(args, dict) and safe_tool(call.get('name'), args):
+        return {'name': call.get('name'), 'arguments': args}
     return None
+
+
+single_read = single_safe_call
 
 
 def predict_read_output(arguments, history):
     values = (output_text(entry.output_text) for entry in reversed(history)
-              if entry.tool_name == 'read' and entry.arguments == arguments
+              if safe_tool(entry.tool_name, entry.arguments) and entry.arguments == arguments
               and entry.status == ap.ActionStatus.SUCCEEDED and not entry.is_error)
     modes = Counter(value for value in values if value is not None)
     return modes.most_common(1)[0][0] if modes else None
 
 
 def predict_read_call(history, progress, content):
-    if progress is not None and progress.tool_names and progress.tool_names != ('read',):
+    if progress is not None and progress.tool_names and not (len(progress.tool_names) == 1 and progress.tool_names[0] in ('read', 'bash')):
         return None
-    if progress is not None and progress.tool_names == ('read',) and content is not None and not getattr(content, 'source_truncated', getattr(content, 'truncated', False)):
+    if progress is not None and len(progress.tool_names) == 1 and progress.tool_names[0] in ('read', 'bash') and content is not None and not getattr(content, 'source_truncated', getattr(content, 'truncated', False)):
         try:
-            draft = single_read([{'name': 'read', 'arguments': json.loads(content.toolcall)}])
+            draft = single_safe_call([{'name': progress.tool_names[0], 'arguments': json.loads(content.toolcall)}])
         except ValueError:
             draft = None
         if draft is not None:
@@ -135,7 +140,7 @@ def admit_model(history, in_flight_inference, in_flight_content, policy_state, m
                 tool_latency, inference_load, capabilities):
     elapsed = in_flight_inference.elapsed_ms if in_flight_inference is not None else 0
     names = in_flight_inference.tool_names if in_flight_inference is not None else ()
-    if names and names != ('read',):
+    if names and names != ('read',) and not (len(names) == 1 and names[0] == 'bash'):
         return False
     estimate = evaluate(MODEL, policy_state, model_usage, tool_latency, inference_load, capabilities, elapsed / 1000)
     if passes(estimate) and predict_read_call(history, in_flight_inference, in_flight_content) is not None:
@@ -211,7 +216,7 @@ def rebalance(active, paused, scheduling, policy_state, model_usage, tool_latenc
     streak = dict(policy_state.get('cost_aware.low_streak', {}))
     actions = []
     stream_names = tuple(in_flight_inference.tool_names) if in_flight_inference is not None else ()
-    stream_conflict = bool(stream_names and stream_names != ('read',))
+    stream_conflict = bool(stream_names and not (len(stream_names) == 1 and stream_names[0] in ('read', 'bash')))
     stream_complete = False
     actual_stream = None
     if not stream_conflict and in_flight_content is not None and in_flight_content.toolcall:
@@ -221,7 +226,7 @@ def rebalance(active, paused, scheduling, policy_state, model_usage, tool_latenc
             pass  # Partial tool arguments are normal during streaming.
         else:
             stream_complete = True
-            actual_stream = single_read([{'name': 'read', 'arguments': parsed}])
+            actual_stream = single_safe_call([{'name': stream_names[0], 'arguments': parsed}])
             stream_conflict = actual_stream is None
     for branch in (*active, *paused):
         if kill or stream_conflict:

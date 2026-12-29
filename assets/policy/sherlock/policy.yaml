@@ -50,6 +50,7 @@ rules:
             throughput_max: 48
             cluster_utilization_avg: 0.5
         default_verifier_model: deepseek/deepseek-flash
+        executor_model: deepseek/deepseek-flash
     extent:
       function: extent
       max_steps: 64
@@ -60,6 +61,7 @@ rules:
       outcome: tool_output
       policy_config:
         threshold: 0.85
+        salvage_as_text: false
     dispose: dispose
 record: true
 

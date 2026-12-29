@@ -69,7 +69,10 @@ def predict(chance: ap.ChanceInfo, policy_config: Mapping[str, Any]) -> ap.Predi
         ap.Proposal(
             model=model,
             provenance=ap.Provenance('sherlock', 'verifier', extra={'validator': name, 'utility': utilities, 'advantage': advantages}),
-            candidate_guidance='Verify the previous output. Return JSON with verdict and revised_output.',
+            candidate_guidance=(
+                'Verify the previous step output. Return ONLY a raw JSON object: '
+                '{"verdict":"success"|"fail","revised_output":""}. Do not wrap in markdown.'
+            ),
         ),
         ap.Proposal(
             model=str(policy_config.get('executor_model', 'deepseek/deepseek-flash')),
@@ -114,10 +117,14 @@ def _rouge_l(a: str, b: str) -> float:
 
 
 def _verdict(output: str) -> tuple[str, str]:
+    text = output.strip()
+    if text.startswith('```') and text.endswith('```'):
+        text = text.partition('\n')[2][:-3]
     try:
-        raw = json.loads(output)
+        raw = json.loads(text[text.find('{'):text.rfind('}') + 1])
         if isinstance(raw, Mapping):
-            return str(raw.get('verdict', '')), str(raw.get('revised_output', ''))
+            revised = raw.get('revised_output')
+            return str(raw.get('verdict', '')), revised if isinstance(revised, str) and revised.strip() else ''
     except (TypeError, ValueError):
         pass
     lower = output.lower()
@@ -148,7 +155,10 @@ def match(proposal: ap.ProposalView, candidate: ap.CandidateFacts, policy_config
     label = proposal.label
     if label == 'verifier':
         verdict, revised = _verdict(_candidate_text(candidate))
-        return ap.Match.incompatible({'role': 'verifier', 'verdict': verdict, 'revised_output': revised})
+        return ap.Match.incompatible({
+            'role': 'verifier', 'verdict': verdict, 'revised_output': revised,
+            'salvage_as_text': bool((policy_config or {}).get('salvage_as_text', False)),
+        })
     if label != 'downstream':
         return ap.Match.incompatible({'reason': 'unknown proposal role'})
     verifier = next((s for s in candidate.sibling_outputs if s.provenance and s.provenance.get('label') == 'verifier'), None)
@@ -187,8 +197,12 @@ def dispose(candidates: Sequence[ap.DisposeCandidate]) -> ap.Dispose:
                 out[cand.branch_id] = ap.Discard()
             elif not cand.is_finished:
                 out[cand.branch_id] = ap.Wait()
-            elif details.get('revised_output'):
-                out[cand.branch_id] = ap.Salvage(model_output=ap.ModelOutput('text', text=str(details['revised_output'])))
+            elif details.get('verdict') == 'fail' and details.get('revised_output'):
+                revised = str(details['revised_output'])
+                if details.get('salvage_as_text', False):
+                    out[cand.branch_id] = ap.Salvage(model_output=ap.ModelOutput('text', text=revised))
+                else:
+                    out[cand.branch_id] = ap.Discard(notification=f'Verification failed; revised guidance: {revised}')
             else:
                 out[cand.branch_id] = ap.Discard()
         else:

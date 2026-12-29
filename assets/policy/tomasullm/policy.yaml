@@ -33,7 +33,7 @@ rules:
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
-        candidate_guidance: Predict the next action using the available observation. Use at most one workspace text read; never run a shell command or call a service.
+        candidate_guidance: Predict the next action using the available observation. Execute at most one workspace text read or one strict read-only workspace bash command such as grep, sed -n, cat, or git diff. Never modify files or call external services.
       policy_config:
         max_live_candidates: 3
         obs_drafter_model: deepseek/deepseek-flash
@@ -60,7 +60,7 @@ rules:
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
-        candidate_guidance: Predict the next action. Use at most one workspace text read; never run a shell command or call a service.
+        candidate_guidance: Predict the next action. Execute at most one workspace text read or one strict read-only workspace bash command such as grep, sed -n, cat, or git diff. Never modify files or call external services.
       policy_config:
         max_live_candidates: 3
     extent:

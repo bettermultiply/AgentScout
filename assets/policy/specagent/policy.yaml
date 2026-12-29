@@ -23,8 +23,9 @@ rules:
         model: deepseek/deepseek-flash
         thinking: "low"
         candidate_guidance: >-
-          Draft up to the configured number of useful read-only tool calls. Execute reads with
-          real observations. Stop immediately before the first configured write or held final answer.
+          Draft up to the configured number of useful read-only tool calls using real observations.
+          Use read, grep, glob, ls, or strictly read-only bash (git status, grep, sed -n, cat, find).
+          Stop immediately before any write, test or script run, or held final answer.
     extent:
       function: extent
       max_steps: 6

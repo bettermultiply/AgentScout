@@ -207,7 +207,7 @@ def is_readonly_bash(command: str | None) -> bool:
 
     readonly = frozenset({
         'cd', 'ls', 'pwd', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg',
-        'find', 'stat', 'file', 'nl', 'cut', 'sort', 'uniq', 'tr', 'diff', 'which', 'echo', 'true',
+        'find', 'stat', 'file', 'nl', 'cut', 'uniq', 'tr', 'diff', 'which', 'echo', 'true',
     })
     git_readonly = frozenset({'status', 'diff', 'log', 'show', 'grep', 'branch', 'rev-parse', 'ls-files'})
     saw_command = False
@@ -225,9 +225,18 @@ def is_readonly_bash(command: str | None) -> bool:
         elif name == 'find':
             if any(arg in ('-delete', '-exec', '-execdir', '-ok', '-okdir') for arg in operands):
                 return False
-        elif name == 'sed':
-            if '-n' not in operands or '-i' in operands or '--in-place' in operands:
+        elif name in ('sed', 'sort'):
+            if name == 'sed' and '-n' not in operands:
                 return False
+            short, long = ('i', '--in-place') if name == 'sed' else ('o', '--output')
+            # GNU tools also accept unambiguous abbreviations of long options.
+            for arg in operands:
+                if arg.startswith('--'):
+                    option = arg.partition('=')[0]
+                    if option != '--' and long.startswith(option):
+                        return False
+                elif arg.startswith('-') and short in arg[1:]:
+                    return False
         elif name not in readonly:
             return False
     return saw_command

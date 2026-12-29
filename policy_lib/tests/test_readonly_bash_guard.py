@@ -15,6 +15,19 @@ def test_readonly_bash_rejects_side_effects_and_unsafe_syntax():
     for command in (
         "git status > status.txt",
         "sed -i 's/a/b/' a.py",
+        "sed -n -i.bak '1p' a.py",
+        "sed -ni '1p' a.py",
+        "sed -n -ni '1p' a.py",
+        "sed -n -in '1p' a.py",
+        "sed -n --in-place '1p' a.py",
+        "sed -n --in-place=.bak '1p' a.py",
+        "sed -n --in-pla=.bak '1p' a.py",
+        "sort -o a.py a.py",
+        "sort -oa.py a.py",
+        "sort -roa.py a.py",
+        "sort --output a.py a.py",
+        "sort --output=a.py a.py",
+        "sort --out=a.py a.py",
         "find . -delete",
         "python -c 'print(1)'",
         "curl https://example.com",
@@ -22,7 +35,7 @@ def test_readonly_bash_rejects_side_effects_and_unsafe_syntax():
         "git checkout -- a.py",
         "echo $(pwd)",
     ):
-        assert not is_readonly_bash(command)
+        assert not is_readonly_bash(command), command
 
 
 def test_readonly_bash_rejects_unknown_compound_segments():

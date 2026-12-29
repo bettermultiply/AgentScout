@@ -4,6 +4,7 @@ import json, math, re
 from collections.abc import Mapping, Sequence
 from typing import Any
 import ascout_policy as ap
+from ascout_policy.guards import is_readonly_bash
 
 MEMORY_KEY = 'spec_memory.json'
 DEFAULT_READONLY = frozenset({'read','grep','glob','ls','search','get','list','fetch_readonly'})
@@ -69,7 +70,9 @@ def _readonly(config: Mapping[str,Any]) -> set[str]:
     prefixes=config.get('readonly_prefixes') or ()
     return out | {str(x) for x in prefixes}
 
-def _is_readonly(name: str, config: Mapping[str,Any]) -> bool:
+def _is_readonly(name: str, config: Mapping[str,Any], args: Mapping[str,Any] | None = None) -> bool:
+    if name == 'bash':
+        return bool(config.get('allow_readonly_bash', True) and is_readonly_bash((args or {}).get('command')))
     return name in _readonly(config) or any(name.startswith(p) for p in (config.get('readonly_prefixes') or ()))
 
 def _arg_sources(actions: list[dict[str,Any]], observations: str, prompts: Sequence[str]) -> dict[str,str]:
@@ -97,7 +100,7 @@ def _retrieved(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabiliti
 
 def _prompt(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabilities|None, config: Mapping[str,Any]) -> str:
     current='\n'.join(f'{getattr(x,"tool_name",None) or getattr(x,"kind","")}: {(_text(x) or "")[:240]}' for x in list(history)[-8:]) or '(empty)'
-    lines=['You are a fast speculative predictor. Return JSON only.','Schema: {mode:"type1"|"type2"|"type3", type:string, args:object, observation:string}.','Predict only actions permitted by the read-only whitelist.','Current context:\n'+current]
+    lines=['You are a fast speculative predictor. Return JSON only.','Schema: {mode:"type1"|"type2"|"type3", type:string, args:object, observation:string}.','Predict only actions permitted by the read-only whitelist: read, or strict read-only bash such as {"mode":"type1","type":"bash","args":{"command":"grep -n foo a.py"}}.','Current context:\n'+current]
     for i,(score,ep) in enumerate(_retrieved(history,memory,cap,int(config.get('top_k',3)),config),1):
         lines += [f'--- Example {i} (similarity: {score:.2f}) ---',f'Situation: {ep.get("context","")}',f'Agent actions: {ep.get("actions",[])}',f'Argument sources: {ep.get("arg_sources",{})}',f'Outcome: {ep.get("outcome","")}',f'Takeaway: {ep.get("lesson","")}']
     for score,ep in _retrieved(history,{'episodes':memory.get('miss_episodes',[])},None,int(config.get('top_k',3)),config):
@@ -132,13 +135,13 @@ def predict(chance: ap.ChanceInfo, history: ap.History, policy_state: ap.PolicyS
     for item in candidates:
         if not isinstance(item,Mapping): continue
         typ=str(item.get('type') or ''); args=item.get('args') if isinstance(item.get('args'),Mapping) else {}; sig=json.dumps([typ,_plain(args)],sort_keys=True)
-        if typ and _is_readonly(typ,policy_config) and sig not in seen and len(proposals)<k:
+        if typ and _is_readonly(typ,policy_config,args) and sig not in seen and len(proposals)<k:
             seen.add(sig); payload={'kind':'predicted_tool_calls','tool_calls':[{'name':typ,'arguments':dict(args)}]}
             proposals.append(ap.Proposal(payload=ap.ToolOutput(str(item.get('observation',''))) if kind=='type2' else payload,provenance=ap.Provenance('spec_memory',kind)))
     return ap.WithState(ap.PredictBatch(proposals) if proposals else ap.Abstain('no safe exact prediction'),{'spec_memory':{'prompt':prompt,'predicted':_plain(value)}})
 
 def effect(effect: ap.EffectAction, policy_config: Mapping[str,Any]) -> ap.Effect:
-    return ap.Effect.allow('spec_memory readonly whitelist') if _is_readonly(str(effect.tool or ''),policy_config) else ap.Effect.block('spec_memory readonly whitelist')
+    return ap.Effect.allow('spec_memory readonly whitelist') if _is_readonly(str(effect.tool or ''),policy_config,effect.arguments) else ap.Effect.block('spec_memory readonly whitelist')
 
 def match(proposal: ap.ProposalView, candidate: ap.CandidateFacts, authority: ap.CandidateFacts, authority_outcome: Any, candidate_results: Sequence[ap.ToolRecord], history: ap.History, authority_observations: Sequence[ap.ToolRecord], action_freshness: ap.ActionFreshness, workspace: str, policy_config: Mapping[str,Any]) -> ap.Match:
     if authority.status is not ap.ActionStatus.SUCCEEDED and not (isinstance(authority_outcome,Mapping) and not authority_outcome.get('error')): return ap.Match.incompatible({'reason':'authority failed'})

@@ -16,7 +16,7 @@ on_task_end:
 rules:
   - name: tool_to_model
     admit:
-      include: [{kind: tool, name: read, max_depth: 1}]
+      include: [{kind: tool, name: read, max_depth: 1}, {kind: tool, name: bash, max_depth: 1}]
       function: admit_tool
       history: {mode: transcript_tail, max_entries: 48}
     predict:

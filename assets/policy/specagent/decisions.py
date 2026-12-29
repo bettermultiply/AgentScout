@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import ascout_policy as ap
+from ascout_policy.guards import is_readonly_bash
 
 
 def _cfg(config: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -25,6 +26,8 @@ def _args(action: Any) -> Mapping[str, Any]:
 
 def _is_readonly(action: Any, config: Mapping[str, Any]) -> bool:
     name = _tool_name(action)
+    if name == 'bash':
+        return is_readonly_bash(_args(action).get('command'))
     if not name:
         return False
     exact = {str(v) for v in config.get('readonly_tools', ())}
@@ -94,7 +97,7 @@ def _verdict(raw: Any, n: int) -> dict[str, Any]:
     j = value['accepted_steps']
     if type(j) is not int or not 0 <= j <= n:
         raise ValueError('accepted_steps out of range')
-    if j == n:
+    if n > 0 and j == n:
         if value['reason'] is not None or value['replacement_action'] is not None:
             raise ValueError('full verdict must have null repair fields')
     elif not isinstance(value['reason'], str) or not value['reason'].strip():
@@ -115,8 +118,9 @@ def _prompt(candidate_results: Sequence[Any], config: Mapping[str, Any], history
         'Return ONLY a JSON object with exact keys '
         '{"accepted_steps": <int 0..N>, "reason": <string or null>, '
         '"replacement_action": <{"tool": "...", "arguments": {...}} or null>}. No Markdown or prose. '
-        'If all N steps are accepted, use null for both repair fields. '
-        'Otherwise give a nonempty reason and include a replacement only if its arguments are known.\n\n'
+        'Let n = len(trajectory). If n > 0 and accepted_steps == n, set both "reason" and '
+        '"replacement_action" to null. Otherwise give a short, nonempty "reason" and include '
+        'a replacement only if its arguments are known.\n\n'
         + json.dumps({'n': len(candidate_results), 'trajectory': [_record_action(x) for x in candidate_results],
                       'history': recent, 'policy': dict(config)}, sort_keys=True)
     )
@@ -143,7 +147,7 @@ def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecor
         verdict = {'accepted_steps': 0, 'reason': f'Invalid verifier verdict: {exc}', 'replacement_action': None}
     verdict['strong_review'] = True
     verdict['policy_config'] = dict(config)
-    return ap.Match.compatible(verdict) if verdict['accepted_steps'] == n else ap.Match.incompatible(verdict)
+    return ap.Match.compatible(verdict) if n > 0 and verdict['accepted_steps'] == n else ap.Match.incompatible(verdict)
 
 
 def _prefix(cand: ap.DisposeCandidate, j: int) -> list[ap.DeliveredResult]:

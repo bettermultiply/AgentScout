@@ -29,13 +29,7 @@ rules:
     extent:
       function: extent
     effect:
-      tools:
-        read: allow
-        pytest: allow
-        web: allow
-        sql: allow
-        bash: allow
-        default: block
+      function: effect
     match:
       function: match
       history: {mode: transcript_tail, max_entries: 16}
@@ -49,6 +43,8 @@ rules:
         - {kind: tool, name: web, max_depth: 1}
         - {kind: tool, name: sql, max_depth: 1}
         - {kind: tool, name: bash, max_depth: 1}
+        - {kind: tool, name: grep, max_depth: 1}
+        - {kind: tool, name: glob, max_depth: 1}
       function: admit
     launch: lazy
     predict:
@@ -58,13 +54,7 @@ rules:
     extent:
       function: extent
     effect:
-      tools:
-        read: allow
-        pytest: allow
-        web: allow
-        sql: allow
-        bash: allow
-        default: block
+      function: effect
     match:
       function: match
       history: {mode: transcript_tail, max_entries: 16}

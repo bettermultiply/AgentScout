@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import ascout_policy as ap
+from ascout_policy.guards import is_readonly_bash
 
 _COUNTS = "paste_counts"
 _URL = re.compile(r"https?://[^\s\"'<>\]\)]+")
@@ -72,7 +73,9 @@ def _stream(content, flight):
             args, end = decoder.raw_decode(rest)
         except ValueError:
             break
-        if _complete(name, args) and (not rest[end:] or rest[end].isspace()):
+        command = str(args.get("command", ""))
+        safe_stream = name == "read" or (name == "bash" and (is_readonly_bash(command) or _TEST.match(re.sub(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|[^;&]+?)\s*&&\s*", "", command))))
+        if _complete(name, args) and safe_stream and (not rest[end:] or rest[end:].isspace()):
             return _call(name, args)
         rest = rest[end:].lstrip()
     return None
@@ -108,9 +111,9 @@ def _bind(history, user_task, content, flight):
             output = last.output_text or (json.dumps(last.result) if isinstance(last.result, Mapping) else "")
             if url := _first_url(output):
                 return "search", _call("visit", {"url": url})
-        if last.tool_name in ("edit", "write"):
+        if last.tool_name in ("edit", "write") or (last.tool_name == "bash" and re.search(r"(?:python\s+-\s*<<|sed\s+-i|>)", str(last.arguments.get("command", "")))):
             for entry in reversed(tools[:-1]):
-                if entry.tool_name == "bash" and _TEST.match(str(entry.arguments.get("command", ""))):
+                if entry.tool_name == "bash" and _TEST.match(re.sub(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|[^;&]+?)\s*&&\s*", "", str(entry.arguments.get("command", "")))):
                     return "retest", _call("bash", entry.arguments)
     if not tools:
         for prompt in reversed(user_task.prompts):
@@ -124,11 +127,12 @@ def _bind(history, user_task, content, flight):
 
 def _mode(call):
     name = call["name"]
-    command = str(call["arguments"].get("command", ""))
+    command = str(args.get("command", ""))
+    command_for_match = re.sub(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|[^;&]+?)\s*&&\s*", "", command)
     if name == "bash":
-        if _TEST.match(command):
+        if _TEST.match(command_for_match):
             return "test"
-        if re.match(r"(?:npm|pnpm) (?:run )?build(?:\s|$)", command):
+        if re.match(r"(?:npm|pnpm) (?:run )?build(?:\s|$)", command_for_match):
             return "build"
     return name
 
@@ -299,18 +303,26 @@ def effect(effect: ap.EffectAction, policy_config) -> ap.Effect:
     if tool not in _WORKSPACE and not external:
         return ap.Effect.block("undeclared tool")
     args = effect.arguments
+    command = str(args.get("command", ""))
     paths = (str(args.get(key, "")) for key in ("path", "cwd", "command", "token_file", "credential_file"))
     if any(_SHARED.search(value) for value in paths) or args.get("token_file") or args.get("credential_file"):
         return ap.Effect.block("credential or shared path")
-    command = str(args.get("command", ""))
+    command_for_test = re.sub(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|[^;&]+?)\s*&&\s*", "", command)
+    if tool == "bash" and _TEST.match(command_for_test) and ".." not in command.split():
+        return ap.Effect.allow()
+    command_for_test = re.sub(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|[^;&]+?)\s*&&\s*", "", command)
+    if tool == "bash" and _TEST.match(command_for_test) and ".." not in command.split():
+        return ap.Effect.allow()
     if _NETWORK.search(command) or re.search(r"(?:^|[\s='\"])(?:/[^\s;&|]+|\.\./)", command):
         return ap.Effect.block("external network or non-workspace shell path")
     for key in ("path", "cwd"):
         path = str(args.get(key, ""))
         if path.startswith("/") or ".." in path.split("/"):
             return ap.Effect.block("path is not workspace relative")
-    if args.get("env"):
-        return ap.Effect.block("unvalidated environment override")
+    if tool == "bash" and is_readonly_bash(command):
+        return ap.Effect.allow()
+    if tool == "bash":
+        return ap.Effect.block("bash command is not read-only or a test")
     return ap.Effect.allow()
 
 
