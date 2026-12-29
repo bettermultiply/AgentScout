@@ -87,8 +87,9 @@ def _verdict(raw: Any, n: int) -> dict[str, Any]:
         text = text.get('text', text.get('content', text.get('output_text', '')))
     if isinstance(text, list):
         text = ''.join(str(x.get('text', '')) for x in text if isinstance(x, Mapping))
-    value = json.loads(str(text).strip())
-    if set(value) != {'accepted_steps', 'reason', 'replacement_action'}:
+    text = str(text)
+    value = json.loads(text[text.find('{'):text.rfind('}') + 1])
+    if not isinstance(value, dict) or set(value) != {'accepted_steps', 'reason', 'replacement_action'}:
         raise ValueError('unknown verdict fields')
     j = value['accepted_steps']
     if type(j) is not int or not 0 <= j <= n:
@@ -103,11 +104,25 @@ def _verdict(raw: Any, n: int) -> dict[str, Any]:
     return value
 
 
-def _prompt(candidate_results: Sequence[Any], config: Mapping[str, Any]) -> str:
-    return json.dumps({'role': 'Strong trajectory reviewer', 'trajectory': [_record_action(x) for x in candidate_results], 'policy': dict(config)}, sort_keys=True)
+def _prompt(candidate_results: Sequence[Any], config: Mapping[str, Any], history: Sequence[ap.ToolRecord]) -> str:
+    recent = [
+        {'source': entry.tool_name or entry.role or entry.kind, 'text': (entry.output_text or entry.content)[:600]}
+        for entry in history[-16:]
+    ]
+    return (
+        'You are the Strong trajectory reviewer. Check whether each step advances the user task. '
+        'Accept only the valid prefix, stopping at the first incorrect step. '
+        'Return ONLY a JSON object with exact keys '
+        '{"accepted_steps": <int 0..N>, "reason": <string or null>, '
+        '"replacement_action": <{"tool": "...", "arguments": {...}} or null>}. No Markdown or prose. '
+        'If all N steps are accepted, use null for both repair fields. '
+        'Otherwise give a nonempty reason and include a replacement only if its arguments are known.\n\n'
+        + json.dumps({'n': len(candidate_results), 'trajectory': [_record_action(x) for x in candidate_results],
+                      'history': recent, 'policy': dict(config)}, sort_keys=True)
+    )
 
 
-def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecord], policy_config: Mapping[str, Any], capabilities: ap.Capabilities | None = None) -> ap.Match:
+def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecord], policy_config: Mapping[str, Any], capabilities: ap.Capabilities | None = None, history: ap.History = ()) -> ap.Match:
     config = _cfg(policy_config)
     n = len(candidate_results)
     readonly_count = sum(_is_readonly(item, config) for item in candidate_results)
@@ -120,7 +135,7 @@ def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecor
     if not separator:
         model = provider
         provider = 'deepseek'
-    raw = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': _prompt(candidate_results, config), 'max_tokens': 256})
+    raw = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': _prompt(candidate_results, config, history), 'max_tokens': 1024})
     try:
         verdict = _verdict(raw, n)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:

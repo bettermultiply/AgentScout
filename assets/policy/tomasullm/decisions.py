@@ -90,7 +90,7 @@ def admit_model_draft(branch: ap.BranchView) -> bool:
 def _can_draft(runtime: ap.RuntimeView, active_branches: Sequence[ap.CandidateSummary], policy_config: Mapping[str, Any]) -> bool:
     protection = runtime.capabilities.get('effect_protection') or {}
     return (
-        all(protection.get(key) is True for key in ('fs_cow', 'fs_intercept', 'net_intercept'))
+        all(protection.get(key) is True for key in ('fs_cow', 'fs_intercept'))
         and len(active_branches) < policy_config['max_live_candidates']
     )
 
@@ -115,8 +115,13 @@ def predict_tool_runahead(
         f'In-flight {chance.tool_name}: {json.dumps(dict(chance.arguments), ensure_ascii=False)[:4096]}'
     )
     try:
-        response = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': prompt, 'max_tokens': 512})
-        draft = json.loads(response['text'])
+        response = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': prompt, 'max_tokens': 1024})
+        text = response['text']
+        if isinstance(text, str):
+            text = text.strip()
+            if text.startswith('```') and text.endswith('```'):
+                text = text.partition('\n')[2][:-3]
+        draft = json.loads(text)
     except (KeyError, OSError, RuntimeError, TypeError, ValueError):
         return ap.Abstain('observation_draft_unavailable')
     if not isinstance(draft, dict) or type(draft.get('is_error')) is not bool or not isinstance(draft.get('text'), str):

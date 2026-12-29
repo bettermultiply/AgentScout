@@ -4,7 +4,7 @@ files: [decisions.py]
 record: true
 requires:
   models: [deepseek/deepseek-flash]
-  runtime_features: [branch_environment, net_isolation]
+  runtime_features: [branch_environment]
 policy_model_grant:
   decisions: [predict]
   models: [deepseek/deepseek-flash, openai/gpt-5-mini, google/gemini-2.5-flash, deepseek/deepseek-chat]
@@ -46,7 +46,6 @@ rules:
     effect:
       function: effect
       fs_write: deny
-      net_access: deny
       policy_config:
         readonly_tools: [read, grep, glob, ls]
         readonly_prefixes: [chess.respond, search, retail.get_, get_user_details, get_order_details]

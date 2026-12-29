@@ -2834,9 +2834,10 @@ impl SpeculativeTree {
                 if self.cross_boundary_tool_reuse_due(branch) {
                     // A same-boundary replacement still gets first refusal. After that,
                     // apply one verdict at a time so the next sees committed target IDs.
-                    let pending = self.pending_tool_reuse.as_ref().unwrap();
                     if !self.acceptance_busy()
-                        && !self.chances.values().any(|chance| pending.owns(chance) && self.chance_waiting_live(chance))
+                        && !self.pending_tool_reuse.as_ref().is_some_and(|pending| {
+                            self.chances.values().any(|chance| pending.owns(chance) && self.chance_waiting_live(chance))
+                        })
                         && !self.work_operations().any(|work| matches!(work, ControlOperation::Match(_) | ControlOperation::Dispose(_, _)))
                     {
                         if self.has_fresh_match(&candidate) {

@@ -2,7 +2,7 @@ version: 1
 language: python
 files: [decisions.py]
 requires:
-  runtime_features: [branch_environment, net_isolation]
+  runtime_features: [branch_environment]
 ignore_globs:
   - "**/__pycache__/**"
   - "**/.pytest_cache/**"
@@ -31,7 +31,6 @@ rules:
       max_steps: 2
     effect:
       function: effect
-      net_access: block
       policy_config:
         readonly_external_tools: [search, visit, fetch]
     match:

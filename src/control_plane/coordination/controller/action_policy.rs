@@ -91,7 +91,8 @@ impl SpeculationCoordinator {
                         Some(false) => AdmitRule::Declarative,
                         Some(true) => AdmitRule::Python(input(Decision::AdmitCheck, Some(rule), json!({
                             "op": {"kind": kind, "name": request.name, "arguments": request.arguments,
-                                "branch_id": id, "authority": !candidate, "predicting": false},
+                                "action_id": request.action_id, "branch_id": id,
+                                "authority": !candidate, "predicting": false},
                         }))),
                     };
                     (rule.to_owned(), binding)

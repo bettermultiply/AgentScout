@@ -3,12 +3,12 @@ language: python
 files: [decisions.py]
 requires:
   models: [deepseek/deepseek-flash]
-  runtime_features: [branch_environment, net_isolation]
+  runtime_features: [branch_environment]
 policy_model_grant:
   decisions: [predict]
   models: [deepseek/deepseek-flash]
   max_requests: 1
-  timeout_ms: 8000
+  timeout_ms: 20000
 
 select:
   function: select_weighted
@@ -43,7 +43,6 @@ rules:
     effect:
       function: effect_runahead
       fs_write: deny
-      net_access: deny
     match:
       function: match_runahead
       outcome: tool_output
@@ -70,7 +69,6 @@ rules:
     effect:
       function: effect_runahead
       fs_write: deny
-      net_access: deny
     match:
       function: match_runahead
       action_io_scope: since_chance

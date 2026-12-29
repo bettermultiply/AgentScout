@@ -6,25 +6,46 @@ import ascout_policy as ap
 from narrowing import command_region, narrow, output_for, choose_rung, affordable
 _GRID=(0,200,400,800); _RO={'read','pytest','web','sql','bash','grep','glob'}
 
-def admit(op: ap.AdmitOp, in_flight_inference: ap.InFlightInference|None=None, policy_config: Mapping[str,Any]|None=None)->bool|dict[str,Any]:
-    if op.kind=='tool_execution': return op.name in _RO
-    if op.kind!='model_inference': return False
-    p=in_flight_inference
-    approx=p.approx_tokens if p else 0
-    for point in _GRID:
-        if approx<point: return ap.Admit.admit_and_recheck(int((policy_config or {}).get('recheck_ms',300)))
-    return True
+def admit(op: ap.AdmitOp, in_flight_inference: ap.InFlightInference | None = None,
+          policy_config: Mapping[str, Any] | None = None,
+          policy_state: ap.PolicyState | None = None) -> bool | dict[str, Any] | ap.WithState:
+    if op.kind == 'tool_execution':
+        return op.name in _RO
+    if op.kind != 'model_inference' or not op.action_id:
+        return False
+    recheck_ms = int((policy_config or {}).get('recheck_ms', 300))
+    approx = in_flight_inference.approx_tokens if in_flight_inference and in_flight_inference.action_id == op.action_id else 0
+    grid = dict((policy_state or {}).get('swan_grid', {}))
+    previous = grid.get(op.action_id, -1)
+    index = sum(point <= approx for point in _GRID) - 1
+    if index <= previous:
+        return ap.Admit.recheck(recheck_ms) if previous < len(_GRID) - 1 else False
+    grid[op.action_id] = index
+    result = True if index == len(_GRID) - 1 else ap.Admit.admit_and_recheck(recheck_ms)
+    return ap.WithState(result, {'swan_grid': grid})
 
 def predict(chance: ap.ChanceInfo, in_flight_content: ap.InFlightContent|None, in_flight_inference: ap.InFlightInference|None, session_reusable_tools: Sequence[ap.ToolRecord], capabilities: ap.Capabilities|None, policy_config: Mapping[str,Any])->ap.PredictBatch|ap.Abstain:
-    content=in_flight_content; prompt=(content.text or content.thinking or content.toolcall) if content else ''
+    content=in_flight_content
+    context=(content.text or content.thinking or content.toolcall) if content else ''
     calls=[]; provider,_,model=str(policy_config.get('model','deepseek/deepseek-flash')).partition('/')
-    if capabilities and prompt:
+    if capabilities and context:
+        prompt = (
+            'Predict the next tool call from the inference context below. Return only a JSON object '
+            'in the form {"name":"read"|"bash", "arguments":{...}}. '
+            'Use "path" for read or "command" for bash. No Markdown or prose.\n\n'
+            f'Inference context:\n{context[-12000:]}'
+        )
         try:
-            r=capabilities.model_complete({'provider':provider,'model':model,'prompt':prompt[-12000:],'max_tokens':128})
-            if isinstance(r,Mapping) and isinstance(r.get('text'),str):
-                r=json.loads(r['text'])
+            r=capabilities.model_complete({'provider':provider,'model':model,'prompt':prompt,'max_tokens':1024})
+            if isinstance(r, Mapping) and isinstance(r.get('text'), str):
+                text = r['text'].strip()
+                if text.startswith('```') and text.endswith('```'):
+                    text = text.partition('\n')[2][:-3]
+                r = json.loads(text)
             if isinstance(r,Mapping):
-                calls=[c for c in (r.get('tool_calls') or [r]) if isinstance(c,Mapping) and (c.get('name') or c.get('tool_name'))][:1]
+                calls=[c for c in (r.get('tool_calls') or [r]) if isinstance(c,Mapping)
+                       and (c.get('name') or c.get('tool_name')) in ('read','bash')
+                       and isinstance(c.get('arguments'),Mapping)][:1]
         except Exception: pass
     last_edit=int(policy_config.get('last_edit_ms',0)); requested=None
     if calls:

@@ -80,14 +80,17 @@ def _arg_sources(actions: list[dict[str,Any]], observations: str, prompts: Seque
             if sv and sv in source: out[str(k)]='prior observation or user message substring '+sv
     return out
 
-def _retrieved(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabilities|None, limit: int) -> list[tuple[float,Mapping[str,Any]]]:
+def _retrieved(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabilities|None, limit: int, config: Mapping[str,Any]) -> list[tuple[float,Mapping[str,Any]]]:
+    episodes=memory.get('episodes') or ()
     query='\n'.join((_text(x) or '') for x in list(history)[-8:]); vector=None
-    if cap is not None:
+    embed_model=config.get('embed_model')
+    provider,_,model=embed_model.partition('/') if isinstance(embed_model,str) else ('','','')
+    if cap is not None and episodes and provider.strip() and model.strip():
         try:
-            r=cap.model_embed({'input':query}); vector=(r or {}).get('embedding')
+            r=cap.model_embed({'provider':provider,'model':model,'input':query}); vector=(r or {}).get('embedding')
         except Exception: pass
     vals=[]
-    for ep in memory.get('episodes',[]):
+    for ep in episodes:
         score=_cosine(vector,ep.get('vector')) if vector is not None and ep.get('vector') is not None else _cosine(query,ep.get('observation',''))
         vals.append((score,ep))
     return sorted(vals,key=lambda x:-x[0])[:limit]
@@ -95,9 +98,9 @@ def _retrieved(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabiliti
 def _prompt(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabilities|None, config: Mapping[str,Any]) -> str:
     current='\n'.join(f'{getattr(x,"tool_name",None) or getattr(x,"kind","")}: {(_text(x) or "")[:240]}' for x in list(history)[-8:]) or '(empty)'
     lines=['You are a fast speculative predictor. Return JSON only.','Schema: {mode:"type1"|"type2"|"type3", type:string, args:object, observation:string}.','Predict only actions permitted by the read-only whitelist.','Current context:\n'+current]
-    for i,(score,ep) in enumerate(_retrieved(history,memory,cap,int(config.get('top_k',3))),1):
+    for i,(score,ep) in enumerate(_retrieved(history,memory,cap,int(config.get('top_k',3)),config),1):
         lines += [f'--- Example {i} (similarity: {score:.2f}) ---',f'Situation: {ep.get("context","")}',f'Agent actions: {ep.get("actions",[])}',f'Argument sources: {ep.get("arg_sources",{})}',f'Outcome: {ep.get("outcome","")}',f'Takeaway: {ep.get("lesson","")}']
-    for score,ep in _retrieved(history,{'episodes':memory.get('miss_episodes',[])},None,int(config.get('top_k',3))):
+    for score,ep in _retrieved(history,{'episodes':memory.get('miss_episodes',[])},None,int(config.get('top_k',3)),config):
         lines += ['--- Speculation miss (similarity: %.2f) ---'%score, 'Pattern: Speculator predicted %s but agent actually used %s.'%(ep.get('predicted'),ep.get('actual')), 'Context: '+str(ep.get('context',''))]
     transitions=memory.get('transitions',{}); total=sum(int(v.get('n_plus',0))+int(v.get('n_minus',0)) for v in transitions.values())
     if transitions:
@@ -118,7 +121,10 @@ def predict(chance: ap.ChanceInfo, history: ap.History, policy_state: ap.PolicyS
     if capabilities is not None:
         try:
             provider,_,model=str(policy_config.get('model','deepseek/deepseek-flash')).partition('/')
-            raw=capabilities.model_complete({'provider':provider,'model':model,'prompt':prompt,'max_tokens':256}); text=str((raw or {}).get('text') or (raw or {}).get('content') or ''); a,b=text.find('{'),text.rfind('}')
+            raw=capabilities.model_complete({'provider':provider,'model':model,'prompt':prompt,'max_tokens':1024})
+            text=str((raw or {}).get('text') or (raw or {}).get('content') or '')
+            # Extract the object even when the response wraps it in a Markdown fence.
+            a,b=text.find('{'),text.rfind('}')
             if a>=0 and b>a: value=json.loads(text[a:b+1])
         except Exception: pass
     k=max(1,min(16,int(policy_config.get('k',3)))); proposals=[]; seen=set(); kind=str(value.get('mode') or ('type2' if chance.action_kind=='tool_execution' else 'type1'))

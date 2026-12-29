@@ -3,7 +3,7 @@ language: python
 files: [decisions.py, estimates.py]
 record: true
 requires:
-  runtime_features: [branch_environment, net_isolation]
+  runtime_features: [branch_environment]
 
 select:
   function: select
@@ -29,7 +29,6 @@ rules:
     effect:
       function: effect
       fs_write: allow
-      net_access: deny
     match:
       function: match_prediction
       outcome: tool_output
@@ -49,7 +48,6 @@ rules:
     effect:
       function: effect
       fs_write: allow
-      net_access: deny
     match:
       function: match_prediction
     dispose:

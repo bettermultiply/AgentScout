@@ -2171,8 +2171,7 @@ mod delivery_tests {
         }
     }
 
-    #[test]
-    fn lazy_tool_boundary_releases_pending_tool_after_salvage_reuse() {
+    fn lazy_tool_reuse_tree() -> (SpeculativeTree, String) {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.create_authority("authority", "").unwrap();
         tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
@@ -2204,7 +2203,23 @@ mod delivery_tests {
         assert_eq!(boundary.0, "target");
         assert_eq!(boundary.1[0]["id"], "target");
         assert!(tree.cross_boundary_tool_reuse_due(tree.branch(&winner).unwrap()));
+        (tree, winner)
+    }
 
+    #[test]
+    fn progress_matches_yielded_candidate_at_lazy_tool_boundary() {
+        let (mut tree, winner) = lazy_tool_reuse_tree();
+        assert!(tree.pending_tool_reuse.is_none());
+
+        let actions = tree.progress(&crate::protocol::contract::RuntimeCapabilities::default()).unwrap();
+
+        assert!(actions.operations.iter().any(|(_, operation)| matches!(operation,
+            ControlOperation::Match(branch_id) if branch_id == &winner)));
+    }
+
+    #[test]
+    fn lazy_tool_boundary_releases_pending_tool_after_salvage_reuse() {
+        let (mut tree, winner) = lazy_tool_reuse_tree();
         let reuse: ToolReuse = serde_json::from_value(json!({
             "sources":[{"action_id":"source"}], "target_action_id":"target",
             "model_action_id":"target", "derived_output":"reused output"

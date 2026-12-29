@@ -10,7 +10,7 @@ policy_model_grant:
   decisions: [predict]
   models: [deepseek/deepseek-flash]
   max_requests: 1
-  timeout_ms: 10000
+  timeout_ms: 20000
 
 select:
   max_active_candidates: 2

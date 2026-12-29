@@ -7,7 +7,7 @@ policy_model_grant:
   decisions: [match]
   models: [deepseek/deepseek-flash]
   max_requests: 1
-  timeout_ms: 10000
+  timeout_ms: 20000
   max_prompt_bytes: 524288
 select:
   max_active_candidates: 1
