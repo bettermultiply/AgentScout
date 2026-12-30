@@ -18,6 +18,8 @@ from corpus import ROOT, dump, events
 
 BENCH = Path(os.environ.get('ASCOUT_BENCH_ROOT', '/home/betmul/BETMUL/AgentScout-suit/ascout-swebench'))
 PI = BENCH.with_name('pi')
+PI_ENTRY = PI/'packages/coding-agent/src/cli.ts'
+PI_RESOLVER = PI/'packages/coding-agent/src/experimental/source-resolver.ts'
 MAIN_REPO = BENCH.with_name('AgentScout')
 
 
@@ -185,8 +187,83 @@ def record_acceptance(out, metrics, argv):
     return score
 
 
+def parse_native_pi(path, duration_seconds, status, error=None):
+    """Parse Pi's JSON event protocol, whose final message events carry usage."""
+    model_calls = tool_calls = 0
+    total_cost_usd = 0.0
+    cost_seen = False
+    model_seconds = tool_seconds = None
+    for line in path.read_text(errors='replace').splitlines() if path.is_file() else ():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get('type')
+        if kind == 'message_end':
+            message = event.get('message') or {}
+            if message.get('role') == 'assistant':
+                model_calls += 1
+                usage = message.get('usage') or event.get('usage') or {}
+                cost = usage.get('cost')
+                if isinstance(cost, dict): cost = cost.get('total')
+                if cost is not None:
+                    total_cost_usd += float(cost)
+                    cost_seen = True
+                for key in ('duration_seconds', 'model_seconds'):
+                    if usage.get(key) is not None:
+                        model_seconds = (model_seconds or 0) + float(usage[key])
+        elif kind == 'tool_execution_start':
+            tool_calls += 1
+        if event.get('duration_seconds') is not None and kind == 'tool_execution_end':
+            tool_seconds = (tool_seconds or 0) + float(event['duration_seconds'])
+    return dict(duration_seconds=round(duration_seconds, 3), model_calls=model_calls or None,
+                tool_calls=tool_calls or None, model_seconds=model_seconds,
+                tool_seconds=tool_seconds, total_cost_usd=total_cost_usd if cost_seen else None,
+                status=status, error=error)
+
+
+def run_native(args, out, workspace, prompt, env, base):
+    log = out/'native_pi.log'
+    stream = out/'native_pi.jsonl'
+    start = time.monotonic()
+    status, error = 'failed', None
+    # Native and AScout share the VM network used by Pi for the model gateway.
+    # Only AScout wraps tool processes with tool-network.sh; native Pi tools run directly
+    # in the same VM, so this comparison measures policy overhead without extra tool isolation.
+    command = ['node', f'--import={PI_RESOLVER}', str(PI_ENTRY), '--print', '--mode', 'json', '--no-session',
+               '--model', args.model, '--thinking', args.thinking]
+    try:
+        with stream.open('wb') as output, log.open('wb') as text:
+            process = subprocess.run(command, input=prompt.encode(), cwd=workspace, env=env,
+                                     stdout=output, stderr=text, timeout=args.timeout)
+        status = 'succeeded' if process.returncode == 0 else 'failed'
+        if process.returncode: error = f'Pi exited {process.returncode}'
+    except subprocess.TimeoutExpired:
+        status, error = 'timeout', f'timed out after {args.timeout:g}s'
+    except OSError as exc:
+        error = str(exc)
+    metrics = parse_native_pi(stream, time.monotonic()-start, status, error)
+    subprocess.run(['git', 'add', '--intent-to-add', '--all'], cwd=workspace, check=True)
+    with (out/'workspace.diff').open('wb') as output:
+        subprocess.run(['git', 'diff', '--binary', '--no-ext-diff', base, '--'], cwd=workspace,
+                       stdout=output, check=True)
+    metrics.update(instance=args.instance, execution_mode='native', policy=None,
+                   policy_dir=None, model=args.model, thinking=args.thinking,
+                   spec_model=args.spec_model, environment=args.environment, run_id=None,
+                   run_dir=None, wall_seconds=metrics['duration_seconds'], acceptance_exit=None)
+    return metrics
+
+
 def run(args, out):
     workspace, base, policy_dir, prompt, env = prepare(args, out)
+    if getattr(args, 'execution_mode', 'ascout') == 'native':
+        metrics = run_native(args, out, workspace, prompt, env, base)
+        if args.skip_acceptance:
+            dump(out / 'metrics.json', metrics)
+        else:
+            argv = [sys.executable, str(BENCH / 'run-tests.py'), args.instance, '--repo', str(workspace)] 
+            record_acceptance(out, metrics, argv)
+        return int(metrics['status'] != 'succeeded' or metrics.get('acceptance_exit') not in (None, 0))
     config = args.home / '.config/ascout/config.toml'
     file_config = tomllib.loads(config.read_text()) if config.is_file() else {}
     configured_runs = file_config.get('runs_dir', '~/.local/share/ascout/runs')
@@ -253,9 +330,14 @@ def run(args, out):
                        stdout=output, check=True)
 
     observed = events(out)
-    metrics = dict(instance=args.instance, policy=args.policy, policy_dir=str(policy_dir), model=args.model,
+    metrics = dict(instance=args.instance, execution_mode='ascout', policy=args.policy, policy_dir=str(policy_dir), model=args.model,
                    thinking=args.thinking, spec_model=args.spec_model, environment=args.environment,
                    run_id=run_id, run_dir=str(run_dir) if run_dir else None, wall_seconds=round(wall_seconds, 3),
+                   duration_seconds=round(wall_seconds, 3),
+                   model_calls=observed['timing'].get('authority_model_count'),
+                   tool_calls=observed['timing'].get('authority_tool_count'),
+                   model_seconds=observed['timing'].get('authority_model_seconds'),
+                   tool_seconds=observed['timing'].get('authority_tool_seconds'), total_cost_usd=observed['cost'],
                    status=status, cost=observed['cost'], candidate_branches=observed['candidate_starts'],
                    timing=observed['timing'], acceptance_exit=None, error=error)
     acceptance_exit = None
@@ -280,6 +362,7 @@ def main():
     parser.add_argument('--policy-dir', type=Path)
     parser.add_argument('--pi-agent-dir', type=Path)
     parser.add_argument('--model', default='zai/glm-5.4')
+    parser.add_argument('--execution-mode', choices=('ascout', 'native'), default='ascout')
     parser.add_argument('--thinking', default='high')
     parser.add_argument('--spec-model', default='zai/glm-5.3-flash')
     parser.add_argument('--ascout-bin', type=Path, default=ROOT / 'target/release/ascout-control-plane')
@@ -291,10 +374,12 @@ def main():
     parser.add_argument('--skip-acceptance', action='store_true',
                         help='prepare using public.json only; leave acceptance to the caller')
     args = parser.parse_args()
-    sock_path = Path(args.runtime_socket.removeprefix('unix://'))
-    if not sock_path.is_absolute() or not sock_path.is_socket():
-        parser.error(f'Runtime adapter socket not found: {sock_path}. Start ascout-runtime-adapter first.')
-    args.runtime_socket = f'unix://{sock_path}'
+    if args.execution_mode == 'ascout':
+        sock_path = Path(args.runtime_socket.removeprefix('unix://'))
+        if not sock_path.is_absolute() or not sock_path.is_socket():
+            parser.error(f'Runtime adapter socket not found: {sock_path}. Start ascout-runtime-adapter first.')
+        args.runtime_socket = f'unix://{sock_path}'
+
     args.home = args.home.resolve()
     args.ascout_bin = args.ascout_bin.resolve()
     out = args.out_dir.resolve()
