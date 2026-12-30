@@ -39,7 +39,7 @@ class NativeRemoteTest(unittest.TestCase):
                                       out_dir=Path(temp))
             mock_host = Mock(alias='193')
             mock_host.exec.return_value = Mock(returncode=0, stderr=b'')
-            def collect(_host, _session, _target, _label, local):
+            def collect(_host, _session, _target, _label, local, *, policy_state=None):
                 for name in remote.LIFECYCLE_MARKERS:
                     (local/name).touch()
                 remote.corpus.dump(local/'metrics.json', {'acceptance_exit': 0})
@@ -124,5 +124,44 @@ class NativeRemoteTest(unittest.TestCase):
                     remote.guest_live(folder)
             # Only the tmpfs mount ran; run_live.py was never invoked.
             self.assertEqual([call.args[0][0] for call in run.call_args_list], ['mount'])
+
+    def test_parse_native_pi_marks_all_error_assistant_turns_failed(self):
+        import run_live
+
+        with tempfile.TemporaryDirectory() as temp:
+            all_err = Path(temp) / 'all_err.jsonl'
+            all_err.write_text('\n'.join(json.dumps(row) for row in [
+                {'type': 'message_end', 'message': {'role': 'user', 'content': 'hi'}},
+                {'type': 'message_end', 'message': {
+                    'role': 'assistant', 'stopReason': 'error',
+                    'errorMessage': '429 Too Many Requests (attempt 1)',
+                    'usage': {'cost': {'total': 0.0}},
+                }},
+                {'type': 'message_end', 'message': {
+                    'role': 'assistant', 'stopReason': 'error',
+                    'errorMessage': '429 Too Many Requests (final)',
+                    'usage': {'cost': {'total': 0.0}},
+                }},
+            ]) + '\n')
+            result = run_live.parse_native_pi(all_err, 5.2, 'succeeded')
+            self.assertEqual(result['status'], 'failed')
+            self.assertEqual(result['error'], '429 Too Many Requests (final)')
+            self.assertEqual(result['model_calls'], 2)
+
+            recovered = Path(temp) / 'recovered.jsonl'
+            recovered.write_text('\n'.join(json.dumps(row) for row in [
+                {'type': 'message_end', 'message': {
+                    'role': 'assistant', 'stopReason': 'error',
+                    'errorMessage': '429 Too Many Requests (transient)',
+                }},
+                {'type': 'message_end', 'message': {
+                    'role': 'assistant', 'stopReason': 'stop',
+                    'usage': {'cost': {'total': 0.1}},
+                }},
+            ]) + '\n')
+            ok = run_live.parse_native_pi(recovered, 6.0, 'succeeded')
+            self.assertEqual(ok['status'], 'succeeded')
+            self.assertIsNone(ok['error'])
+            self.assertEqual(ok['model_calls'], 2)
 
 if __name__ == '__main__': unittest.main()

@@ -133,10 +133,17 @@ def prepare(args, out):
 
     policy_dir = out / 'policy-staged'
     shutil.copytree(ROOT / 'assets/policy', policy_dir, ignore=shutil.ignore_patterns('__pycache__'))
+    policy_name = getattr(args, 'policy', None) or 'coding'
+    selected_policy_dir = (policy_dir / policy_name).resolve()
+    if selected_policy_dir.parent != policy_dir.resolve():
+        raise ValueError(f'invalid policy name: {policy_name!r}')
     if args.policy_dir is not None:
-        shutil.rmtree(policy_dir / 'coding')
-        shutil.copytree(args.policy_dir, policy_dir / 'coding', ignore=shutil.ignore_patterns('__pycache__'))
-    coding = policy_dir / 'coding/policy.yaml'
+        if selected_policy_dir.is_dir() and not selected_policy_dir.is_symlink():
+            shutil.rmtree(selected_policy_dir)
+        else:
+            selected_policy_dir.unlink(missing_ok=True)
+        shutil.copytree(args.policy_dir, selected_policy_dir, ignore=shutil.ignore_patterns('__pycache__'))
+    policy_file = selected_policy_dir / 'policy.yaml'
 
     def replace_model(value):
         if isinstance(value, dict):
@@ -147,8 +154,8 @@ def prepare(args, out):
             args.model if value == 'zai-coding-cn/glm-5.4' else value
         )
 
-    policy = replace_model(yaml.safe_load(coding.read_text()))
-    coding.write_text(yaml.safe_dump(policy, sort_keys=False))
+    policy = replace_model(yaml.safe_load(policy_file.read_text()))
+    policy_file.write_text(yaml.safe_dump(policy, sort_keys=False))
     prompt = (instance / 'problem_statement.txt').read_text().rstrip() + (
         '\n\nYou are at the repository root in a clean git checkout. The project test environment '
         'is on PATH, with PYTHONPATH configured for this checkout.\n')
@@ -189,10 +196,11 @@ def record_acceptance(out, metrics, argv):
 
 def parse_native_pi(path, duration_seconds, status, error=None):
     """Parse Pi's JSON event protocol, whose final message events carry usage."""
-    model_calls = tool_calls = 0
+    model_calls = tool_calls = successful_turns = 0
     total_cost_usd = 0.0
     cost_seen = False
     model_seconds = tool_seconds = None
+    last_error_message = None
     for line in path.read_text(errors='replace').splitlines() if path.is_file() else ():
         try:
             event = json.loads(line)
@@ -203,6 +211,12 @@ def parse_native_pi(path, duration_seconds, status, error=None):
             message = event.get('message') or {}
             if message.get('role') == 'assistant':
                 model_calls += 1
+                if message.get('stopReason') == 'error':
+                    msg_err = message.get('errorMessage') or event.get('errorMessage') or message.get('error')
+                    if msg_err is not None and str(msg_err):
+                        last_error_message = str(msg_err)[:500]
+                else:
+                    successful_turns += 1
                 usage = message.get('usage') or event.get('usage') or {}
                 cost = usage.get('cost')
                 if isinstance(cost, dict): cost = cost.get('total')
@@ -223,6 +237,9 @@ def parse_native_pi(path, duration_seconds, status, error=None):
                 tool_seconds = (tool_seconds or 0.0) + float(event['durationMs']) / 1000.0
             elif event.get('duration_seconds') is not None:
                 tool_seconds = (tool_seconds or 0.0) + float(event['duration_seconds'])
+    if status == 'succeeded' and model_calls > 0 and successful_turns == 0:
+        status = 'failed'
+        error = error or last_error_message or 'all assistant turns ended with stopReason=error'
     return dict(duration_seconds=round(duration_seconds, 3), model_calls=model_calls or None,
                 tool_calls=tool_calls or None,
                 model_seconds=round(model_seconds, 3) if model_seconds is not None else None,

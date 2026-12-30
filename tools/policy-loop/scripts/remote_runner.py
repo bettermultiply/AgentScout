@@ -865,12 +865,15 @@ def run_live(host, args):
         raise ValueError('invalid instance name')
     if not re.fullmatch(NAME_PATTERN, args.policy):
         raise ValueError(f'invalid policy name: {args.policy!r}')
-    policy_state = args.policy_state
+    policy_state = getattr(args, 'policy_state', None)
     if policy_state and not re.fullmatch(NAME_PATTERN, policy_state):
         raise ValueError(f'invalid --policy-state name: {policy_state!r}')
-    image = getattr(args, 'image', 'ascout') or 'ascout'
+    image = getattr(args, 'image', None) or 'ascout'
     if not re.fullmatch(NAME_PATTERN, image):
         raise ValueError(f'invalid image name: {image!r}')
+    thinking = getattr(args, 'thinking', None) or 'high'
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', thinking):
+        raise ValueError(f'invalid --thinking level: {thinking!r}')
     policy_dir = args.policy_dir if args.policy_dir is not None else corpus.ROOT/'assets/policy'/args.policy
     if not policy_dir.is_dir():
         raise ValueError(f'policy directory does not exist: {policy_dir}')
@@ -908,8 +911,8 @@ def run_live(host, args):
                         destination.unlink(missing_ok=True)
                     shutil.copytree(policy_dir, destination, ignore=ignored, symlinks=True)
                 corpus.dump(staging/'live.json', dict(instance=instance, label=label, remote=host.alias,
-                            smoke=args.smoke_no_model, policy=args.policy, model=args.model,
-                            thinking=getattr(args, 'thinking', 'high'), execution_mode=getattr(args, 'execution_mode', 'ascout'),
+                            smoke=args.smoke_no_model, policy=args.policy, image=image, model=args.model,
+                            thinking=thinking, execution_mode=getattr(args, 'execution_mode', 'ascout'),
                             spec_model=args.spec_model, timeout=args.timeout, policy_state=policy_state))
                 (staging/'live.json').chmod(0o644)
                 active = True
