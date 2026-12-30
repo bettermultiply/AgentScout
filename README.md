@@ -10,7 +10,7 @@ AScout（Agent Scout）是面向 Agent 投机执行的通用底座，位于投�
 
 - **control plane（Rust）**：持有 Speculative Tree 与 Branch 状态，编排 Policy Engine、Gateway、UI Projection、Ledger 及外部观察，支持前台 TUI 与浏览器 WebUI。
 - **Agent 接入（Pi）**：以 Pi 作为首个 Product Integration 原型，经进程内 ASC-Proxy 对接控制与执行双通道，支持工具调用与模型推理投机。
-- **Runtime 与 Backend**：提供文件系统 Backend（overlay / btrfs 数据面、namespace holder、cgroup 冻结）及进程隔离，Firecracker 与 NLE 验证 workload 作为独立 Backend 接入。
+- **Runtime 与 Backend**：提供文件系统 Backend（overlay / btrfs 数据面、namespace holder、cgroup 冻结）及进程隔离，NLE 验证 workload 作为独立 Backend 接入。
 - **当前边界**：Pi 与 NLE 是首个接入和验证载体，不属于 AScout 核心语义；完整嵌套端到端覆盖、跨组件故障恢复与通用 Agent 产品接入仍在完善中，文件系统测试与环境注意见 [文件系统测试](docs/fs-backend/testing.md)。
 
 ## 快速开始（Linux x86_64）
