@@ -44,7 +44,7 @@ Runtime 是 AScout 承载 Agent 一步动作（模型推理或工具调用）的
 
 ## 可插拔能力与能力协商
 
-Runtime 允许按需组合进程、OverlayFS、Btrfs、容器、Firecracker VM 及外部效果插件等能力，不预先绑定某种固定形态（例如 VM 已提供完整文件隔离时无需叠加 Overlay）。
+Runtime 允许按需组合进程、OverlayFS、Btrfs、容器及外部效果插件等能力，不预先绑定某种固定形态。
 
 在满足正确性与非干扰约束的前提下，状态应优先以低成本方式（共享、写时复制、按需创建）承载；若当前配置无法提供某项保证，必须通过 [runtime proxy 契约](runtime-adapter-contract.md) 如实声明，由 control plane 拒绝不兼容策略或执行明确降级，绝不将未隔离状态声称为已隔离。
 

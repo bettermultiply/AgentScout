@@ -5,7 +5,6 @@ use serde_json::Value;
 
 use super::{
     filesystem::{FilesystemBackend, FilesystemConfig},
-    firecracker::{FirecrackerBackend, FirecrackerConfig},
     nle::{NleBackend, NleConfig},
 };
 use crate::{
@@ -23,16 +22,6 @@ pub fn resolve(kind: &str, config: &Value) -> Result<BackendImplementation, Box<
                 (
                     NleBackend::capability_declaration(),
                     Arc::new(move || Ok(Arc::new(NleBackend::new(config.clone())?) as _)),
-                )
-            }
-            "firecracker" => {
-                let config: FirecrackerConfig = serde_json::from_value(config.clone())?;
-                (
-                    RuntimeCapabilities {
-                        branch_environment: true,
-                        ..Default::default()
-                    },
-                    Arc::new(move || Ok(Arc::new(FirecrackerBackend::new(config.clone())?) as _)),
                 )
             }
             "network" => {
