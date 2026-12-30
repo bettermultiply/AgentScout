@@ -351,6 +351,7 @@ impl Channel {
                     model: request["model"].as_str().unwrap_or_default().into(),
                     prompt: request["prompt"].as_str().unwrap_or_default().into(),
                     max_tokens: request["max_tokens"].as_u64().unwrap_or_default(),
+                    thinking: request["thinking"].as_str().map(str::to_owned),
                     timeout_ms,
                     trace_context: crate::telemetry::Carrier::current(),
                 })

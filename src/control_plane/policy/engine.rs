@@ -144,8 +144,15 @@ impl PolicyEngine {
                 if input.len() > grant.max_prompt_bytes.unwrap_or(128 * 1024) {
                     return Err(invalid("Policy prompt exceeds configured limit"));
                 }
-                if !embedding && (tokens == 0 || tokens > 1024) {
-                    return Err(invalid("Policy max_tokens must be between 1 and 1024"));
+                if !embedding && (tokens == 0 || tokens > 4096) {
+                    return Err(invalid("Policy max_tokens must be between 1 and 4096"));
+                }
+                if !embedding
+                    && let Some(thinking) = request.get("thinking")
+                    && !thinking.is_null()
+                    && thinking.as_str().is_none_or(|value| value.trim().is_empty())
+                {
+                    return Err(invalid("Policy thinking must be a non-empty string"));
                 }
                 let models = if embedding { grant.embed_models } else { grant.models };
                 if !models.contains(&format!("{provider}/{model}")) {
@@ -448,6 +455,67 @@ policy_model_grant:
                     assert!(result.unwrap_err().to_string().contains("Policy prompt exceeds configured limit"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn model_complete_passes_thinking_and_allows_up_to_4096_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.yaml");
+        std::fs::write(dir.path().join("decisions.py"), r#"
+def on_task_end(speculations, capabilities):
+    capabilities.model_complete(speculations[0])
+"#).unwrap();
+        std::fs::write(&path, r#"version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 0}
+rebalance: false
+rules: []
+on_task_end: on_task_end
+policy_model_grant:
+  decisions: [on_task_end]
+  models: [mock/strong]
+  max_requests: 1
+  timeout_ms: 5000
+"#).unwrap();
+        let engine = PolicyEngine::new("/usr/bin/python3".into(), Duration::from_secs(20)).unwrap();
+        let policy = engine.compile(&path).unwrap();
+        let grant = policy.policy_model_grant().unwrap();
+
+        let mut seen_thinking = None;
+        let mut seen_tokens = None;
+        engine.evaluate(&policy, Decision::OnTaskEnd, None, &json!({
+            "task": {}, "authority_actions": [], "meta": {},
+            "speculations": [{"provider": "mock", "model": "strong", "prompt": "review",
+                "max_tokens": 2048, "thinking": "low"}],
+        }), Some(ModelCapability {
+            models: &grant.models, embed_models: &grant.embed_models, embed: None, requests: grant.max_requests,
+            max_prompt_bytes: grant.max_prompt_bytes, timeout: None, cancelled: None,
+            complete: &mut |request, _| {
+                seen_thinking = request["thinking"].as_str().map(str::to_owned);
+                seen_tokens = request["max_tokens"].as_u64();
+                Ok(json!({"text": "ok"}))
+            },
+        })).unwrap();
+        assert_eq!(seen_thinking.as_deref(), Some("low"));
+        assert_eq!(seen_tokens, Some(2048));
+
+        for (bad_req, expected_err) in [
+            (json!({"provider": "mock", "model": "strong", "prompt": "review", "max_tokens": 4097}),
+             "Policy max_tokens must be between 1 and 4096"),
+            (json!({"provider": "mock", "model": "strong", "prompt": "review", "max_tokens": 2048, "thinking": "   "}),
+             "Policy thinking must be a non-empty string"),
+        ] {
+            let err = engine.evaluate(&policy, Decision::OnTaskEnd, None, &json!({
+                "task": {}, "authority_actions": [], "meta": {},
+                "speculations": [bad_req],
+            }), Some(ModelCapability {
+                models: &grant.models, embed_models: &grant.embed_models, embed: None, requests: grant.max_requests,
+                max_prompt_bytes: grant.max_prompt_bytes, timeout: None, cancelled: None,
+                complete: &mut |_, _| panic!("invalid request must be rejected before callback"),
+            })).unwrap_err();
+            assert!(err.to_string().contains(expected_err), "{err}");
         }
     }
 }

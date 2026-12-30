@@ -34,22 +34,24 @@ rules:
     effect:
       function: effect
       policy_config:
-        adapter: tau2
+        adapter: coding
         readonly_tools: [read, grep, glob, ls]
         readonly_prefixes: [get_, search_, list_, lookup_, airline.get_, airline.list_, airline.lookup_, airline.search_, retail.get_, retail.lookup_, billing.get_, billing.lookup_, delivery.get_, delivery.lookup_]
-        write_tools: [write, transfer, airline.change_flight, retail.create_return, billing.cancel_charge, delivery.reschedule]
-        hold_final_answer: false
+        write_tools: [edit, write, transfer, airline.change_flight, retail.create_return, billing.cancel_charge, delivery.reschedule]
+        hold_final_answer: true
     match:
       function: match
       history: {mode: transcript_tail, max_entries: 64}
       policy_config:
-        adapter: tau2
+        adapter: coding
         max_steps: 6
         readonly_tools: [read, grep, glob, ls]
         readonly_prefixes: [get_, search_, list_, lookup_, airline.get_, airline.list_, airline.lookup_, airline.search_, retail.get_, retail.lookup_, billing.get_, billing.lookup_, delivery.get_, delivery.lookup_]
         verifier_model: zai-coding-cn/glm-5.4
-        write_tools: [write, transfer, airline.change_flight, retail.create_return, billing.cancel_charge, delivery.reschedule]
-        hold_final_answer: false
+        verifier_thinking: "low"
+        verifier_max_tokens: 2048
+        write_tools: [edit, write, transfer, airline.change_flight, retail.create_return, billing.cancel_charge, delivery.reschedule]
+        hold_final_answer: true
     dispose: dispose
 record: true
 on_task_end: on_task_end

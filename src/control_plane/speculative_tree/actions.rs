@@ -594,14 +594,34 @@ impl SpeculativeTree {
             }
             BeforeActionOutcome::Suspend { reason, detail } => {
                 self.handle_branch_suspended(&branch_id, reason, detail.as_deref())?;
+                if let Ok(branch) = self.branch_mut(&branch_id)
+                    && branch.status == BranchStatus::Blocked(reason)
+                {
+                    branch.progress.blocked_action = Some(BlockedAction {
+                        action_id: action_id.clone(),
+                        action_kind,
+                        name: name.clone(),
+                        arguments,
+                        reason,
+                        detail: detail.clone(),
+                    });
+                }
                 json!({"phase":"suspend", "reason":reason, "detail":detail})
             }
             BeforeActionOutcome::Simulate => {
-                self.branch_mut(&branch_id)?.progress.pending_hooks.remove(&action_id);
+                let progress = &mut self.branch_mut(&branch_id)?.progress;
+                progress.pending_hooks.remove(&action_id);
+                if progress.blocked_action.as_ref().is_some_and(|a| a.action_id == action_id) {
+                    progress.blocked_action = None;
+                }
                 json!({"phase":"simulate"})
             }
             BeforeActionOutcome::Deny { reason } => {
-                self.branch_mut(&branch_id)?.progress.pending_hooks.remove(&action_id);
+                let progress = &mut self.branch_mut(&branch_id)?.progress;
+                progress.pending_hooks.remove(&action_id);
+                if progress.blocked_action.as_ref().is_some_and(|a| a.action_id == action_id) {
+                    progress.blocked_action = None;
+                }
                 json!({"phase":"deny", "reason":reason})
             }
         };

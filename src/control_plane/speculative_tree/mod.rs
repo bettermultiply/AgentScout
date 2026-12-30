@@ -280,6 +280,17 @@ pub enum RuntimeExecutionState {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BlockedAction {
+    pub action_id: String,
+    pub action_kind: ActionKind,
+    pub name: String,
+    pub arguments: Value,
+    pub reason: BlockedReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct BranchProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +312,8 @@ pub(crate) struct BranchProgress {
     pub completed_tools: Vec<Value>,
     #[serde(skip)]
     pub pending_hooks: BTreeSet<String>,
+    #[serde(skip)]
+    pub blocked_action: Option<BlockedAction>,
 }
 
 impl BranchProgress {

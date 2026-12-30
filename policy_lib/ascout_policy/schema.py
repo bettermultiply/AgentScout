@@ -1083,6 +1083,37 @@ class SiblingOutput:
 
 
 @dataclass(frozen=True, slots=True)
+class BlockedAction:
+    action_id: str
+    action_kind: str | None
+    name: str | None
+    tool_name: str | None
+    arguments: Mapping[str, Any]
+    reason: BlockedReason | str | None = None
+    detail: str | None = None
+
+    @classmethod
+    def _from_raw(cls, raw: Any) -> BlockedAction | None:
+        if raw is None or isinstance(raw, BlockedAction):
+            return raw
+        if not isinstance(raw, Mapping):
+            return None
+        name = raw.get('name') or raw.get('tool_name')
+        tool_name = raw.get('tool_name') or (
+            name if raw.get('action_kind') in (None, 'tool_execution') else None
+        )
+        return cls(
+            action_id=str(raw.get('action_id') or ''),
+            action_kind=raw.get('action_kind'),
+            name=str(name) if name is not None else None,
+            tool_name=str(tool_name) if tool_name is not None else None,
+            arguments=_freeze_map(raw.get('arguments')),
+            reason=_enum_opt(BlockedReason, raw.get('reason')),
+            detail=raw.get('detail'),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateFacts:
     branch: BranchView
     yielded: bool
@@ -1109,6 +1140,7 @@ class CandidateFacts:
     sibling_reusable_tools: tuple[Mapping[str, Any], ...] = ()
     session_reusable_tools: tuple[Mapping[str, Any], ...] = ()
     sibling_outputs: tuple[SiblingOutput, ...] = ()
+    blocked_action: BlockedAction | None = None
 
     @classmethod
     def _from_raw(cls, raw: Any) -> CandidateFacts:
@@ -1141,6 +1173,7 @@ class CandidateFacts:
             sibling_reusable_tools=tuple(_freeze_map(tool) for tool in (raw.get('sibling_reusable_tools') or ())),
             session_reusable_tools=tuple(_freeze_map(tool) for tool in (raw.get('session_reusable_tools') or ())),
             sibling_outputs=tuple(SiblingOutput._from_raw(item) for item in (raw.get('sibling_outputs') or ())),
+            blocked_action=BlockedAction._from_raw(raw.get('blocked_action')),
         )
 
 
