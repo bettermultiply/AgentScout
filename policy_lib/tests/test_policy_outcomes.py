@@ -10,11 +10,53 @@ from ascout_policy.info_match import filter_novel_readonly
 from ascout_policy.readonly_salvage import collect_readonly_salvage
 from ascout_policy.guards import is_workspace_write
 from ascout_policy.verification import is_workspace_mutation, verification_outcome
+from ascout_policy.schema import _unpack_param
 from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
 from ascout_policy.shell_split import split_pipeline_stages, top_level_statements
 
 
+class TaskEndInputTest(unittest.TestCase):
+    def test_callback_preserves_structured_rows_and_legacy_keys(self):
+        prediction = {'tool_calls': [{'arguments': {'command': 'git status'}}]}
+        data = {
+            'task': {'task_id': 'task-1', 'user_task': {'prompts': ['hello']}},
+            'speculations': [
+                {'prediction': prediction, 'proposals': [
+                    {'proposal_id': 'p1', 'payload': prediction},
+                    {'proposal_id': 'p2', 'payload': {'tool_calls': []}, 'payload_truncated': True},
+                ]},
+                {'prediction': 'legacy value'},
+            ],
+            'authority_actions': [{'arguments': {'command': 'git status'}, 'result': {'output': 'clean'}}],
+            'meta': {'speculations_truncated': True},
+        }
+        unpack = lambda name: _unpack_param('on_task_end', name, data)
+        first, legacy = unpack('speculations')
+        self.assertEqual(first['prediction'], prediction)
+        self.assertEqual([p['proposal_id'] for p in first['proposals']], ['p1', 'p2'])
+        self.assertTrue(first['proposals'][1]['payload_truncated'])
+        self.assertEqual(legacy, {'prediction': 'legacy value', 'proposals': []})
+        self.assertEqual(unpack('authority_actions'), data['authority_actions'])
+        self.assertEqual(unpack('task').task_id, 'task-1')
+        self.assertTrue(unpack('meta').speculations_truncated)
+        self.assertFalse(unpack('meta').authority_actions_truncated)
+    def test_task_end_proposal_schema_accepts_rust_summary_fields(self):
+        proposal = ap.ProposalView._from_raw({
+            'proposal_id': 'proposal-1',
+            'rule_name': 'predict',
+            'payload': {'tool_calls': []},
+            'provenance': {'label': 'test'},
+            'base_chance_id': 'chance-0',
+            'model_options': {'model': 'fake/model', 'thinking': 'low'},
+        })
+        self.assertEqual(proposal.id, 'proposal-1')
+        self.assertEqual(proposal.rule_name, 'predict')
+        self.assertEqual(proposal.model, 'fake/model')
+        self.assertEqual(proposal.thinking, 'low')
+
+
 class VerificationOutcomeTest(unittest.TestCase):
+
     def test_expected_failure_stops_before_workspace_mutation(self):
         for command, expected in (
             ('git stash && git status --short && git stash list', ap.Extent.STOP),
