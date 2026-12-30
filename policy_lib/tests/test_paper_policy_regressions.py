@@ -138,11 +138,14 @@ class TomasuLLMVanillaTests(unittest.TestCase):
             )
             self.assertEqual(eff.mode, ap.EffectMode.DENY, (tool, arguments, eff))
 
-    def test_tool_runahead_high_latency_admission_and_no_promote_v_reuse_settlement(self):
+    def test_tool_runahead_high_latency_admission_and_gap_b_no_early_discard(self):
         cfg = self.cfg['rules'][0]['admit']['policy_config']
+        self.assertEqual(cfg['chain_depth'], 4)
         depth0 = ap.BranchView._from_raw({'branch_id': 'authority', 'is_candidate': False, 'assumption_depth': 0})
+        depth3 = ap.BranchView._from_raw({'branch_id': 'b3', 'is_candidate': True, 'assumption_depth': 3})
+        depth4 = ap.BranchView._from_raw({'branch_id': 'b4', 'is_candidate': True, 'assumption_depth': 4})
 
-        # High-latency tools (weight >= 30) are admitted; fast shell/read tools are rejected.
+        # High-latency tools (weight >= 30) are admitted up to depth K=4; fast shell/read tools are rejected.
         for cmd, allowed in (
             ('pytest tests/test_core.py', True),
             ('python -m pytest tests/test_core.py', True),
@@ -156,22 +159,26 @@ class TomasuLLMVanillaTests(unittest.TestCase):
         ):
             op = ap.AdmitOp('bash', 'bash', {'command': cmd})
             self.assertIs(self.mod.admit_tool_runahead(op, depth0, cfg), allowed, cmd)
+        self.assertTrue(self.mod.admit_tool_runahead(ap.AdmitOp('bash', 'bash', {'command': 'pytest tests/b.py'}), depth3, cfg))
+        self.assertFalse(self.mod.admit_tool_runahead(ap.AdmitOp('bash', 'bash', {'command': 'pytest tests/c.py'}), depth4, cfg))
         self.assertFalse(self.mod.admit_tool_runahead(ap.AdmitOp('read', 'read', {'path': 'src/a.py'}), depth0, cfg))
 
-        # Boundary 1 (slow tool finished; authority has not decoded next model turn yet):
-        # never Promote; park once via Yield when pass/fail polarity matches, Discard on polarity divergence.
+        # Gap B: At Authority's Boundary 1 (T1 completes), ô(T1) polarity mismatch MUST NOT early-discard B1 (T2).
         proposal = ap.ProposalView._from_raw({
             'id': 'p1',
             'payload': {'isError': False, 'content': [{'type': 'text', 'text': '5 passed in 0.4s'}]},
             'provenance': {'source': 'draft_model', 'label': self.mod.TOOL_RUNAHEAD},
         })
         cand_b1 = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'b1', 'is_candidate': True, 'assumption_depth': 1},
             'speculation_kind': 'tool_execution',
             'full_acceptance_eligible': True,
             'tool_reuse_eligible': False,
             'yielded': False,
         })
-        authority_b1 = ap.CandidateFacts._from_raw({})
+        authority_b1 = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'authority', 'is_candidate': False, 'assumption_depth': 0},
+        })
         pre_tool = ap.ToolRecord._from_raw({
             'action_id': 'a1', 'kind': 'tool_execution', 'tool_name': 'read', 'status': 'succeeded',
             'arguments': {'path': 'src/a.py'},
@@ -182,39 +189,31 @@ class TomasuLLMVanillaTests(unittest.TestCase):
         writes = ap.ActionWrites._from_raw({})
         suffix = ap.AuthoritySuffix._from_raw({})
 
-        same_polarity = {'is_error': False, 'content': [{'type': 'text', 'text': '7 passed in 1.6s\n'}]}
+        # Actual T1 failed (is_error=True) while draft predicted pass (isError=False) -> STILL park B1 via Yield!
+        diverged_polarity = {'is_error': True, 'content': [{'type': 'text', 'text': '1 failed'}]}
         matched_b1 = self.mod.match_runahead(
-            proposal, cand_b1, authority_b1, same_polarity, [pre_tool], reads, writes, fresh, suffix, '/workspace',
+            proposal, cand_b1, authority_b1, diverged_polarity, [pre_tool], reads, writes, fresh, suffix, '/workspace',
         )
-        self.assertEqual(matched_b1.verdict, ap.MatchVerdict.INCOMPATIBLE)
+        self.assertFalse((matched_b1.details or {}).get('v_pred_polarity'))
         self.assertTrue((matched_b1.details or {}).get('park_for_next_turn'))
         disp_b1 = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
             'branch_id': 'b1', 'chance_id': 'c1', 'is_finished': True, 'yielded': False,
             'match': matched_b1.to_dict(), 'candidate': {'full_acceptance_eligible': True},
             'candidate_results': [pre_tool],
-        })])
+        })], parent_branch_id='authority')
         self.assertEqual(disp_b1.to_dict(), {'b1': {'intent': 'Yield'}})
 
-        # Diverged polarity or tainted candidate tool must early-squash via Discard.
-        for outcome, freshness in (
-            ({'is_error': True, 'content': [{'type': 'text', 'text': '1 failed'}]}, fresh),
-            (same_polarity, ap.ActionFreshness(True, {'a1': 'tainted'})),
-        ):
-            bad_b1 = self.mod.match_runahead(
-                proposal, cand_b1, authority_b1, outcome, [pre_tool], reads, writes, freshness, suffix, '/workspace',
-            )
-            self.assertFalse((bad_b1.details or {}).get('park_for_next_turn'))
-            disp_bad = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
-                'branch_id': 'b1', 'chance_id': 'c1', 'is_finished': True, 'yielded': False,
-                'match': bad_b1.to_dict(), 'candidate': {'full_acceptance_eligible': True},
-                'candidate_results': [pre_tool],
-            })])
-            self.assertEqual(disp_bad.to_dict(), {'b1': {'intent': 'Discard'}})
+        # Tainted candidate tool at Boundary 1 must still be discarded fail-closed.
+        tainted_b1 = self.mod.match_runahead(
+            proposal, cand_b1, authority_b1, diverged_polarity, [pre_tool], reads, writes,
+            ap.ActionFreshness(True, {'a1': 'tainted'}), suffix, '/workspace',
+        )
+        self.assertFalse((tainted_b1.details or {}).get('park_for_next_turn'))
 
-        # Boundary 2 (authority decoded next model turn): exact V_reuse -> Salvage, mismatch -> Discard (never re-Yield).
+        # Boundary 2: Authority still emits T2 after seeing real õ(T1) -> B1 commits T2 via Salvage!
         cand_b2 = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'b1', 'is_candidate': True, 'assumption_depth': 1},
             'speculation_kind': 'tool_execution',
-            'full_acceptance_eligible': True,
             'tool_reuse_eligible': True,
             'yielded': True,
         })
@@ -227,24 +226,148 @@ class TomasuLLMVanillaTests(unittest.TestCase):
         self.assertEqual(list(hit_b2.reusable_tools), [ap.ToolReuse((ap.ToolReuseSource('a1'),), 't_next')])
         disp_hit = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
             'branch_id': 'b1', 'chance_id': 'c1', 'is_finished': True, 'yielded': True,
-            'match': hit_b2.to_dict(), 'candidate': {'tool_reuse_eligible': True},
+            'match': hit_b2.to_dict(),
+            'candidate': {'branch': {'branch_id': 'b1', 'policy_state': {}}, 'tool_reuse_eligible': True},
             'candidate_results': [pre_tool],
-        })])
+        })], parent_branch_id='authority')
         self.assertEqual(disp_hit.to_dict()['b1']['intent'], 'Salvage')
 
+        # Mismatch at Boundary 2 strictly Discards (never re-Yields).
         auth_miss = ap.CandidateFacts._from_raw({
             'tool_calls': [{'id': 't_other', 'name': 'read', 'arguments': {'path': 'src/other.py'}}],
         })
         miss_b2 = self.mod.match_runahead(
             proposal, cand_b2, auth_miss, None, [pre_tool], reads, writes, fresh, suffix, '/workspace',
         )
-        self.assertEqual(miss_b2.reusable_tools, ())
         disp_miss = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
             'branch_id': 'b1', 'chance_id': 'c1', 'is_finished': True, 'yielded': True,
             'match': miss_b2.to_dict(), 'candidate': {'tool_reuse_eligible': True},
             'candidate_results': [pre_tool],
-        })])
+        })], parent_branch_id='authority')
         self.assertEqual(disp_miss.to_dict(), {'b1': {'intent': 'Discard'}})
+
+    def test_nested_chain_zero_remount_adoption_happy_and_squash_paths(self):
+        reads = ap.ActionReads._from_raw({})
+        writes = ap.ActionWrites._from_raw({})
+        suffix = ap.AuthoritySuffix._from_raw({})
+
+        # 1. B1 spawns nested B2 via predict_tool_runahead -> marks B1.policy_state['nested_child_owner'] = 'b1'.
+        caps = Mock()
+        caps.model_complete.return_value = {'text': '{"text": "1 passed", "is_error": false}'}
+        runtime = ap.RuntimeView._from_raw({'capabilities': {'effect_protection': {'fs_cow': True}}})
+        b1_view = ap.BranchView._from_raw({'branch_id': 'b1', 'is_candidate': True, 'assumption_depth': 1})
+        pred = self.mod.predict_tool_runahead(
+            ap.ChanceInfo._from_raw({'chance_id': 'c2', 'tool_name': 'bash', 'arguments': {'command': 'pytest tests/a.py'}}),
+            b1_view, (), runtime, (), caps, {'max_live_candidates': 4, 'obs_drafter_model': 'deepseek/deepseek-flash'},
+        )
+        self.assertIsInstance(pred, ap.WithState)
+        self.assertEqual(pred.patch, {self.mod.NESTED_CHILD_OWNER: 'b1'})
+
+        b2_prop = ap.ProposalView._from_raw({
+            'id': 'p2',
+            'payload': {'isError': False, 'content': [{'type': 'text', 'text': '1 passed'}]},
+            'provenance': {'source': 'draft_model', 'label': self.mod.TOOL_RUNAHEAD},
+        })
+        b1_as_parent = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'b1', 'is_candidate': True, 'assumption_depth': 1},
+        })
+        b2_inner = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'b2', 'is_candidate': True, 'assumption_depth': 2},
+            'speculation_kind': 'tool_execution',
+            'tool_reuse_eligible': False,
+            'yielded': False,
+        })
+        t3_rec = ap.ToolRecord._from_raw({
+            'action_id': 't3', 'kind': 'tool_execution', 'tool_name': 'bash', 'status': 'succeeded',
+            'arguments': {'command': 'pytest tests/b.py'},
+            'result': {'is_error': False, 'content': [{'type': 'text', 'text': '2 passed'}]},
+        })
+        t2_rec = ap.ToolRecord._from_raw({
+            'action_id': 't2', 'kind': 'tool_execution', 'tool_name': 'bash', 'status': 'succeeded',
+            'arguments': {'command': 'pytest tests/a.py'},
+            'result': {'is_error': False, 'content': [{'type': 'text', 'text': '1 passed'}]},
+        })
+
+        # 2. Happy path: V_pred(T2) passes inside B1 -> B2 parks via Yield() & keeps nested_child_owner='b1'.
+        inner_ok = self.mod.match_runahead(
+            b2_prop, b2_inner, b1_as_parent, {'is_error': False, 'content': [{'type': 'text', 'text': '1 passed'}]},
+            [t3_rec], reads, writes, ap.ActionFreshness(True, {'t3': 'fresh'}), suffix, '/workspace',
+        )
+        self.assertTrue((inner_ok.details or {}).get('is_nested'))
+        self.assertTrue((inner_ok.details or {}).get('park_for_next_turn'))
+        disp_inner_ok = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
+            'branch_id': 'b2', 'chance_id': 'c2', 'is_finished': True, 'yielded': False,
+            'match': inner_ok.to_dict(), 'candidate': {}, 'candidate_results': [t3_rec],
+        })], parent_branch_id='b1')
+        self.assertIsInstance(disp_inner_ok, ap.WithState)
+        self.assertEqual(disp_inner_ok.patch, {self.mod.NESTED_CHILD_OWNER: 'b1'})
+        self.assertEqual(disp_inner_ok.result.to_dict(), {'b2': {'intent': 'Yield'}})
+
+        # B1 settles on Authority with V_reuse(T2) and nested_child_owner=='b1' -> commits via Yield(reuse=[T2]).
+        b1_prop = ap.ProposalView._from_raw({'id': 'p1', 'provenance': {'source': 'draft_model', 'label': self.mod.MODEL_ACTION_DRAFT}})
+        b1_cand = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'b1', 'is_candidate': True, 'assumption_depth': 1, 'policy_state': {'nested_child_owner': 'b1'}},
+            'speculation_kind': 'model_inference', 'tool_reuse_eligible': True,
+        })
+        auth_t2 = ap.CandidateFacts._from_raw({
+            'tool_calls': [{'id': 'auth-t2', 'name': 'bash', 'arguments': {'command': 'pytest tests/a.py'}}],
+        })
+        b1_match = self.mod.match_runahead(
+            b1_prop, b1_cand, auth_t2, None, [t2_rec], reads, writes,
+            ap.ActionFreshness(True, {'t2': 'fresh'}), suffix, '/workspace',
+        )
+        disp_b1_yield = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
+            'branch_id': 'b1', 'chance_id': 'c1', 'is_finished': True, 'yielded': False,
+            'match': b1_match.to_dict(),
+            'candidate': {'branch': {'branch_id': 'b1', 'policy_state': {'nested_child_owner': 'b1'}}, 'tool_reuse_eligible': True},
+            'candidate_results': [t2_rec],
+        })], parent_branch_id='authority')
+        self.assertEqual(disp_b1_yield.to_dict()['b1']['intent'], 'Yield')
+        self.assertEqual(disp_b1_yield.to_dict()['b1']['reuse_tool_result'], [{'sources': [{'action_id': 't2'}], 'target_action_id': 'auth-t2'}])
+
+        # Adopted B2 (reattached=True, inherited nested_child_owner='b1' != 'b2') commits T3 on Authority via Salvage!
+        b2_adopted = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'b2', 'is_candidate': True, 'assumption_depth': 1, 'policy_state': {'nested_child_owner': 'b1'}},
+            'speculation_kind': 'model_inference', 'reattached': True, 'yielded': False, 'tool_reuse_eligible': True,
+        })
+        auth_t3 = ap.CandidateFacts._from_raw({
+            'tool_calls': [{'id': 'auth-t3', 'name': 'bash', 'arguments': {'command': 'cd /workspace && pytest tests/b.py'}}],
+        })
+        b2_match = self.mod.match_runahead(
+            b2_prop, b2_adopted, auth_t3, None, [t3_rec], reads, writes,
+            ap.ActionFreshness(True, {'t3': 'fresh'}), suffix, '/workspace',
+        )
+        self.assertEqual(list(b2_match.reusable_tools), [ap.ToolReuse((ap.ToolReuseSource('t3'),), 'auth-t3')])
+        disp_b2_commit = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
+            'branch_id': 'b2', 'chance_id': 'c_next', 'is_finished': True, 'yielded': False,
+            'match': b2_match.to_dict(),
+            'candidate': {'branch': {'branch_id': 'b2', 'policy_state': {'nested_child_owner': 'b1'}}, 'reattached': True, 'tool_reuse_eligible': True},
+            'candidate_results': [t3_rec],
+        })], parent_branch_id='authority')
+        self.assertEqual(disp_b2_commit.to_dict()['b2']['intent'], 'Salvage')
+
+        # 3. Squash path: V_pred(T2) fails inside B1 -> B2 is squashed (Discard) & clears nested_child_owner;
+        # B1 then commits T2 via Salvage (not Yield).
+        inner_bad = self.mod.match_runahead(
+            b2_prop, b2_inner, b1_as_parent, {'is_error': True, 'content': [{'type': 'text', 'text': '1 failed'}]},
+            [t3_rec], reads, writes, ap.ActionFreshness(True, {'t3': 'fresh'}), suffix, '/workspace',
+        )
+        self.assertFalse((inner_bad.details or {}).get('park_for_next_turn'))
+        disp_inner_bad = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
+            'branch_id': 'b2', 'chance_id': 'c2', 'is_finished': True, 'yielded': False,
+            'match': inner_bad.to_dict(), 'candidate': {}, 'candidate_results': [t3_rec],
+        })], parent_branch_id='b1')
+        self.assertIsInstance(disp_inner_bad, ap.WithState)
+        self.assertEqual(disp_inner_bad.patch, {self.mod.NESTED_CHILD_OWNER: None})
+        self.assertEqual(disp_inner_bad.result.to_dict(), {'b2': {'intent': 'Discard'}})
+
+        disp_b1_salvage = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
+            'branch_id': 'b1', 'chance_id': 'c1', 'is_finished': True, 'yielded': False,
+            'match': b1_match.to_dict(),
+            'candidate': {'branch': {'branch_id': 'b1', 'policy_state': {'nested_child_owner': None}}, 'tool_reuse_eligible': True},
+            'candidate_results': [t2_rec],
+        })], parent_branch_id='authority')
+        self.assertEqual(disp_b1_salvage.to_dict()['b1']['intent'], 'Salvage')
 
     def test_model_action_draft_exact_reuse_cd_norm_wait_and_strict_discard(self):
         self.assertTrue(self.cfg['rules'][1]['predict']['defaults'].get('candidate_guidance'))

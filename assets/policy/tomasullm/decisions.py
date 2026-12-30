@@ -1,17 +1,25 @@
-"""TomasuLLM-Vanilla speculative execution policy for AScout (arXiv:2609.38201v2 §3.6–§3.7, Table 9).
+"""TomasuLLM-Vanilla speculative execution policy for AScout (arXiv:2609.38201v2 §3.6–§3.7, §5.3, Table 9).
 
 Faithful baseline semantics:
   - Main-agent parity (Table 9): NEVER uses Promote to replace the main agent's own LLM turn.
     The frontier model always decodes its own turn; TomasuLLM only pre-executes tool calls in
     COW overlays and commits validated tool outputs + COW workspace write deltas via
-    Salvage(reuse_tool_result=..., results=...) when V_reuse = V_act & V_dep & V_record & V_effect holds.
+    Salvage/Yield(reuse_tool_result=..., results=...) when V_reuse = V_act & V_dep & V_record & V_effect holds.
+  - Multi-step nested run-ahead chains up to depth K = 4 (§5.3) with Zero-Remount Adoption:
+      * At Authority's Boundary 1 (T1 completes), V_pred(T1) NEVER early-discards B1 (T2) on
+        observation polarity mismatch (§3.7): B1 parks once via Yield() until Authority decodes
+        its next action, where strict V_reuse decides commit vs Discard.
+      * At an inner candidate Boundary 1 (T2 completes inside B1), V_pred(T2) evaluates pass/fail
+        polarity against T2's actual outcome inside B1: failure immediately squashes nested B2 (T3),
+        while success parks B2 via Yield() inside B1.
+      * When B1 commits T2 to Authority and has a surviving nested child B2, B1 settles via
+        Yield(reuse_tool_result=[T2], results=...) so AScout's reparent_nested_yielded_children
+        adopts B2 (reattached=True) onto Authority's next Chance and retires B1; otherwise B1
+        commits via Salvage and cleans up immediately.
   - COW-isolated workspace execution (fs_write: allow) for read/edit/write/search/bash with
     workspace_shell_boundary enforcement and a serial barrier on external network calls.
-  - Latency-weighted out-of-order scheduling (select_weighted) with high-latency gating
-    (_dispatch_weight >= 30) on tool_runahead so fast read/grep/sed calls do not pay obs_drafter cost.
   - Strict wrapper canonicalization (V_act): strips redundant leading `cd <workspace> &&` and
-    collapses unquoted spaces/tabs while keeping exact command/flag/pipe identity (no pipe rewriting,
-    no partial salvage of diverged branches, no cross-turn Yield after mismatch).
+    collapses unquoted spaces/tabs while keeping exact command/flag/pipe identity.
 """
 from __future__ import annotations
 
@@ -31,6 +39,7 @@ from ascout_policy.guards import (
 
 TOOL_RUNAHEAD = 'tool_runahead'
 MODEL_ACTION_DRAFT = 'model_action_draft'
+NESTED_CHILD_OWNER = 'nested_child_owner'
 
 WORKSPACE_TOOLS = frozenset({'read', 'edit', 'write', 'grep', 'glob', 'ls', 'bash'})
 HIGH_LATENCY_BINARIES = frozenset({
@@ -222,8 +231,7 @@ def admit_tool_runahead(op: ap.AdmitOp, branch: ap.BranchView, policy_config: Ma
         return False
     if effect_runahead(ap.EffectAction(kind='tool_execution', tool=op.name, arguments=op.arguments)).mode is not ap.EffectMode.ALLOW:
         return False
-    # Only speculate high-latency tools (pytest, bin/test, cargo, make, etc.) so fast
-    # shell commands never pay synchronous obs_drafter latency.
+    # Only speculate high-latency tools (pytest, bin/test, cargo, make, etc.) up to chain_depth (K=4).
     return _dispatch_weight(op.name, op.arguments) >= 30
 
 
@@ -245,12 +253,13 @@ def _can_draft(
 
 def predict_tool_runahead(
     chance: ap.ChanceInfo,
+    branch: ap.BranchView,
     history: ap.History,
     runtime: ap.RuntimeView,
     active_branches: Sequence[ap.CandidateSummary],
     capabilities: ap.Capabilities | None,
     policy_config: Mapping[str, Any],
-) -> ap.PredictBatch | ap.Abstain:
+) -> ap.PredictBatch | ap.WithState[ap.PredictBatch] | ap.Abstain:
     if capabilities is None or not _can_draft(runtime, active_branches, policy_config):
         return ap.Abstain('drafter_or_protected_slot_unavailable')
     recent = [
@@ -281,10 +290,13 @@ def predict_tool_runahead(
         return ap.Abstain('observation_draft_unavailable')
     if not isinstance(draft, dict) or type(draft.get('is_error')) is not bool or not isinstance(draft.get('text'), str):
         return ap.Abstain('invalid_observation_draft')
-    return ap.PredictBatch([ap.Proposal(
+    batch = ap.PredictBatch([ap.Proposal(
         payload=ap.ToolOutput(text=draft['text'], is_error=draft['is_error']),
         provenance=ap.Provenance(source='draft_model', label=TOOL_RUNAHEAD),
     )])
+    if branch.is_candidate and branch.branch_id:
+        return ap.WithState(batch, {NESTED_CHILD_OWNER: branch.branch_id})
+    return batch
 
 
 def predict_model_action(
@@ -302,8 +314,8 @@ def extent_runahead(
     semantic_facts: ap.SemanticFacts,
     result_facts: ap.ResultFacts,
 ) -> ap.Extent:
-    # Stop after the first completed tool so both tool_runahead and model_action_draft
-    # pre-execute one candidate tool call for exact V_reuse settlement without drifting.
+    # Stop after the first completed tool so each chain link pre-executes one candidate tool call
+    # for exact V_reuse settlement while nested tool_runahead extends deeper steps (T2 -> T3 -> T4).
     if result_facts.completed_tools:
         return ap.Extent.STOP
     if progress.phase is ap.Phase.MODEL_INFERENCE:
@@ -364,6 +376,7 @@ def _in_flight_call(candidate: ap.CandidateFacts) -> Mapping[str, Any] | None:
 def _park_tool_runahead(
     proposal: ap.ProposalView,
     candidate: ap.CandidateFacts,
+    authority: ap.CandidateFacts,
     authority_outcome: Any,
     candidate_results: Sequence[ap.ToolRecord],
     action_reads: ap.ActionReads,
@@ -371,24 +384,29 @@ def _park_tool_runahead(
     action_freshness: ap.ActionFreshness,
     authority_suffix: ap.AuthoritySuffix,
 ) -> ap.Match:
-    """Boundary 1 of tool_runahead (slow tool finished; authority has not decoded next model turn yet).
+    """Boundary 1 of tool_runahead (parent tool completed; parent has not decoded next model turn).
 
-    TomasuLLM Table 9 never Promotes to replace the main agent's LLM turn. Instead, if the
-    predicted pass/fail polarity matches and candidate work is fresh, park once via Yield()
-    until authority's immediately next model_inference emits tool_calls for exact V_reuse.
-    Otherwise early-squash via Discard().
+    TomasuLLM §3.7 semantics:
+      - Outer B1 (parent is authority): V_pred(T1) NEVER early-discards B1 (T2) on observation
+        polarity mismatch; if B1 is clean and fresh, park once via Yield() until Authority's
+        next model_inference emits a_next for strict V_reuse.
+      - Nested B2 (parent is candidate B1): evaluate V_pred(T2) pass/fail polarity against T2's
+        actual outcome inside B1. If V_pred(T2) fails, squash B2 immediately via Discard(); if
+        it holds and B2 is fresh, park B2 via Yield() inside B1 for Zero-Remount Adoption.
     """
+    is_nested = authority.branch.is_candidate or candidate.branch.assumption_depth >= 2
     actual_err = _observation_polarity(authority_outcome)
     pred_err = _observation_polarity(proposal.payload)
     v_pred_polarity = actual_err is not None and pred_err is not None and actual_err == pred_err
     details: dict[str, Any] = {
         'mode': TOOL_RUNAHEAD,
+        'is_nested': is_nested,
         'v_pred_polarity': v_pred_polarity,
         'park_for_next_turn': False,
     }
     parent_writes = authority_suffix.action_writes
     if (
-        not v_pred_polarity
+        (is_nested and not v_pred_polarity)
         or candidate.yielded
         or candidate.reattached
         or authority_suffix.truncated
@@ -438,12 +456,15 @@ def _match_tool_reuse(
     authority_suffix: ap.AuthoritySuffix,
     workspace: str,
 ) -> ap.Match:
-    """Strict V_reuse = V_act & V_dep & V_record & V_effect validation for exact tool commit."""
+    """Strict V_reuse = V_act & V_dep & V_record & V_effect validation for exact tool commit.
+
+    Allows adopted nested branches (candidate.reattached == True) while enforcing full
+    action_freshness (which incorporates unclosed_ancestor_writes) and single-turn settlement.
+    """
     details: dict[str, Any] = {'mode': mode, 'wait_for_tool': False}
     parent_writes = authority_suffix.action_writes
     if (
         (mode == MODEL_ACTION_DRAFT and candidate.yielded)
-        or candidate.reattached
         or not candidate.tool_reuse_eligible
         or authority_suffix.truncated
         or any(entry.get('kind') == 'tool_execution' for entry in authority_suffix.active_actions)
@@ -544,10 +565,16 @@ def match_runahead(
     workspace: str,
 ) -> ap.Match:
     is_tool_runahead = _is_tool_runahead(proposal, candidate)
-    if is_tool_runahead and not candidate.yielded and not candidate.tool_reuse_eligible:
+    if (
+        is_tool_runahead
+        and not candidate.yielded
+        and not candidate.reattached
+        and not candidate.tool_reuse_eligible
+    ):
         return _park_tool_runahead(
             proposal,
             candidate,
+            authority,
             authority_outcome,
             candidate_results,
             action_reads,
@@ -568,12 +595,19 @@ def match_runahead(
     )
 
 
-def dispose_runahead(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+def dispose_runahead(
+    candidates: list[ap.DisposeCandidate],
+    parent_branch_id: str = '',
+) -> ap.Dispose | ap.WithState[ap.Dispose]:
     # Main-agent parity (TomasuLLM Table 9): never Promote to replace the main agent's LLM turn.
     actions: dict[str, ap.Disposition] = {}
     claimed_targets: set[str] = set()
+    saw_nested = False
+    kept_nested = False
     for entry in candidates:
         details = entry.match.details or {}
+        is_nested = bool(details.get('is_nested'))
+        saw_nested = saw_nested or is_nested
         conflicted_ids = {
             aid for aid, writers in entry.action_writer_conflicts.items() if writers
         }
@@ -593,7 +627,16 @@ def dispose_runahead(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
                 if result is not None:
                     delivered.append(result)
         if reuses:
-            actions[entry.branch_id] = ap.Salvage(results=delivered, reuse_tool_result=reuses)
+            has_nested_child = (
+                bool(entry.branch_id)
+                and entry.candidate.branch.policy_state.get(NESTED_CHILD_OWNER) == entry.branch_id
+            )
+            if has_nested_child:
+                # Yield(reuse) commits this tool while keeping the branch alive until Authority's
+                # next Chance adopts its nested child(ren) via reparent_nested_yielded_children.
+                actions[entry.branch_id] = ap.Yield(results=delivered, reuse_tool_result=reuses)
+            else:
+                actions[entry.branch_id] = ap.Salvage(results=delivered, reuse_tool_result=reuses)
         elif details.get('wait_for_tool') and not entry.is_finished:
             actions[entry.branch_id] = ap.Wait()
         elif (
@@ -603,6 +646,12 @@ def dispose_runahead(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
             and (not entry.is_finished or bool(entry.candidate_results))
         ):
             actions[entry.branch_id] = ap.Yield()
+            if is_nested:
+                kept_nested = True
         else:
             actions[entry.branch_id] = ap.Discard()
-    return ap.Dispose(actions)
+
+    result = ap.Dispose(actions)
+    if saw_nested and parent_branch_id:
+        return ap.WithState(result, {NESTED_CHILD_OWNER: parent_branch_id if kept_nested else None})
+    return result

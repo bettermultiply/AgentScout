@@ -445,9 +445,11 @@ impl SpeculativeTree {
         if !partial && !self.can_promote_after_fork(candidate) {
             return None;
         }
-        if partial && candidate.yielded {
+        if partial && (candidate.yielded || candidate.reattached) {
             let parent = self.chance_parent(candidate)?;
-            // A retired branch can salvage into its original Authority using conflict checks.
+            // A yielded or reattached (adopted) branch can salvage/reuse into its Authority
+            // using per-action freshness and conflict checks even if unclosed ancestor writes
+            // disallow full Promote.
             return (self.authority_branch_id.as_deref() == Some(parent)
                 && self.branches.get(parent)?.status.is_live_authority()
                 && !self.ancestor_assumptions_unresolved(candidate)).then_some(parent);
@@ -505,7 +507,7 @@ impl SpeculativeTree {
             }
         }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
-        let parent = self.transfer_target(candidate, candidate.yielded)?;
+        let parent = self.transfer_target(candidate, true)?;
         if chance.speculation_kind == Some(ActionKind::ToolExecution)
             && chance.authority == AuthorityState::NotRequested
             && !self.task_finishing()

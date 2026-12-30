@@ -19,19 +19,19 @@ policy_model_grant:
 
 select:
   function: select_weighted
-  max_active_candidates: 3
+  max_active_candidates: 4
   policy_config:
-    max_active_candidates: 3
+    max_active_candidates: 4
     max_select_batch: 2
 
 rules:
   - name: tool_runahead
     admit:
       include:
-        - {kind: tool, name: bash, max_depth: 2}
+        - {kind: tool, name: bash, max_depth: 4}
       function: admit_tool_runahead
       policy_config:
-        chain_depth: 2
+        chain_depth: 4
     launch: eager
     predict:
       function: predict_tool_runahead
@@ -44,7 +44,7 @@ rules:
           matching the repository's existing tool and command conventions (no extra flags, wrappers,
           or redundant cd prefixes). Keep reasoning brief and do not run multi-step loops.
       policy_config:
-        max_live_candidates: 3
+        max_live_candidates: 4
         obs_drafter_model: deepseek/deepseek-flash
     extent:
       function: extent_runahead
@@ -77,7 +77,7 @@ rules:
           matching the repository's existing tool and command conventions (no extra flags, wrappers,
           or redundant cd prefixes). Keep reasoning brief and do not run multi-step loops.
       policy_config:
-        max_live_candidates: 3
+        max_live_candidates: 4
     extent:
       function: extent_runahead
       max_steps: 2
