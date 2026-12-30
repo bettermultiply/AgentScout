@@ -1,0 +1,65 @@
+version: 1
+language: python
+files: [decisions.py]
+requires:
+  models: [deepseek/deepseek-flash]
+select:
+  max_active_candidates: 2
+rebalance: false
+rules:
+  - name: sherlock
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      function: admit
+      policy_config:
+        graph: {}
+        k: 2
+    launch: lazy
+    predict:
+      function: predict
+      history: {mode: transcript_tail, max_entries: 8}
+      policy_config:
+        lambda: 1.0
+        budget: 0.05
+        unit_price_per_gpu_second: 0.0008
+        topology: {}
+        validators:
+          - name: Self-Refine
+            model: deepseek/deepseek-flash
+            P: 0.12
+            num_gpus: 2
+            num_tokens: 450
+            throughput_max: 144
+            cluster_utilization_avg: 0.5
+          - name: Advanced-Refine
+            model: deepseek/deepseek-flash
+            P: 0.24
+            num_gpus: 4
+            num_tokens: 900
+            throughput_max: 115.2
+            cluster_utilization_avg: 0.5
+          - name: LLM-as-a-Judge
+            model: deepseek/deepseek-flash
+            P: 0.18
+            num_gpus: 1
+            num_tokens: 900
+            throughput_max: 48
+            cluster_utilization_avg: 0.5
+        default_verifier_model: deepseek/deepseek-flash
+        executor_model: deepseek/deepseek-flash
+    extent:
+      function: extent
+      max_steps: 64
+      policy_config:
+        budget: 0.05
+    match:
+      function: match
+      outcome: tool_output
+      policy_config:
+        threshold: 0.85
+        salvage_as_text: false
+    dispose: dispose
+record: true
+
+on_task_end:
+  function: on_task_end

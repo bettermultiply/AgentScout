@@ -1,0 +1,61 @@
+version: 1
+language: python
+files: [decisions.py, estimates.py]
+record: true
+requires:
+  runtime_features: [branch_environment]
+  models: [deepseek/deepseek-flash]
+
+select:
+  function: select
+  max_active_candidates: 2
+  policy_config: {model: deepseek/deepseek-flash}
+rebalance:
+  function: rebalance
+  policy_config: {model: deepseek/deepseek-flash}
+on_task_end:
+  function: on_task_end
+
+rules:
+  - name: tool_to_model
+    admit:
+      include: [{kind: tool, name: read, max_depth: 1}, {kind: tool, name: bash, max_depth: 1}]
+      function: admit_tool
+      policy_config: {model: deepseek/deepseek-flash}
+      history: {mode: transcript_tail, max_entries: 48}
+    predict:
+      function: predict_tool
+      policy_config: {model: deepseek/deepseek-flash}
+      history: {mode: transcript_tail, max_entries: 48}
+    launch: eager
+    extent:
+      function: extent_tool
+      max_steps: 3
+    effect:
+      function: effect
+      fs_write: allow
+    match:
+      function: match_prediction
+      outcome: tool_output
+    dispose:
+      function: dispose
+
+  - name: model_to_tool
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      function: admit_model
+      policy_config: {model: deepseek/deepseek-flash}
+      history: {mode: transcript_tail, max_entries: 48}
+    predict:
+      function: predict_model
+      policy_config: {model: deepseek/deepseek-flash}
+      history: {mode: transcript_tail, max_entries: 48}
+    launch: eager
+    extent: {max_steps: 1, stop_at: model_inference}
+    effect:
+      function: effect
+      fs_write: allow
+    match:
+      function: match_prediction
+    dispose:
+      function: dispose
