@@ -37,7 +37,6 @@ def admit(op: ap.AdmitOp, in_flight_inference: ap.InFlightInference | None = Non
     if not in_flight_content or not any((in_flight_content.text, in_flight_content.thinking, in_flight_content.toolcall)):
         return ap.Admit.recheck(recheck_ms)
     grid[op.action_id] = index
-    grid[op.action_id] = index
     grid = dict(list(grid.items())[-64:])
     result = True if index == len(_GRID) - 1 else ap.Admit.admit_and_recheck(recheck_ms)
     return ap.WithState(result, {'swan_grid': grid})

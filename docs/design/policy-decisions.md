@@ -22,7 +22,7 @@ Policy Decision 是策略针对投机执行作出的九类可替换选择，定�
 ### 2.1 `admit` — 待选准入与延迟分叉触发
 
 静态过滤按 `include.some(match) && !exclude.some(match)`（支持 `kind`、`name`/`names`、`max_depth`）筛选后，可选经 `admit` 下直接声明的自定义函数（`function` / `inputs` / `policy_config`）进一步判定：
-- **在途推理复查**：对运行中的模型推理可返回 `recheck_after_ms` 非阻塞续约复查；首次准入后不再续约，迟到结果自动丢弃。
+- **在途推理复查**：对运行中的模型推理可返回 `Admit.recheck(ms)`，在当前边界等待后再次检查；也可返回 `Admit.admit_and_recheck(ms)`，先创建一次 Chance 再安排后续复查。单次在途推理允许在有界上限内多次复查，并依次创建多个 Chance；推理结束或结果迟到后，相关复查自动清理，迟到结果自动丢弃。
 - **语句级延迟分叉（Bash `fork_trigger`）**：放行 Bash 时可指定目标语句的 UTF-8 字节偏移 `statement_offset`。一次调用仍为单个 Action，外层 Bash 实际抵达所选语句时，在执行该语句前同步触发一次；支持单行管道和常见重定向。Runtime 的执行中快照不依赖 Bash 触发源，只在 cgroup 确认写入者静止后创建一致快照并生成 Chance。无法唯一定位、语句被跳过或无法确认静止时退化为普通执行。延迟分叉候选若要 `Promote`，权威自快照起的后段写集必须完整且为空；凡依赖读写证据的复用遇到证据缺失或冲突一律拒绝。
 
 ### 2.2 `extent` — 候选推进幅度
