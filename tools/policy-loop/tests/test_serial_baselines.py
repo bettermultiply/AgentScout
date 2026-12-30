@@ -64,10 +64,29 @@ class NativeBaselineTest(unittest.TestCase):
         rows = serial.matrix(['m:high'], ['native', 'ascout'], ['i'], 2, 4)
         self.assertEqual(rows, serial.matrix(['m:high'], ['native', 'ascout'], ['i'], 2, 4))
         for index, row in enumerate(rows):
-            row['metrics'] = {'acceptance_exit': 0, 'duration_seconds': index + 1, 'total_cost_usd': 1}
+            row['metrics'] = {'status': 'succeeded', 'acceptance_exit': 0,
+                              'duration_seconds': index + 1, 'total_cost_usd': 1}
         report = serial.summary(rows)
         self.assertEqual(report[0]['modes']['native']['repeats'], 2)
+        self.assertEqual(report[0]['modes']['native']['strict_pass_rate'], 1.0)
+        self.assertEqual(report[0]['modes']['native']['acceptance_pass_rate'], 1.0)
         self.assertIn('mean_duration_seconds', report[0]['modes']['native'])
+
+    def test_summary_distinguishes_strict_pass_from_timeout_acceptance_pass(self):
+        rows = [
+            {'model': 'm', 'thinking': 'high', 'instance': 'i', 'mode': 'native', 'repeat': 0,
+             'metrics': {'status': 'timeout', 'acceptance_exit': 0, 'duration_seconds': 900, 'total_cost_usd': 0.5}},
+            {'model': 'm', 'thinking': 'high', 'instance': 'i', 'mode': 'native', 'repeat': 1,
+             'metrics': {'status': 'succeeded', 'acceptance_exit': 0, 'duration_seconds': 100, 'total_cost_usd': 0.2}},
+        ]
+        report = serial.summary(rows)
+        native = report[0]['modes']['native']
+        self.assertEqual(native['strict_pass_rate'], 0.5)
+        self.assertEqual(native['acceptance_pass_rate'], 1.0)
+        self.assertNotIn('pass_rate', native)
+        md = serial.render_summary_markdown(report)
+        self.assertIn('| strict pass | acceptance pass |', md)
+        self.assertIn('| 0.500 | 1.000 |', md)
 
     def test_output_directory_is_stable(self):
         row = {'model':'m/x', 'thinking':'high', 'mode':'native', 'instance':'a__b-1', 'repeat':1}

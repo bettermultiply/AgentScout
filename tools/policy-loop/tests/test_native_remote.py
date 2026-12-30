@@ -52,4 +52,77 @@ class NativeRemoteTest(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(mock_host.up.call_args.kwargs['image'], 'ascout-9tasks')
 
+    def test_native_guest_live_installs_firewall_rewrites_models_and_closes_proxy(self):
+        from io import StringIO
+        import os
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            credentials = folder/'credentials'
+            credentials.mkdir()
+            supplied = {'auth.json': '{"zai-coding-cn":{"type":"api_key","key":"k"}}'}
+            remote.corpus.dump(folder/'live.json', dict(
+                instance='a__b-1', smoke=False, execution_mode='native', policy='serial-baseline',
+                model='zai-coding-cn/glm-5.4', spec_model='fake', timeout=60, remote='193', thinking='high',
+            ))
+            proxy_closed = []
+
+            class FakeProxy:
+                def __init__(self, upstream):
+                    self.upstream_arg = upstream
+                    self.proxy_base_url = 'http://127.0.0.1:45678/api/coding/paas/v4'
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    proxy_closed.append(self.upstream_arg)
+                    return False
+
+            def execute(argv, **_kwargs):
+                if argv[0] == 'setpriv':
+                    models = json.loads((credentials/'models.json').read_text())
+                    self.assertEqual(
+                        models['providers']['zai-coding-cn']['baseUrl'],
+                        'http://127.0.0.1:45678/api/coding/paas/v4',
+                    )
+                return Mock(returncode=0)
+
+            with (patch.multiple(remote, CREDENTIAL_DIR=str(credentials), PI_STATE_DIR=str(folder/'pi-state')),
+                  patch.object(remote, 'assert_isolated'), patch.object(os, 'chown'),
+                  patch.dict(os.environ, ASCOUT_CALLER='65534:65534'),
+                  patch.object(remote.pwd, 'getpwuid', return_value=Mock(pw_name='nobody')),
+                  patch.object(sys, 'stdin', StringIO(json.dumps(supplied))),
+                  patch.object(remote.native_egress, 'install_egress_firewall') as install_fw,
+                  patch.object(remote.native_egress, 'resolve_pi_model_upstream',
+                               return_value=('zai-coding-cn', 'glm-5.4', 'https://open.bigmodel.cn/api/coding/paas/v4')) as resolve,
+                  patch.object(remote.native_egress, 'UpstreamProxy', FakeProxy),
+                  patch.object(remote.subprocess, 'run', side_effect=execute)):
+                self.assertEqual(remote.guest_live(folder), 0)
+            install_fw.assert_called_once_with(65534)
+            resolve.assert_called_once()
+            self.assertEqual(proxy_closed, ['https://open.bigmodel.cn/api/coding/paas/v4'])
+
+    def test_native_guest_live_fails_closed_if_firewall_fails(self):
+        from io import StringIO
+        import os
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            credentials = folder/'credentials'
+            credentials.mkdir()
+            remote.corpus.dump(folder/'live.json', dict(
+                instance='a__b-1', smoke=False, execution_mode='native', policy='serial-baseline',
+                model='zai-coding-cn/glm-5.4', spec_model='fake', timeout=60, remote='193', thinking='high',
+            ))
+            with (patch.multiple(remote, CREDENTIAL_DIR=str(credentials), PI_STATE_DIR=str(folder/'pi-state')),
+                  patch.object(remote, 'assert_isolated'), patch.object(os, 'chown'),
+                  patch.dict(os.environ, ASCOUT_CALLER='65534:65534'),
+                  patch.object(sys, 'stdin', StringIO('{"auth.json":"{}"}')),
+                  patch.object(remote.native_egress, 'install_egress_firewall',
+                               side_effect=RuntimeError('nft failed')),
+                  patch.object(remote.subprocess, 'run', return_value=Mock(returncode=0)) as run):
+                with self.assertRaisesRegex(RuntimeError, 'nft failed'):
+                    remote.guest_live(folder)
+            # Only the tmpfs mount ran; run_live.py was never invoked.
+            self.assertEqual([call.args[0][0] for call in run.call_args_list], ['mount'])
+
 if __name__ == '__main__': unittest.main()

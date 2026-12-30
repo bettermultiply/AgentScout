@@ -63,7 +63,7 @@ python3 tools/policy-loop/scripts/run_serial_baselines.py --remote 193 \
   --out-dir .state/serial-baselines
 ```
 
-`run_serial_baselines.py --dry-run` writes the same deterministic manifest without starting guests. Native mode uses `/opt/ascout-suit/pi` directly with `--print --mode json`; AScout mode uses the existing control plane and adapter. Both modes share the VM network for Pi's model gateway. AScout additionally wraps tool processes with `tool-network.sh`; native tools run directly in the VM. Native artifacts are `native_pi.log` and `native_pi.jsonl`, and both modes write the comparable metrics fields.
+`run_serial_baselines.py --dry-run` writes the same deterministic manifest without starting guests. Native mode uses `/opt/ascout-suit/pi` directly with `--print --mode json`; AScout mode uses the existing control plane and adapter. Both modes isolate tool egress from the external internet: AScout wraps tool processes with `tool-network.sh`, while native mode enforces equivalent outbound blocking via a per-UID kernel firewall (`nobody` restricted to loopback) paired with a root-owned loopback model-gateway reverse proxy pinned to the active provider's `baseUrl`. Native artifacts are `native_pi.log` and `native_pi.jsonl`, and both modes write the comparable metrics fields.
 
 
 推进一轮：`init-round --direction ...` 后填逐题预测，运行 `verify --round`；通过后才在外部执行真机。`run_live.py --help` 说明单题真机脚本用法，它需要已运行的 adapter，且会调用模型；只做离线核验时不要执行它。查首遍录制后用 `record-stop continue --reason ... --run-id ...` 记录续跑，最后用相同决定加 `--finish --expected-gain yes|no`；早停用 `record-stop early_stop --expected-gain no` 并提供原因与运行 ID。`ingest` 入库并刷新看板，逐题偏差只对比已测题目；离线通过但实际早停无收益或显著反减速时会提示 `false_negative`。巡检后用 `status --resume`，换周期用 `status --new-cycle`。

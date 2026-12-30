@@ -38,8 +38,11 @@ def summary(rows):
         metrics = [v.get('metrics') or {} for v in values]
         durations = [m['duration_seconds'] for m in metrics if m.get('duration_seconds') is not None]
         costs = [m['total_cost_usd'] for m in metrics if m.get('total_cost_usd') is not None]
-        passed = [m for m in metrics if m.get('acceptance_exit') == 0]
-        item = dict(mode=mode, repeats=len(values), pass_rate=len(passed)/len(values),
+        strict_passed = [m for m in metrics if m.get('status') == 'succeeded' and m.get('acceptance_exit') == 0]
+        acceptance_passed = [m for m in metrics if m.get('acceptance_exit') == 0]
+        item = dict(mode=mode, repeats=len(values),
+                    strict_pass_rate=len(strict_passed)/len(values),
+                    acceptance_pass_rate=len(acceptance_passed)/len(values),
                     mean_duration_seconds=statistics.mean(durations) if durations else None,
                     median_duration_seconds=statistics.median(durations) if durations else None,
                     mean_total_cost_usd=statistics.mean(costs) if costs else None,
@@ -52,6 +55,23 @@ def summary(rows):
         result.append(dict(model=key[0], thinking=key[1], instance=key[2], modes=modes,
                            ascout_native_overhead_ratio=(ascout/native if native and ascout is not None else None)))
     return result
+
+
+def render_summary_markdown(report):
+    lines = ['# Serial baselines', '',
+             '| model | thinking | instance | mode | strict pass | acceptance pass | mean s | median s | mean cost | AScout/native |',
+             '|---|---|---|---|---:|---:|---:|---:|---:|---:|']
+    for item in report:
+        for mode, data in item['modes'].items():
+            lines.append(
+                f"| {item['model']} | {item['thinking']} | {item['instance']} | {mode} | "
+                f"{data['strict_pass_rate']:.3f} | {data['acceptance_pass_rate']:.3f} | "
+                f"{data['mean_duration_seconds'] if data['mean_duration_seconds'] is not None else '—'} | "
+                f"{data['median_duration_seconds'] if data['median_duration_seconds'] is not None else '—'} | "
+                f"{data['mean_total_cost_usd'] if data['mean_total_cost_usd'] is not None else '—'} | "
+                f"{item['ascout_native_overhead_ratio'] if mode == 'ascout' else '—'} |"
+            )
+    return '\n'.join(lines) + '\n'
 
 
 def main():
@@ -86,16 +106,7 @@ def main():
         completed = list(workers.map(execute, planned))
     report = summary(completed)
     (a.out_dir/'summary.json').write_text(json.dumps(report, indent=2)+'\n')
-    lines = ['# Serial baselines', '', '| model | thinking | instance | mode | pass rate | mean s | median s | mean cost | AScout/native |',
-             '|---|---|---|---|---:|---:|---:|---:|---:|']
-    for item in report:
-        for mode, data in item['modes'].items():
-            lines.append(f"| {item['model']} | {item['thinking']} | {item['instance']} | {mode} | {data['pass_rate']:.3f} | "
-                         f"{data['mean_duration_seconds'] if data['mean_duration_seconds'] is not None else '—'} | "
-                         f"{data['median_duration_seconds'] if data['median_duration_seconds'] is not None else '—'} | "
-                         f"{data['mean_total_cost_usd'] if data['mean_total_cost_usd'] is not None else '—'} | "
-                         f"{item['ascout_native_overhead_ratio'] if mode == 'ascout' else '—'} |")
-    (a.out_dir/'summary.md').write_text('\n'.join(lines)+'\n')
+    (a.out_dir/'summary.md').write_text(render_summary_markdown(report))
     return 0
 
 if __name__ == '__main__': raise SystemExit(main())

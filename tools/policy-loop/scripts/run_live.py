@@ -236,9 +236,9 @@ def run_native(args, out, workspace, prompt, env, base):
     stream = out/'native_pi.jsonl'
     start = time.monotonic()
     status, error = 'failed', None
-    # Native and AScout share the VM network used by Pi for the model gateway.
-    # Only AScout wraps tool processes with tool-network.sh; native Pi tools run directly
-    # in the same VM, so this comparison measures policy overhead without extra tool isolation.
+    # In remote runs, remote_runner enforces equivalent outbound tool-egress blocking
+    # for both modes: tool-network.sh in AScout mode and a per-UID firewall plus
+    # local pinned model-gateway proxy in native mode.
     command = ['node', f'--import={PI_RESOLVER}', str(PI_ENTRY), '--print', '--mode', 'json', '--no-session',
                '--model', args.model, '--thinking', args.thinking]
     try:

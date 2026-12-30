@@ -20,6 +20,7 @@ from uuid import uuid4
 import yaml
 
 import corpus
+import native_egress
 import verify
 
 BASE = Path('/mnt/xfs/bm-ascout')
@@ -396,6 +397,69 @@ def guest_isolate(folder):
     isolate_benchmark(BENCH, BENCH/spec['instance'], Path('/'))
 
 
+def _smoke_verify_native_egress(credentials, uid, gid):
+    import http.server
+    import threading
+
+    class DummyUpstream(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_GET(self):
+            if self.path != '/v1/stream':
+                self.send_response(404)
+                self.send_header('Content-Length', '0')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                return
+            chunk = b'data: smoke-ok\n\n'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(f'{len(chunk):x}\r\n'.encode('ascii') + chunk + b'\r\n0\r\n\r\n')
+            self.wfile.flush()
+
+        def log_message(self, *_args):
+            return
+
+    upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), DummyUpstream)
+    upstream.daemon_threads = True
+    upstream_thread = threading.Thread(target=upstream.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True)
+    upstream_thread.start()
+    try:
+        upstream_url = f'http://127.0.0.1:{upstream.server_address[1]}/v1'
+        with native_egress.UpstreamProxy(upstream_url) as proxy:
+            native_egress.configure_credentials_proxy(
+                credentials, 'smoke-local', 'smoke-model', proxy.proxy_base_url, uid, gid,
+            )
+            probe = (
+                'import json, socket, sys, urllib.error, urllib.request\n'
+                'base_url = json.loads(open(sys.argv[1]).read())["providers"]["smoke-local"]["baseUrl"]\n'
+                'body = urllib.request.urlopen(base_url + "/stream", timeout=5).read()\n'
+                'assert body == b"data: smoke-ok\\n\\n", repr(body)\n'
+                'try:\n'
+                '    socket.create_connection(("1.1.1.1", 443), timeout=2).close()\n'
+                '    raise SystemExit("unexpected external TCP success")\n'
+                'except OSError:\n'
+                '    pass\n'
+                'try:\n'
+                '    socket.getaddrinfo("example.com", 443)\n'
+                '    raise SystemExit("unexpected external DNS success")\n'
+                'except OSError:\n'
+                '    pass\n'
+            )
+            subprocess.run(
+                ['setpriv', '--reuid', str(uid), '--regid', str(gid), '--clear-groups',
+                 sys.executable, '-c', probe, str(credentials / 'models.json')],
+                check=True,
+            )
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=5)
+
+
 def guest_live(folder):
     spec = corpus.load(folder/'live.json')
     assert_isolated(BENCH, BENCH/spec['instance'], Path('/'))
@@ -417,6 +481,9 @@ def guest_live(folder):
         path.chmod(0o600)
         os.chown(path, uid, gid)
     folder.chmod(0o755)
+    is_native = spec.get('execution_mode', 'ascout') == 'native'
+    if is_native:
+        native_egress.install_egress_firewall(uid)
     if spec['smoke']:
         from run_live import prepare_workspace
 
@@ -436,11 +503,16 @@ def guest_live(folder):
             subprocess.run([*git, 'merge-base', '--is-ancestor', 'v5.2.dev', 'HEAD'], check=True)
             subprocess.run([*git, 'show', 'v5.2.dev:astropy/nddata/mixins/ndarithmetic.py'],
                            check=True, stdout=subprocess.DEVNULL)
-        if spec.get('execution_mode', 'ascout') == 'native':
+        if is_native:
+            _smoke_verify_native_egress(credentials, uid, gid)
+            username = pwd.getpwuid(uid).pw_name
             with (out/'native_pi.log').open('wb') as log:
-                subprocess.run(['node', f'--import={SUIT}/pi/packages/coding-agent/src/experimental/source-resolver.ts',
+                subprocess.run(['setpriv', '--reuid', str(uid), '--regid', str(gid), '--clear-groups',
+                                'node', f'--import={SUIT}/pi/packages/coding-agent/src/experimental/source-resolver.ts',
                                 f'{SUIT}/pi/packages/coding-agent/src/cli.ts', '--help'],
-                               cwd=workspace, stdout=log, stderr=subprocess.STDOUT, check=True)
+                               cwd=workspace, stdout=log, stderr=subprocess.STDOUT, check=True,
+                               env=dict(os.environ, HOME=str(work), USER=username, LOGNAME=username,
+                                        PI_CODING_AGENT_DIR=str(credentials)))
         run = folder/spec['label']
         (run/'policy_evidence').mkdir(parents=True)
         (run/'events.jsonl').write_text('{"message":"remote_smoke_no_model"}\n')
@@ -484,9 +556,19 @@ def guest_live(folder):
                     '--execution-mode', spec.get('execution_mode', 'ascout'), '--thinking', spec.get('thinking', 'high')]
     assert_isolated(BENCH, BENCH/spec['instance'], Path('/'))
     username = pwd.getpwuid(uid).pw_name
-    return subprocess.run(command_line, env=dict(os.environ, HOME=str(home), USER=username, LOGNAME=username,
-                          ASCOUT_BENCH_ROOT=str(BENCH), GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='safe.directory',
-                          GIT_CONFIG_VALUE_0=str(BENCH/spec['instance']/'repo'))).returncode
+    run_env = dict(os.environ, HOME=str(home), USER=username, LOGNAME=username,
+                   ASCOUT_BENCH_ROOT=str(BENCH), GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='safe.directory',
+                   GIT_CONFIG_VALUE_0=str(BENCH/spec['instance']/'repo'))
+    if is_native:
+        provider, model_id, upstream_base_url = native_egress.resolve_pi_model_upstream(
+            SUIT/'pi', credentials, spec['model'], uid=uid, gid=gid,
+        )
+        with native_egress.UpstreamProxy(upstream_base_url) as proxy:
+            native_egress.configure_credentials_proxy(
+                credentials, provider, model_id, proxy.proxy_base_url, uid, gid,
+            )
+            return subprocess.run(command_line, env=run_env).returncode
+    return subprocess.run(command_line, env=run_env).returncode
 
 
 def live_script(folder, label):
