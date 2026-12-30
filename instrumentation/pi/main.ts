@@ -1691,11 +1691,20 @@ async function handle(command) {
         default:throw Error(`Unknown command ${command.command}`);
     }
 }
+function resolvePolicyModel(provider: string, modelId: string) {
+    const registered = modelRuntime.getModel(provider, modelId);
+    if (registered !== undefined) return registered;
+    const resolved = resolveCliModel({ cliModel: `${provider}/${modelId}`, cliThinking: thinkingLevel, modelRuntime });
+    if (resolved.error || resolved.model?.provider !== provider || resolved.model.id !== modelId) return;
+    // Pi can synthesize an exact ID for any unknown model. Only reuse it if Pi is already configured to run it.
+    if (resolved.warning) return model?.provider === provider && model.id === modelId ? model : undefined;
+    return resolved.model;
+}
 const driver: ProductDriver = {
     async models(required) {
         return required.filter(id => {
             const slash = id.indexOf('/');
-            return modelRuntime.getModel(id.slice(0, slash), id.slice(slash + 1)) !== undefined;
+            return slash > 0 && resolvePolicyModel(id.slice(0, slash), id.slice(slash + 1)) !== undefined;
         });
     },
     async replayEffect(branch, operation, name, args, signal) {
@@ -1708,7 +1717,7 @@ const driver: ProductDriver = {
         if (result?.isError) throw Error('Host tool reported a replay error');
     },
     async completeModel(request, signal) {
-        const model = modelRuntime.getModel(request.provider, request.model);
+        const model = resolvePolicyModel(request.provider, request.model);
         if (!model) throw Error('Policy model unavailable');
         const result = await modelRuntime.complete(model,
             {messages: [{role: 'user', content: request.prompt, timestamp: Date.now()}]},
