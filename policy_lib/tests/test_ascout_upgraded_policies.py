@@ -158,7 +158,7 @@ class SpecAgentAscoutTests(unittest.TestCase):
         })
         self.assertEqual(self.mod.dispose([dc]).to_dict(), {'b1': {'intent': 'Promote'}})
 
-        # Published eBPF write forces Strong review with modified_files + adaptive commit thinking='high', max_tokens=4096.
+        # Published eBPF write forces Strong review with modified_files + adaptive commit max_tokens=4096 (thinking='low').
         capabilities.model_complete.return_value = {
             'text': '{"reason": null, "accepted_steps": 8, "replacement_action": null}',
         }
@@ -171,7 +171,7 @@ class SpecAgentAscoutTests(unittest.TestCase):
         self.assertTrue(verdict_edit.details['strong_review'])
         self.assertEqual(verdict_edit.details['modified_files'], ['src/mod.py'])
         req = capabilities.model_complete.call_args.args[0]
-        self.assertEqual(req['thinking'], 'high')
+        self.assertEqual(req['thinking'], 'low')
         self.assertEqual(req['max_tokens'], 4096)
         payload = _extract_prompt_payload(req['prompt'])
         self.assertEqual(payload['modified_files'], ['src/mod.py'])
@@ -238,7 +238,7 @@ class SpecAgentAscoutTests(unittest.TestCase):
         self.assertEqual(mid_req['thinking'], 'low')
         self.assertEqual(mid_req['max_tokens'], 2048)
 
-        # Held final answer review (even with 0 edits) -> thinking='high', max_tokens=4096.
+        # Held final answer review (even with 0 edits) -> thinking='low', max_tokens=4096.
         capabilities.reset_mock()
         capabilities.model_complete.return_value = {
             'text': '{"reason": null, "accepted_steps": 2, "replacement_action": null}',
@@ -253,7 +253,7 @@ class SpecAgentAscoutTests(unittest.TestCase):
         fin_cand = ap.CandidateFacts._from_raw({'branch': {'status': 'finished'}})
         self.mod.match(fin_cand, final_results, _writes(), _freshness({'r1': 'fresh'}), {'hold_final_answer': True}, capabilities, workspace=ws)
         fin_req = capabilities.model_complete.call_args.args[0]
-        self.assertEqual(fin_req['thinking'], 'high')
+        self.assertEqual(fin_req['thinking'], 'low')
         self.assertEqual(fin_req['max_tokens'], 4096)
 
     def test_nonbinary_salvage_keeps_pre_edit_reads_and_drops_bad_cow_edits(self) -> None:

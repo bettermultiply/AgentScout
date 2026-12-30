@@ -58,7 +58,7 @@ rules:
         verifier_model: zai-coding-cn/glm-5.4
         verifier_thinking: "low"
         verifier_max_tokens: 2048
-        verifier_commit_thinking: "high"
+        verifier_commit_thinking: "low"
         verifier_commit_max_tokens: 4096
         hold_final_answer: true
     dispose: dispose

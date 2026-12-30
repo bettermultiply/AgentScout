@@ -548,7 +548,7 @@ def specagent_match(
         else config.get('verifier_max_tokens', 2048)
     )
     thinking = (
-        config.get('verifier_commit_thinking', 'high')
+        config.get('verifier_commit_thinking', 'low')
         if is_commit_review
         else config.get('verifier_thinking', 'low')
     )
