@@ -204,9 +204,8 @@ def predict(chance: ap.ChanceInfo, history: ap.History, policy_state: ap.PolicyS
 def admit(op: ap.AdmitOp, policy_config: Mapping[str,Any]) -> bool:
     if op.kind == 'model_inference':
         return True
-    if op.kind == 'tool_execution':
-        return _is_readonly(op.name, policy_config, op.arguments)
-    return False
+    return _is_readonly(str(op.name or op.kind or ''), policy_config, op.arguments)
+
 def effect(effect: ap.EffectAction, policy_config: Mapping[str,Any]) -> ap.Effect:
     return ap.Effect.allow('spec_memory readonly whitelist') if _is_readonly(str(effect.tool or ''),policy_config,effect.arguments) else ap.Effect.block('spec_memory readonly whitelist')
 

@@ -23,9 +23,9 @@ def admit(op: ap.AdmitOp, in_flight_inference: ap.InFlightInference | None = Non
           policy_config: Mapping[str, Any] | None = None,
           policy_state: ap.PolicyState | None = None,
           in_flight_content: ap.InFlightContent | None = None) -> bool | dict[str, Any] | ap.WithState:
-    if op.kind == 'tool_execution':
-        return _allows_tool(op.name, op.arguments)
-    if op.kind != 'model_inference' or not op.action_id:
+    if op.kind != 'model_inference':
+        return _allows_tool(op.name or op.kind, op.arguments)
+    if not op.action_id:
         return False
     recheck_ms = int((policy_config or {}).get('recheck_ms', 300))
     approx = in_flight_inference.approx_tokens if in_flight_inference and in_flight_inference.action_id == op.action_id else 0

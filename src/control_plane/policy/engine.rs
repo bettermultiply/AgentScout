@@ -398,8 +398,11 @@ policy_model_grant:
         std::fs::write(dir.path().join("decisions.py"), r#"
 def on_task_end(speculations, capabilities):
     assert speculations[0]['proposals'][0]['payload'] == speculations[0]['prediction']
-    capabilities.model_complete({'provider': 'mock', 'model': 'test',
-                                 'prompt': 'é' * speculations[0]['chars'], 'max_tokens': 1})
+    request = {'provider': 'mock', 'model': 'test',
+               'prompt': 'é' * speculations[0]['chars'], 'max_tokens': 1}
+    if speculations[0]['include_input']:
+        request['input'] = 'ok'
+    capabilities.model_complete(request)
 "#).unwrap();
         let engine = PolicyEngine::new("/usr/bin/python3".into(), Duration::from_secs(20)).unwrap();
         for (setting, limit) in [("", 128 * 1024), ("  max_prompt_bytes: 262144\n", 256 * 1024)] {
@@ -419,11 +422,16 @@ policy_model_grant:
             let policy = engine.compile(&path).unwrap();
             let grant = policy.policy_model_grant().unwrap();
             assert_eq!(grant.max_prompt_bytes, (!setting.is_empty()).then_some(limit));
-            for (chars, allowed) in [(limit / 2, true), (limit / 2 + 1, false)] {
+            for (chars, include_input, allowed) in [
+                (limit / 2, false, true),
+                (limit / 2 + 1, false, false),
+                (limit / 2 + 1, true, false),
+            ] {
                 let mut called = false;
                 let result = engine.evaluate(&policy, Decision::OnTaskEnd, None, &json!({
                     "task": {}, "authority_actions": [], "meta": {},
-                    "speculations": [{"chars": chars, "prediction": {"value": 1}, "proposals": [{"payload": {"value": 1}}]}],
+                    "speculations": [{"chars": chars, "include_input": include_input,
+                        "prediction": {"value": 1}, "proposals": [{"payload": {"value": 1}}]}],
                 }), Some(ModelCapability {
                     models: &grant.models, embed_models: &grant.embed_models, embed: None, requests: grant.max_requests,
                     max_prompt_bytes: grant.max_prompt_bytes, timeout: None, cancelled: None,

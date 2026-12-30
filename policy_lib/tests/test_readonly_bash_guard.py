@@ -5,6 +5,8 @@ def test_readonly_bash_accepts_read_only_commands():
     for command in (
         "cd /workspace && grep -n foo a.py | head -n 20",
         "sed -n '1,50p' a.py",
+        "sed --quiet -- '1p' a.py",
+        "sed --silent '1p' a.py",
         "git status && git log --oneline -3",
         "find . -type f | sort",
     ):
@@ -14,6 +16,8 @@ def test_readonly_bash_accepts_read_only_commands():
 def test_readonly_bash_rejects_side_effects_and_unsafe_syntax():
     for command in (
         "git status > status.txt",
+        "sed '1,20p' a.py",
+        "sed -- '1p' -n",
         "sed -i 's/a/b/' a.py",
         "sed -n -i.bak '1p' a.py",
         "sed -ni '1p' a.py",

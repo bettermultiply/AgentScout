@@ -240,10 +240,12 @@ def is_readonly_bash(command: str | None) -> bool:
             if any(arg in ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fls', '-fprint', '-fprint0', '-fprintf') for arg in operands):
                 return False
         elif name == 'sed':
-            # Only line-number printing is read-only. The first non-option is the script;
-            # remaining non-options are input files.
+            # Require quiet mode before the option terminator so sed only prints selected lines.
             allowed = {'-n', '--quiet', '--silent'}
-            if not operands or any(arg not in allowed and arg != '--' and arg.startswith('-') for arg in operands):
+            option_end = operands.index('--') if '--' in operands else len(operands)
+            if not any(arg in allowed for arg in operands[:option_end]) or any(
+                arg not in allowed and arg != '--' and arg.startswith('-') for arg in operands
+            ):
                 return False
             args = operands[:]
             while args and args[0] in allowed:

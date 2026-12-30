@@ -1,4 +1,5 @@
 import type { ToolResultMessage } from '../../../pi/packages/ai/src/types.ts';
+import type { ActionHold } from '../core/waits.ts';
 import { reusedToolText } from '../core/tool-lifecycle.ts';
 
 export type ToolReuseSource = {branch_id?: string; action_id: string};
@@ -11,22 +12,51 @@ export type ToolReuse = {
     derived_output?: string | {text: string; is_error?: boolean; exit_code?: number};
 };
 
-export function reuseTarget(
-    mapping: ToolReuse,
-    checkpointTarget: {type: string; name: string} | undefined,
-    pendingTool: string | undefined,
-    pendingToolName: string | undefined,
-    arbitrating: boolean,
-) {
+export function prepareReusedToolResult(branch: string, parent: string, mapping: ToolReuse, commandId: string, boundary: {
+    actions: Pick<ActionHold, 'has'>;
+    toolNames: ReadonlyMap<string, string> | undefined;
+    checkpointTarget: {type: string; name: string} | undefined;
+    arbitrating: boolean;
+    result: (branch: string, action: string) => ToolResultMessage | undefined;
+}) {
     const {target_action_id, output_position} = mapping;
-    const target = checkpointTarget ?? (pendingTool === target_action_id && pendingToolName !== undefined
-        ? {type: 'toolCall', name: pendingToolName}
-        : undefined);
-    if ((!arbitrating && pendingTool !== target_action_id) || !target
+    const held = boundary.actions.has(parent, target_action_id);
+    const name = held ? boundary.toolNames?.get(target_action_id) : undefined;
+    const target = boundary.checkpointTarget ?? (name !== undefined ? {type: 'toolCall', name} : undefined);
+    if ((!boundary.arbitrating && !held) || !target
         || (output_position === 'pipe' && (target.type !== 'toolCall' || target.name !== 'bash'))) {
         throw Error('Accepted tool result pairing unavailable');
     }
-    return target;
+    const ids = reuseSourceIds(branch, mapping);
+    const sources = ids.map(id => {
+        const result = boundary.result(id.branch_id, id.action_id);
+        if (!result || (output_position === 'before' && result.isError)) {
+            throw Error('Accepted tool result pairing unavailable');
+        }
+        return {...id, result};
+    });
+    const origin = {command_id:commandId, sources:ids};
+    if (mapping.derived_output !== undefined) {
+        const derived = typeof mapping.derived_output === 'string'
+            ? {text: mapping.derived_output, isError: false, exitCode: undefined}
+            : {text: mapping.derived_output.text, isError: mapping.derived_output.is_error ?? false, exitCode: mapping.derived_output.exit_code};
+        return {source: {role:'toolResult' as const, toolCallId:target_action_id, toolName:target.name,
+            timestamp:Date.now(), content:[{type:'text' as const, text:derived.text}], isError:derived.isError,
+            ...(derived.exitCode === undefined ? {} : {details:{exitCode:derived.exitCode}})},
+            remainder: undefined, origin};
+    }
+    const remainder = mapping.arguments ? mapping : undefined;
+    if (!mapping.arguments && ids.length === 1) {
+        return {source: {...structuredClone(sources[0].result), toolCallId: target_action_id}, remainder, origin};
+    }
+    // Snapshot into the Authority cache before acknowledging Promote: donors can now be released.
+    const packed = packReuseSources(sources);
+    const {timestamp} = sources[0].result;
+    const source: ToolResultMessage | undefined = packed === undefined ? undefined : {
+        role:'toolResult', toolCallId:target_action_id, toolName:target.name, timestamp,
+        content:[{type:'text', text:packed}], isError:sources.some(item => item.result.isError),
+    };
+    return {source, packed, remainder, origin};
 }
 
 export function reuseSourceIds(branch: string, mapping: ToolReuse): Required<ToolReuseSource>[] {

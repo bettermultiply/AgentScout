@@ -3029,6 +3029,26 @@ mod policy_span_tests {
     }
 
     #[test]
+    fn prepare_match_exposes_lazy_tool_calls_to_candidates_on_the_tool_chance() {
+        use crate::control_plane::speculative_tree::lazy_tool_reuse_tree;
+
+        let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/policy/coding/policy.yaml")).unwrap();
+        let (mut tree, _) = lazy_tool_reuse_tree();
+        let chance_id = tree.lazy_tool_reuse_chance("authority").unwrap().chance_id.clone();
+        let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate(
+            &chance_id, None, &json!({"kind":"tool_result"}),
+        ).unwrap() else { unreachable!() };
+        assert!(!tree.branch(&branch_id).unwrap().yielded);
+        assert!(tree.pending_tool_reuse.is_none());
+        let mut work = SpeculationCoordinator::prepare_match(&policy, &tree, &branch_id,
+            tree.branch_proposal(&branch_id).unwrap(), "target", &Value::Null, &Value::Null, 3).unwrap();
+        work.probe(|_| None, &[], |context| {
+            assert_eq!(context["authority"]["tool_calls"], json!([{"id":"target", "name":"bash", "arguments":{}}]));
+        });
+    }
+
+    #[test]
     fn physical_pruning_preserves_discard_notification() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("decisions.py"), r#"

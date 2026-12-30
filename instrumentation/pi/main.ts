@@ -24,7 +24,7 @@ import {environmentTools} from './tools.ts';
 import {withWorkspaceFingerprint, workspaceFingerprintCommand, workspaceFingerprintOutput} from './workspace-fingerprint.ts';
 import { Interaction } from './interaction.ts';
 import { RetainedToolResults } from './retained-tool-results.ts';
-import { packReuseSources, reuseSourceIds, reuseTarget, type ToolReuse } from './tool-reuse.ts';
+import { prepareReusedToolResult as prepareToolReuse, reuseSourceIds, type ToolReuse } from './tool-reuse.ts';
 
 const root = process.env.ASCOUT_PI_ROOT;
 if (!root) throw Error('ASCOUT_PI_ROOT is required');
@@ -1088,42 +1088,12 @@ function reusedToolResult(branch: string, action: string): ToolResultMessage | u
 
 function prepareReusedToolResult(branch: string, parent: string, mapping: ToolReuse, commandId: string) {
     const {target_action_id, model_action_id} = mapping;
-    const pendingTool = actions.has(parent, target_action_id) ? target_action_id : undefined;
-    const pendingToolName = pendingTool === undefined ? undefined : pendingToolNames.get(parent)?.get(pendingTool);
     const checkpointTarget = checkpoints.get(key(parent, model_action_id))?.assistant?.content.find(
         part => part.type === 'toolCall' && part.id === target_action_id);
-    const target = reuseTarget(mapping, checkpointTarget, pendingTool, pendingToolName,
-        gate.has(parent, 'result_arbitration', model_action_id));
-    const ids = reuseSourceIds(branch, mapping);
-    const sources = ids.map(id => {
-        const result = reusedToolResult(id.branch_id, id.action_id);
-        if (!result || (mapping.output_position === 'before' && result.isError)) {
-            throw Error('Accepted tool result pairing unavailable');
-        }
-        return {...id, result};
+    return prepareToolReuse(branch, parent, mapping, commandId, {
+        actions, toolNames: pendingToolNames.get(parent), checkpointTarget,
+        arbitrating: gate.has(parent, 'result_arbitration', model_action_id), result: reusedToolResult,
     });
-    if (mapping.derived_output !== undefined) {
-        const derived = typeof mapping.derived_output === 'string'
-            ? {text: mapping.derived_output, isError: false, exitCode: undefined}
-            : {text: mapping.derived_output.text, isError: mapping.derived_output.is_error ?? false, exitCode: mapping.derived_output.exit_code};
-        return {source: {role:'toolResult', toolCallId:target_action_id, toolName:target.name,
-            timestamp:Date.now(), content:[{type:'text', text:derived.text}], isError:derived.isError,
-            ...(derived.exitCode === undefined ? {} : {details:{exitCode:derived.exitCode}})},
-            remainder: undefined, origin: {command_id:commandId, sources:reuseSourceIds(branch, mapping)}};
-    }
-    const remainder = mapping.arguments ? mapping : undefined;
-    if (!mapping.arguments && ids.length === 1) {
-        return {source: {...structuredClone(sources[0].result), toolCallId: target_action_id}, remainder,
-            origin: {command_id:commandId, sources:ids}};
-    }
-    // Snapshot into the Authority cache before acknowledging Promote: donors can now be released.
-    const packed = packReuseSources(sources);
-    const {timestamp} = sources[0].result;
-    const source: ToolResultMessage | undefined = packed === undefined ? undefined : {
-        role:'toolResult', toolCallId:target_action_id, toolName:target.name, timestamp,
-        content:[{type:'text', text:packed}], isError:sources.some(item => item.result.isError),
-    };
-    return {source, packed, remainder, origin: {command_id:commandId, sources:ids}};
 }
 
 async function runBuiltIn(session, branch, name, argument) {
