@@ -94,23 +94,41 @@ class TomasuLLMVanillaTests(unittest.TestCase):
         cls.cfg = yaml.safe_load((POLICIES / 'tomasullm' / 'policy.yaml').read_text())
 
     def test_cow_allows_workspace_tools_and_enforces_network_and_workspace_barriers(self):
+        self.assertIs(self.cfg['rebalance'], False)
         rules = {rule['name']: rule for rule in self.cfg['rules']}
         self.assertEqual(rules['tool_runahead']['effect']['fs_write'], 'allow')
         self.assertEqual(rules['model_action_draft']['effect']['fs_write'], 'allow')
+        self.assertEqual(self.cfg['select']['max_active_candidates'], 6)
 
         for tool, arguments in (
             ('bash', {'command': 'pytest tests/test_core.py'}),
             ('bash', {'command': 'bin/test sympy/core/tests/test_basic.py'}),
             ('read', {'path': 'src/app.py'}),
             ('read', {'path': '/workspace/src/app.py'}),
-            ('edit', {'path': 'src/app.py', 'oldText': 'a', 'newText': 'b'}),
-            ('write', {'path': 'src/new.py', 'content': 'x = 1\n'}),
+            ('grep', {'pattern': 'foo', 'path': 'src'}),
+            ('glob', {'pattern': '*.py'}),
+            ('ls', {'path': 'src'}),
         ):
             eff = self.mod.effect_runahead(
                 ap.EffectAction(kind='tool_execution', tool=tool, arguments=arguments),
                 workspace='/workspace',
             )
             self.assertEqual(eff.mode, ap.EffectMode.ALLOW, (tool, arguments, eff))
+
+        # §3.1 barrier: drafted edit/write must hit Effect.block('drafted_edit_barrier')
+        # and cannot pass canonical key / V_reuse.
+        for tool, arguments in (
+            ('edit', {'path': 'src/app.py', 'oldText': 'a', 'newText': 'b'}),
+            ('write', {'path': 'src/new.py', 'content': 'x = 1\n'}),
+            ('edit', {'path': '../escape.py', 'oldText': 'a', 'newText': 'b'}),
+        ):
+            eff = self.mod.effect_runahead(
+                ap.EffectAction(kind='tool_execution', tool=tool, arguments=arguments),
+                workspace='/workspace',
+            )
+            self.assertEqual(eff.mode, ap.EffectMode.BLOCK, (tool, arguments, eff))
+            self.assertEqual(eff.reason, 'drafted_edit_barrier', (tool, arguments, eff))
+            self.assertIsNone(self.mod._canonical_tool_key(tool, arguments, '/workspace'))
 
         # Network domain and network shell commands must hit the serial barrier (BLOCK).
         net_domain = self.mod.effect_runahead(
@@ -129,8 +147,8 @@ class TomasuLLMVanillaTests(unittest.TestCase):
         for tool, arguments in (
             ('bash', {'command': 'cd .. && ls'}),
             ('bash', {'command': 'cat ../../etc/passwd'}),
-            ('edit', {'path': '../escape.py', 'oldText': 'a', 'newText': 'b'}),
             ('read', {'path': '/etc/passwd'}),
+            ('read', {'path': '../escape.py'}),
         ):
             eff = self.mod.effect_runahead(
                 ap.EffectAction(kind='tool_execution', tool=tool, arguments=arguments),
@@ -416,34 +434,51 @@ class TomasuLLMVanillaTests(unittest.TestCase):
             (),
         )
 
-        # 1b. Exact-matched COW edit transfers workspace write delta alongside ToolReuse.
+        # 1b. Exact-matched COW bash artifact write transfers workspace write delta alongside ToolReuse;
+        # drafted edit/write are rejected by §3.1 barrier and cannot pass V_reuse.
+        gen_args = {'command': 'python3 scripts/build_cache.py'}
+        gen_rec = ap.ToolRecord._from_raw({
+            'action_id': 's_gen', 'kind': 'tool_execution', 'tool_name': 'bash', 'status': 'succeeded',
+            'arguments': gen_args,
+            'result': {'is_error': False, 'content': [{'type': 'text', 'text': 'Built cache'}]},
+        })
+        gen_writes = ap.ActionWrites._from_raw({
+            'mounts': {'/workspace': {'paths': ['/workspace/build/index.json'], 'publish': True}},
+            'by_action': [{'action_id': 's_gen', 'mounts': {'/workspace': {'paths': ['/workspace/build/index.json']}}}],
+        })
+        gen_auth = ap.CandidateFacts._from_raw({
+            'tool_calls': [{'id': 't_gen', 'name': 'bash', 'arguments': gen_args}],
+        })
+        gen_match = self.mod.match_runahead(
+            proposal, candidate, gen_auth, None, [gen_rec], reads, gen_writes,
+            ap.ActionFreshness(True, {'s_gen': 'fresh'}), suffix, '/workspace',
+        )
+        self.assertEqual(list(gen_match.reusable_tools), [ap.ToolReuse((ap.ToolReuseSource('s_gen'),), 't_gen')])
+        self.assertEqual(len(gen_match.salvageable_results), 1)
+        self.assertEqual(gen_match.salvageable_results[0].files, ('/workspace/build/index.json',))
+        gen_disp = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
+            'branch_id': 'b_gen', 'chance_id': 'c_gen', 'is_finished': True, 'yielded': False,
+            'match': gen_match.to_dict(), 'candidate': {'tool_reuse_eligible': True},
+            'candidate_results': [gen_rec],
+        })])
+        self.assertEqual(gen_disp.to_dict()['b_gen']['intent'], 'Salvage')
+        self.assertEqual(gen_disp.to_dict()['b_gen']['results'][0]['files'], ['/workspace/build/index.json'])
+
         edit_args = {'path': 'src/app.py', 'oldText': 'old', 'newText': 'new'}
         edit_rec = ap.ToolRecord._from_raw({
             'action_id': 's_edit', 'kind': 'tool_execution', 'tool_name': 'edit', 'status': 'succeeded',
             'arguments': edit_args,
             'result': {'is_error': False, 'content': [{'type': 'text', 'text': 'Successfully replaced text'}]},
         })
-        edit_writes = ap.ActionWrites._from_raw({
-            'mounts': {'/workspace': {'paths': ['/workspace/src/app.py'], 'publish': True}},
-            'by_action': [{'action_id': 's_edit', 'mounts': {'/workspace': {'paths': ['/workspace/src/app.py']}}}],
-        })
         edit_auth = ap.CandidateFacts._from_raw({
             'tool_calls': [{'id': 't_edit', 'name': 'edit', 'arguments': edit_args}],
         })
         edit_match = self.mod.match_runahead(
-            proposal, candidate, edit_auth, None, [edit_rec], reads, edit_writes,
+            proposal, candidate, edit_auth, None, [edit_rec], reads, writes,
             ap.ActionFreshness(True, {'s_edit': 'fresh'}), suffix, '/workspace',
         )
-        self.assertEqual(list(edit_match.reusable_tools), [ap.ToolReuse((ap.ToolReuseSource('s_edit'),), 't_edit')])
-        self.assertEqual(len(edit_match.salvageable_results), 1)
-        self.assertEqual(edit_match.salvageable_results[0].files, ('/workspace/src/app.py',))
-        edit_disp = self.mod.dispose_runahead([ap.DisposeCandidate._from_raw({
-            'branch_id': 'b_edit', 'chance_id': 'c_edit', 'is_finished': True, 'yielded': False,
-            'match': edit_match.to_dict(), 'candidate': {'tool_reuse_eligible': True},
-            'candidate_results': [edit_rec],
-        })])
-        self.assertEqual(edit_disp.to_dict()['b_edit']['intent'], 'Salvage')
-        self.assertEqual(edit_disp.to_dict()['b_edit']['results'][0]['files'], ['/workspace/src/app.py'])
+        self.assertEqual(edit_match.reusable_tools, ())
+        self.assertEqual(edit_match.salvageable_results, ())
 
         # 2. Exact match still in flight in active_tools -> Wait.
         in_flight_cand = ap.CandidateFacts._from_raw({
@@ -496,4 +531,84 @@ class TomasuLLMVanillaTests(unittest.TestCase):
                 'candidate_results': [pytest_rec],
             })])
             self.assertEqual(disp_miss.to_dict(), {'b2': {'intent': 'Discard'}}, bad_call)
+
+    def test_dual_path_top_k_prediction_and_env_state_digest(self):
+        runtime = ap.RuntimeView._from_raw({'capabilities': {'effect_protection': {'fs_cow': True}}})
+        dummy_branch = ap.CandidateSummary._from_raw({'branch_id': 'live'})
+        model_cfg = self.cfg['rules'][1]['predict']['policy_config']
+        tool_cfg = self.cfg['rules'][0]['predict']['policy_config']
+        self.assertEqual(model_cfg['max_live_candidates'], 6)
+        self.assertEqual(tool_cfg['max_live_candidates'], 6)
+
+        # 1. Outer predict_model_action emits 2 distinct proposals when >= 2 slots remain,
+        # degrades cleanly to 1 when 1 slot remains, and Abstains when 0 remain.
+        batch2 = self.mod.predict_model_action(runtime, (), model_cfg)
+        self.assertIsInstance(batch2, ap.PredictBatch)
+        self.assertEqual(len(batch2.proposals), 2)
+        self.assertEqual(batch2.proposals[0].provenance.extra, {'rank': 1})
+        self.assertIsNone(batch2.proposals[0].candidate_guidance)
+        self.assertEqual(batch2.proposals[1].provenance.extra, {'rank': 2})
+        self.assertEqual(batch2.proposals[1].candidate_guidance, self.mod.SECONDARY_ACTION_GUIDANCE)
+
+        batch1 = self.mod.predict_model_action(runtime, [dummy_branch] * 5, model_cfg)
+        self.assertIsInstance(batch1, ap.PredictBatch)
+        self.assertEqual(len(batch1.proposals), 1)
+        self.assertEqual(batch1.proposals[0].provenance.extra, {'rank': 1})
+
+        abstain = self.mod.predict_model_action(runtime, [dummy_branch] * 6, model_cfg)
+        self.assertIsInstance(abstain, ap.Abstain)
+
+        # 2. Outer predict_tool_runahead emits 2 distinct proposals + includes env state digest in prompt.
+        caps = Mock()
+        caps.model_complete.return_value = {'text': '{"text": "3 passed", "is_error": false}'}
+        history = (
+            ap.ToolRecord._from_raw({
+                'action_id': 'h1', 'kind': 'tool_execution', 'tool_name': 'edit',
+                'arguments': {'path': '/workspace/src/core.py', 'oldText': 'a', 'newText': 'b'},
+                'exit_code': 0, 'output_text': 'ok',
+            }),
+            ap.ToolRecord._from_raw({
+                'action_id': 'h2', 'kind': 'tool_execution', 'tool_name': 'bash',
+                'arguments': {'command': 'cd /workspace && pytest tests/test_core.py'},
+                'exit_code': 1, 'output_text': '1 failed',
+            }),
+        )
+        chance = ap.ChanceInfo._from_raw({
+            'chance_id': 'c1', 'tool_name': 'bash', 'arguments': {'command': 'pytest tests/test_core.py'},
+        })
+        outer_branch = ap.BranchView._from_raw({'branch_id': 'authority', 'is_candidate': False, 'assumption_depth': 0})
+        outer_pred = self.mod.predict_tool_runahead(
+            chance, outer_branch, history, runtime, (), caps, tool_cfg, workspace='/workspace',
+        )
+        self.assertIsInstance(outer_pred, ap.PredictBatch)
+        self.assertEqual(len(outer_pred.proposals), 2)
+        self.assertEqual(outer_pred.proposals[0].provenance.extra, {'rank': 1})
+        self.assertIsNone(outer_pred.proposals[0].candidate_guidance)
+        self.assertEqual(outer_pred.proposals[1].provenance.extra, {'rank': 2})
+        self.assertEqual(outer_pred.proposals[1].candidate_guidance, self.mod.SECONDARY_ACTION_GUIDANCE)
+        self.assertEqual(outer_pred.proposals[0].payload, outer_pred.proposals[1].payload)
+
+        prompt = caps.model_complete.call_args[0][0]['prompt']
+        self.assertIn('Environment state digest:', prompt)
+        self.assertIn('Workspace (cwd): /workspace', prompt)
+        self.assertIn('Recently modified files: src/core.py', prompt)
+        self.assertIn('pytest tests/test_core.py', prompt)
+        self.assertIn('edit/write are speculation barriers', prompt)
+
+        # Degrades cleanly to 1 proposal when only 1 slot remains.
+        outer_tight = self.mod.predict_tool_runahead(
+            chance, outer_branch, history, runtime, [dummy_branch] * 5, caps, tool_cfg, workspace='/workspace',
+        )
+        self.assertIsInstance(outer_tight, ap.PredictBatch)
+        self.assertEqual(len(outer_tight.proposals), 1)
+
+        # 3. Inner nested predict_tool_runahead stays single-path (1 proposal) and tracks NESTED_CHILD_OWNER.
+        nested_branch = ap.BranchView._from_raw({'branch_id': 'b1', 'is_candidate': True, 'assumption_depth': 1})
+        nested_pred = self.mod.predict_tool_runahead(
+            chance, nested_branch, history, runtime, (), caps, tool_cfg, workspace='/workspace',
+        )
+        self.assertIsInstance(nested_pred, ap.WithState)
+        self.assertEqual(nested_pred.patch, {self.mod.NESTED_CHILD_OWNER: 'b1'})
+        self.assertEqual(len(nested_pred.result.proposals), 1)
+        self.assertEqual(nested_pred.result.proposals[0].provenance.extra, {'rank': 1})
 

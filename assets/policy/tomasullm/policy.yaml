@@ -17,12 +17,14 @@ policy_model_grant:
   max_requests: 1
   timeout_ms: 20000
 
+rebalance: false
+
 select:
   function: select_weighted
-  max_active_candidates: 4
+  max_active_candidates: 6
   policy_config:
-    max_active_candidates: 4
-    max_select_batch: 2
+    max_active_candidates: 6
+    max_select_batch: 4
 
 rules:
   - name: tool_runahead
@@ -40,19 +42,21 @@ rules:
         model: deepseek/deepseek-flash
         thinking: low
         candidate_guidance: >-
-          Predict and invoke the single next tool call the main agent is most likely to issue next,
-          matching the repository's existing tool and command conventions (no extra flags, wrappers,
-          or redundant cd prefixes). Keep reasoning brief and do not run multi-step loops.
+          Predict and invoke the single most likely next non-edit tool call the main agent will
+          issue next, matching the repository's existing tool and command conventions (no extra
+          flags, wrappers, or redundant cd prefixes). NEVER issue edit or write tool calls — only
+          read-only inspection, search, build, or test commands. Keep reasoning brief and do not
+          run multi-step loops.
       policy_config:
-        max_live_candidates: 4
+        max_live_candidates: 6
         obs_drafter_model: deepseek/deepseek-flash
     extent:
       function: extent_runahead
       max_steps: 2
     effect:
-      # COW isolation permits workspace writes; external network barrier is enforced in
-      # effect_runahead + match_runahead (YAML net_access: block would stall all candidate
-      # tools on runtimes without eBPF net_intercept, e.g. 193's unshare --net sandbox).
+      # COW isolation permits workspace build/test artifacts; drafted edit/write and external
+      # network barriers are enforced in effect_runahead + match_runahead (YAML net_access: block
+      # would stall all candidate tools on runtimes without eBPF net_intercept, e.g. 193).
       function: effect_runahead
       fs_write: allow
     match:
@@ -73,11 +77,13 @@ rules:
         model: deepseek/deepseek-flash
         thinking: low
         candidate_guidance: >-
-          Predict and invoke the single next tool call the main agent is most likely to issue next,
-          matching the repository's existing tool and command conventions (no extra flags, wrappers,
-          or redundant cd prefixes). Keep reasoning brief and do not run multi-step loops.
+          Predict and invoke the single most likely next non-edit tool call the main agent will
+          issue next, matching the repository's existing tool and command conventions (no extra
+          flags, wrappers, or redundant cd prefixes). NEVER issue edit or write tool calls — only
+          read-only inspection, search, build, or test commands. Keep reasoning brief and do not
+          run multi-step loops.
       policy_config:
-        max_live_candidates: 4
+        max_live_candidates: 6
     extent:
       function: extent_runahead
       max_steps: 2

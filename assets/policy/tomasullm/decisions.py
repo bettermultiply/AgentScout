@@ -1,11 +1,16 @@
-"""TomasuLLM-Vanilla speculative execution policy for AScout (arXiv:2609.38201v2 §3.6–§3.7, §5.3, Table 9).
+"""TomasuLLM-Vanilla speculative execution policy for AScout (arXiv:2609.38201v2 §3.1, §3.6–§3.7, §5.3, Table 9).
 
 Faithful baseline semantics:
   - Main-agent parity (Table 9): NEVER uses Promote to replace the main agent's own LLM turn.
     The frontier model always decodes its own turn; TomasuLLM only pre-executes tool calls in
     COW overlays and commits validated tool outputs + COW workspace write deltas via
     Salvage/Yield(reuse_tool_result=..., results=...) when V_reuse = V_act & V_dep & V_record & V_effect holds.
-  - Multi-step nested run-ahead chains up to depth K = 4 (§5.3) with Zero-Remount Adoption:
+  - Strict §3.1 speculation barriers: drafted edits (edit/write) and external network calls
+    hit serial barriers (Effect.block); COW isolation permits read/grep/glob/ls and workspace bash
+    commands (build/test/search) under workspace_shell_boundary.
+  - Dual-path Action Drafter (topK = 2) on outer depth-0 chances (degrading cleanly to 1 when
+    capacity is tight), plus multi-step single-path nested run-ahead chains up to depth K = 4 (§5.3)
+    with Zero-Remount Adoption:
       * At Authority's Boundary 1 (T1 completes), V_pred(T1) NEVER early-discards B1 (T2) on
         observation polarity mismatch (§3.7): B1 parks once via Yield() until Authority decodes
         its next action, where strict V_reuse decides commit vs Discard.
@@ -16,8 +21,6 @@ Faithful baseline semantics:
         Yield(reuse_tool_result=[T2], results=...) so AScout's reparent_nested_yielded_children
         adopts B2 (reattached=True) onto Authority's next Chance and retires B1; otherwise B1
         commits via Salvage and cleans up immediately.
-  - COW-isolated workspace execution (fs_write: allow) for read/edit/write/search/bash with
-    workspace_shell_boundary enforcement and a serial barrier on external network calls.
   - Strict wrapper canonicalization (V_act): strips redundant leading `cd <workspace> &&` and
     collapses unquoted spaces/tabs while keeping exact command/flag/pipe identity.
 """
@@ -41,7 +44,16 @@ TOOL_RUNAHEAD = 'tool_runahead'
 MODEL_ACTION_DRAFT = 'model_action_draft'
 NESTED_CHILD_OWNER = 'nested_child_owner'
 
-WORKSPACE_TOOLS = frozenset({'read', 'edit', 'write', 'grep', 'glob', 'ls', 'bash'})
+DRAFTED_EDIT_TOOLS = frozenset({'edit', 'write'})
+WORKSPACE_TOOLS = frozenset({'read', 'grep', 'glob', 'ls', 'bash'})
+SECONDARY_ACTION_GUIDANCE = (
+    'Predict and invoke the distinct second-best non-edit tool call the main agent is likely '
+    'to issue next if the single most obvious first choice is not taken (for example, an '
+    'alternative targeted test, search, or file inspection step). NEVER issue edit or write '
+    'tool calls — only read-only inspection, search, build, or test commands matching '
+    'repository conventions (no extra flags, wrappers, or redundant cd prefixes). Keep '
+    'reasoning brief and do not run multi-step loops.'
+)
 HIGH_LATENCY_BINARIES = frozenset({
     'pytest', 'py.test', 'tox', 'nox', 'cargo', 'make', 'cmake', 'ninja', 'bazel',
     'gradle', 'gradlew', 'mvn', 'npm', 'pnpm', 'yarn', 'jest', 'vitest', 'go', 'ctest',
@@ -126,6 +138,8 @@ def _is_network_or_external_bash(command: str) -> str | None:
 def effect_runahead(effect: ap.EffectAction, workspace: str = '') -> ap.Effect:
     if effect.domain == 'net_access' or effect.domain is not None:
         return ap.Effect.block('network_access_barrier')
+    if effect.kind == 'tool_execution' and effect.tool in DRAFTED_EDIT_TOOLS:
+        return ap.Effect.block('drafted_edit_barrier')
     if effect.kind != 'tool_execution' or effect.tool not in WORKSPACE_TOOLS:
         return ap.Effect.block('non_workspace_tool_barrier')
 
@@ -239,16 +253,50 @@ def admit_model_draft(branch: ap.BranchView) -> bool:
     return not branch.is_candidate and branch.assumption_depth == 0
 
 
-def _can_draft(
+def _remaining_slots(
     runtime: ap.RuntimeView,
     active_branches: Sequence[ap.CandidateSummary],
     policy_config: Mapping[str, Any],
-) -> bool:
+) -> int:
     protection = runtime.capabilities.get('effect_protection') or {}
-    return (
-        protection.get('fs_cow') is True
-        and len(active_branches) < policy_config['max_live_candidates']
-    )
+    if protection.get('fs_cow') is not True:
+        return 0
+    return max(0, int(policy_config['max_live_candidates']) - len(active_branches))
+
+
+def _env_state_digest(history: ap.History, workspace: str = '') -> str:
+    modified_files: list[str] = []
+    recent_tools: list[str] = []
+    for entry in history:
+        if entry.kind != 'tool_execution' or not entry.tool_name:
+            continue
+        args = entry.arguments
+        if entry.tool_name in DRAFTED_EDIT_TOOLS:
+            path = args.get('path')
+            if isinstance(path, str) and path:
+                norm = _normalize_workspace_path(path, workspace)
+                if norm in modified_files:
+                    modified_files.remove(norm)
+                modified_files.append(norm)
+        arg_summary = ''
+        if entry.tool_name == 'bash' and isinstance(args.get('command'), str):
+            arg_summary = _normalize_shell_command(args['command'], workspace)[:120]
+        elif isinstance(args.get('path'), str):
+            arg_summary = _normalize_workspace_path(args['path'], workspace)[:120]
+        elif isinstance(args.get('pattern'), str):
+            arg_summary = str(args['pattern'])[:120]
+        status = f'exit={entry.exit_code}' if entry.exit_code is not None else (
+            'error' if entry.is_error else 'ok'
+        )
+        recent_tools.append(f'{entry.tool_name}({arg_summary}) [{status}]')
+    lines = [
+        f'Workspace (cwd): {workspace or "(unknown)"}',
+        'Allowed speculative tools: read(path, offset?, limit?), grep(pattern, path?), '
+        'glob(pattern, path?), ls(path?), bash(command) [edit/write are speculation barriers]',
+        f'Recently modified files: {", ".join(modified_files[-8:]) or "(none)"}',
+        f'Recent tool calls: {"; ".join(recent_tools[-6:]) or "(none)"}',
+    ]
+    return '\n'.join(lines)
 
 
 def predict_tool_runahead(
@@ -259,17 +307,21 @@ def predict_tool_runahead(
     active_branches: Sequence[ap.CandidateSummary],
     capabilities: ap.Capabilities | None,
     policy_config: Mapping[str, Any],
+    workspace: str = '',
 ) -> ap.PredictBatch | ap.WithState[ap.PredictBatch] | ap.Abstain:
-    if capabilities is None or not _can_draft(runtime, active_branches, policy_config):
+    slots = _remaining_slots(runtime, active_branches, policy_config)
+    if capabilities is None or slots <= 0:
         return ap.Abstain('drafter_or_protected_slot_unavailable')
     recent = [
         f'{entry.tool_name or entry.role or entry.kind}: {(entry.output_text or entry.content)[:300]}'
         for entry in history
     ]
+    env_digest = _env_state_digest(history, workspace)
     provider, model = policy_config['obs_drafter_model'].split('/', 1)
     prompt = (
         'Predict the next model-visible tool observation. Return only a JSON object with '
         '"text" (concise predicted tool output) and "is_error" (boolean pass/fail status). Do not draft an action.\n'
+        f'Environment state digest:\n{env_digest}\n'
         f'Recent history:\n{chr(10).join(recent)}\n'
         f'In-flight {chance.tool_name}: {json.dumps(dict(chance.arguments), ensure_ascii=False)[:4096]}'
     )
@@ -290,10 +342,21 @@ def predict_tool_runahead(
         return ap.Abstain('observation_draft_unavailable')
     if not isinstance(draft, dict) or type(draft.get('is_error')) is not bool or not isinstance(draft.get('text'), str):
         return ap.Abstain('invalid_observation_draft')
-    batch = ap.PredictBatch([ap.Proposal(
-        payload=ap.ToolOutput(text=draft['text'], is_error=draft['is_error']),
-        provenance=ap.Provenance(source='draft_model', label=TOOL_RUNAHEAD),
-    )])
+    payload = ap.ToolOutput(text=draft['text'], is_error=draft['is_error'])
+    is_outer = not branch.is_candidate and branch.assumption_depth == 0
+    proposals = [
+        ap.Proposal(
+            payload=payload,
+            provenance=ap.Provenance(source='draft_model', label=TOOL_RUNAHEAD, extra={'rank': 1}),
+        ),
+    ]
+    if is_outer and slots >= 2:
+        proposals.append(ap.Proposal(
+            payload=payload,
+            provenance=ap.Provenance(source='draft_model', label=TOOL_RUNAHEAD, extra={'rank': 2}),
+            candidate_guidance=SECONDARY_ACTION_GUIDANCE,
+        ))
+    batch = ap.PredictBatch(proposals)
     if branch.is_candidate and branch.branch_id:
         return ap.WithState(batch, {NESTED_CHILD_OWNER: branch.branch_id})
     return batch
@@ -304,9 +367,20 @@ def predict_model_action(
     active_branches: Sequence[ap.CandidateSummary],
     policy_config: Mapping[str, Any],
 ) -> ap.PredictBatch | ap.Abstain:
-    if not _can_draft(runtime, active_branches, policy_config):
+    slots = _remaining_slots(runtime, active_branches, policy_config)
+    if slots <= 0:
         return ap.Abstain('protected_slot_unavailable')
-    return ap.PredictBatch([ap.Proposal(provenance=ap.Provenance(source='draft_model', label=MODEL_ACTION_DRAFT))])
+    proposals = [
+        ap.Proposal(
+            provenance=ap.Provenance(source='draft_model', label=MODEL_ACTION_DRAFT, extra={'rank': 1}),
+        ),
+    ]
+    if slots >= 2:
+        proposals.append(ap.Proposal(
+            provenance=ap.Provenance(source='draft_model', label=MODEL_ACTION_DRAFT, extra={'rank': 2}),
+            candidate_guidance=SECONDARY_ACTION_GUIDANCE,
+        ))
+    return ap.PredictBatch(proposals)
 
 
 def extent_runahead(
