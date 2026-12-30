@@ -141,7 +141,9 @@ def prepare(args, out):
             return {key: replace_model(item) for key, item in value.items()}
         if isinstance(value, list):
             return [replace_model(item) for item in value]
-        return args.spec_model if value == 'deepseek/deepseek-flash' else value
+        return args.spec_model if value == 'deepseek/deepseek-flash' else (
+            args.model if value == 'zai-coding-cn/glm-5.4' else value
+        )
 
     policy = replace_model(yaml.safe_load(coding.read_text()))
     coding.write_text(yaml.safe_dump(policy, sort_keys=False))

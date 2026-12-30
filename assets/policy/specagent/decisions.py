@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -91,7 +92,15 @@ def _verdict(raw: Any, n: int) -> dict[str, Any]:
     if isinstance(text, list):
         text = ''.join(str(x.get('text', '')) for x in text if isinstance(x, Mapping))
     text = str(text)
-    value = json.loads(text[text.find('{'):text.rfind('}') + 1])
+    if '```' in text:
+        fenced = re.search(r'```(?:json)?\s*(\{.*\})\s*```', text, re.DOTALL)
+        if fenced:
+            text = fenced.group(1)
+    start = text.find('{')
+    end = text.rfind('}') + 1
+    if start < 0 or end <= start:
+        raise ValueError('verdict is not a JSON object')
+    value = json.loads(text[start:end])
     if not isinstance(value, dict) or set(value) != {'accepted_steps', 'reason', 'replacement_action'}:
         raise ValueError('unknown verdict fields')
     j = value['accepted_steps']
@@ -137,12 +146,12 @@ def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecor
         return ap.Match.incompatible({'accepted_steps': 0, 'reason': 'empty_draft', 'replacement_action': None, 'strong_review': False, 'policy_config': dict(config)})
     if capabilities is None:
         return ap.Match.incompatible({'accepted_steps': 0, 'reason': 'missing verifier', 'replacement_action': None, 'strong_review': True})
-    verifier_model = str(config.get('verifier_model', 'deepseek/deepseek-flash'))
+    verifier_model = str(config.get('verifier_model', 'zai-coding-cn/glm-5.4'))
     provider, separator, model = verifier_model.partition('/')
     if not separator:
         model = provider
         provider = 'deepseek'
-    raw = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': _prompt(tool_results, config, history), 'max_tokens': 1024})
+    raw = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': _prompt(tool_results, config, history), 'max_tokens': 2048})
     try:
         verdict = _verdict(raw, n)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -178,7 +187,13 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
         config = details.get('policy_config', {})
         results = _prefix(cand, j)
         if _valid_replacement(replacement, config):
-            output[cand.branch_id] = ap.Salvage(results=results, model_output=ap.ModelOutput(kind='tool_calls', tool_calls=[dict(replacement)]))
+            output[cand.branch_id] = ap.Salvage(
+                results=results,
+                model_output=ap.ModelOutput(
+                    kind='tool_calls',
+                    tool_calls=[{'name': _tool_name(replacement), 'arguments': dict(_args(replacement))}],
+                ),
+            )
         elif j == 0:
             output[cand.branch_id] = ap.Discard(notification=reason)
         else:
