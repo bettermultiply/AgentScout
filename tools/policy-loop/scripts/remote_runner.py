@@ -86,8 +86,8 @@ class Host:
     def host_exec_script(self, name, body, *, work_dir=None):
         return self.host_exec(name, bash_argv(body), work_dir=work_dir)
 
-    def up(self, name, cpus, memory, idle, *, image='ascout', work=None, mounts=(), offline=False, force=False):
-        args = ['--image', image, '--cpus', str(cpus), '--memory', str(memory),
+    def up(self, name, cpus, memory, idle, *, work=None, mounts=(), offline=False, force=False):
+        args = ['--image', 'ascout', '--cpus', str(cpus), '--memory', str(memory),
                 '--idle-stop', idle, '--timeout', '90s', '--name', name, '-q']
         if work is not None:
             args += ['--work-dir', str(work)]
@@ -471,7 +471,6 @@ def guest_live(folder):
                     '--policy', spec.get('policy', 'coding'),
                     '--out-dir', str(out), '--home', str(home), '--pi-agent-dir', str(credentials),
                     '--ascout-bin', str(folder/BINARIES[0]), '--model', spec['model'],
-                    '--thinking', spec.get('thinking', 'high'),
                     '--spec-model', spec['spec_model'], '--timeout', str(spec['timeout']),
                     '--environment', 'overstand-'+spec['remote'], '--skip-acceptance']
     assert_isolated(BENCH, BENCH/spec['instance'], Path('/'))
@@ -770,12 +769,6 @@ def run_live(host, args):
     policy_state = args.policy_state
     if policy_state and not re.fullmatch(NAME_PATTERN, policy_state):
         raise ValueError(f'invalid --policy-state name: {policy_state!r}')
-    image = getattr(args, 'image', None) or 'ascout'
-    if not re.fullmatch(NAME_PATTERN, image):
-        raise ValueError(f'invalid --image name: {image!r}')
-    thinking = getattr(args, 'thinking', None) or 'high'
-    if not re.fullmatch(r'[A-Za-z0-9_-]+', thinking):
-        raise ValueError(f'invalid --thinking level: {thinking!r}')
     policy_dir = args.policy_dir if args.policy_dir is not None else corpus.ROOT/'assets/policy'/args.policy
     if not policy_dir.is_dir():
         raise ValueError(f'policy directory does not exist: {policy_dir}')
@@ -813,12 +806,11 @@ def run_live(host, args):
                         destination.unlink(missing_ok=True)
                     shutil.copytree(policy_dir, destination, ignore=ignored, symlinks=True)
                 corpus.dump(staging/'live.json', dict(instance=instance, label=label, remote=host.alias,
-                            smoke=args.smoke_no_model, policy=args.policy, image=image, model=args.model,
-                            thinking=thinking, spec_model=args.spec_model, timeout=args.timeout,
-                            policy_state=policy_state))
+                            smoke=args.smoke_no_model, policy=args.policy, model=args.model,
+                            spec_model=args.spec_model, timeout=args.timeout, policy_state=policy_state))
                 (staging/'live.json').chmod(0o644)
                 active = True
-                host.up(label, 8, 16384, 'off', image=image, work='none', mounts=mounts, offline=args.smoke_no_model)
+                host.up(label, 8, 16384, 'off', work='none', mounts=mounts, offline=args.smoke_no_model)
                 (staging/'.instance').write_text(label+'\n')
                 if policy_state:
                     (staging/'policy_state_in').mkdir()

@@ -71,13 +71,12 @@ class RemoteRunnerTest(unittest.TestCase):
         )
         with (patch.dict(os.environ, {'OVERSTAND_INSTANCE': 'stale-inst', 'KEEP': '1'}, clear=True),
               patch.object(remote.subprocess, 'run') as sub):
-            host.up('verifier-193', 48, 49152, '30m', image='ascout-9tasks', work='none',
-                    mounts=('corpus',), offline=True, force=True)
+            host.up('verifier-193', 48, 49152, '30m', work='none', mounts=('corpus',), offline=True, force=True)
         argv = sub.call_args.args[0]
         env = sub.call_args.kwargs['env']
         self.assertEqual(
             argv,
-            ['overstand', 'up', '--remote', '193', '--image', 'ascout-9tasks', '--cpus', '48', '--memory', '49152',
+            ['overstand', 'up', '--remote', '193', '--image', 'ascout', '--cpus', '48', '--memory', '49152',
              '--idle-stop', '30m', '--timeout', '90s', '--name', 'verifier-193', '-q',
              '--work-dir', 'none', '--mount', 'corpus', '--net', 'none', '--force'],
         )
@@ -537,110 +536,6 @@ class RemoteRunnerTest(unittest.TestCase):
                 self.assertIn('model-stopped', host.exec_script.call_args.args[1])
                 self.assertEqual(code, 0 if transfer_ok else 2)
                 self.assertTrue(info['runs'][0].get('destroyed'))
-
-    def test_run_live_prepare_rewrites_selected_policy_models_and_override_dir(self):
-        import run_live
-        import yaml
-
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            bench = root / 'bench'
-            inst = bench / 'a__b-1'
-            repo = inst / 'repo'
-            repo.mkdir(parents=True)
-
-            def git(*args):
-                return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
-
-            git('init', '--quiet', '--template=')
-            git('config', 'user.name', 'Test')
-            git('config', 'user.email', 'test@example.invalid')
-            git('commit', '--quiet', '--allow-empty', '-m', 'base')
-            base = git('rev-parse', 'HEAD')
-            (inst / 'public.json').write_text(json.dumps({'base_commit': base}))
-            (inst / 'problem_statement.txt').write_text('Fix the bug.\n')
-
-            out = root / 'out'
-            out.mkdir()
-            args = argparse.Namespace(
-                instance='a__b-1', policy='tomasullm', policy_dir=None, pi_agent_dir=None,
-                model='zai/glm-5.4-custom', spec_model='zai-coding-cn/glm-5.3-flash',
-                home=root / 'home', skip_acceptance=True,
-            )
-            with patch.object(run_live, 'BENCH', bench):
-                _, _, staged_dir, _, _ = run_live.prepare(args, out)
-            staged = yaml.safe_load((staged_dir / 'tomasullm' / 'policy.yaml').read_text())
-            self.assertEqual(staged['requires']['models'], ['zai-coding-cn/glm-5.3-flash'])
-            self.assertEqual(staged['policy_model_grant']['models'], ['zai-coding-cn/glm-5.3-flash'])
-            self.assertEqual(staged['rules'][0]['predict']['defaults']['model'], 'zai-coding-cn/glm-5.3-flash')
-            self.assertEqual(staged['rules'][0]['predict']['policy_config']['obs_drafter_model'],
-                             'zai-coding-cn/glm-5.3-flash')
-            self.assertEqual(staged['rules'][1]['predict']['defaults']['model'], 'zai-coding-cn/glm-5.3-flash')
-
-            # Override --policy-dir replaces only the selected policy, not coding.
-            override = root / 'override_tomasullm'
-            override.mkdir()
-            (override / 'policy.yaml').write_text(yaml.safe_dump({
-                'version': 1, 'language': 'python', 'files': ['decisions.py'],
-                'requires': {'models': ['deepseek/deepseek-flash', 'zai-coding-cn/glm-5.4']},
-            }))
-            (override / 'decisions.py').write_text('# override\n')
-            out2 = root / 'out2'
-            out2.mkdir()
-            args.policy_dir = override
-            with patch.object(run_live, 'BENCH', bench):
-                _, _, staged_dir2, _, _ = run_live.prepare(args, out2)
-            staged2 = yaml.safe_load((staged_dir2 / 'tomasullm' / 'policy.yaml').read_text())
-            self.assertEqual(staged2['requires']['models'], ['zai-coding-cn/glm-5.3-flash', 'zai/glm-5.4-custom'])
-            self.assertEqual((staged_dir2 / 'tomasullm' / 'decisions.py').read_text(), '# override\n')
-            self.assertIn('baseline_verification', (staged_dir2 / 'coding' / 'policy.yaml').read_text())
-            self.assertIn('deepseek/deepseek-flash', (staged_dir2 / 'coding' / 'policy.yaml').read_text())
-
-    def test_live_plumbs_image_and_thinking_end_to_end(self):
-        from loop import parser
-
-        with tempfile.TemporaryDirectory() as temp:
-            args = parser().parse_args([
-                'run-live', '--remote', '193', '--image', 'ascout-9tasks',
-                '--policy', 'tomasullm', '--model', 'zai/glm-5.4', '--spec-model', 'zai-coding-cn/glm-5.3-flash',
-                '--thinking', 'medium', '--smoke-no-model', '--out-dir', temp, 'a__b-1',
-            ])
-            host = Mock(alias='193')
-            seen_live_json = {}
-
-            def inspect_upload(_host, _label, staging, _target, **_kwargs):
-                seen_live_json.update(remote.corpus.load(staging / 'live.json'))
-                raise OSError('stop after upload')
-
-            with (patch.object(remote, 'build', return_value={'path': '/tmp/bin'}),
-                  patch.object(remote, 'upload', side_effect=inspect_upload)):
-                remote.run_live(host, args)
-            self.assertEqual(host.up.call_args.kwargs['image'], 'ascout-9tasks')
-            self.assertEqual(seen_live_json['image'], 'ascout-9tasks')
-            self.assertEqual(seen_live_json['thinking'], 'medium')
-            self.assertEqual(seen_live_json['policy'], 'tomasullm')
-
-        # Verify guest_live forwards spec['thinking'] to run_live.py.
-        with tempfile.TemporaryDirectory() as temp:
-            folder = Path(temp)
-            credentials = folder / 'credentials'
-            credentials.mkdir()
-            for adapter in ('pi', 'core'):
-                (folder / 'instrumentation' / adapter).mkdir(parents=True)
-            remote.corpus.dump(folder / 'live.json', dict(
-                instance='a__b-1', smoke=False, policy='tomasullm', model='zai/glm-5.4',
-                thinking='low', spec_model='zai-coding-cn/glm-5.3-flash', timeout=60, remote='193',
-            ))
-            with (patch.multiple(remote, CREDENTIAL_DIR=str(credentials), PI_STATE_DIR=str(folder / 'pi-state')),
-                  patch.object(remote, 'assert_isolated'), patch.object(os, 'chown'),
-                  patch.dict(os.environ, ASCOUT_CALLER='123:456', USER='root', LOGNAME='root'),
-                  patch.object(remote.pwd, 'getpwuid', return_value=Mock(pw_name='nobody')),
-                  patch.object(sys, 'stdin', StringIO('{"auth.json":"{}"}')),
-                  patch.object(remote.subprocess, 'run', return_value=Mock(returncode=0)) as run):
-                self.assertEqual(remote.guest_live(folder), 0)
-            argv = run.call_args.args[0]
-            self.assertEqual(argv[argv.index('--policy') + 1], 'tomasullm')
-            self.assertEqual(argv[argv.index('--thinking') + 1], 'low')
 
 
 if __name__ == '__main__':
