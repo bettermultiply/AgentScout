@@ -41,12 +41,6 @@ rules:
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
-        candidate_guidance: >-
-          Predict and invoke the single most likely next non-edit tool call the main agent will
-          issue next, matching the repository's existing tool and command conventions (no extra
-          flags, wrappers, or redundant cd prefixes). NEVER issue edit or write tool calls — only
-          read-only inspection, search, build, or test commands. Keep reasoning brief and do not
-          run multi-step loops.
       policy_config:
         max_live_candidates: 6
         obs_drafter_model: deepseek/deepseek-flash
@@ -76,12 +70,6 @@ rules:
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
-        candidate_guidance: >-
-          Predict and invoke the single most likely next non-edit tool call the main agent will
-          issue next, matching the repository's existing tool and command conventions (no extra
-          flags, wrappers, or redundant cd prefixes). NEVER issue edit or write tool calls — only
-          read-only inspection, search, build, or test commands. Keep reasoning brief and do not
-          run multi-step loops.
       policy_config:
         max_live_candidates: 6
     extent:

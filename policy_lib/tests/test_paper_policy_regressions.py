@@ -388,7 +388,8 @@ class TomasuLLMVanillaTests(unittest.TestCase):
         self.assertEqual(disp_b1_salvage.to_dict()['b1']['intent'], 'Salvage')
 
     def test_model_action_draft_exact_reuse_cd_norm_wait_and_strict_discard(self):
-        self.assertTrue(self.cfg['rules'][1]['predict']['defaults'].get('candidate_guidance'))
+        for rule in self.cfg['rules']:
+            self.assertNotIn('candidate_guidance', rule['predict']['defaults'])
         proposal = ap.ProposalView._from_raw({
             'id': 'p2',
             'provenance': {'source': 'draft_model', 'label': self.mod.MODEL_ACTION_DRAFT},
@@ -540,15 +541,16 @@ class TomasuLLMVanillaTests(unittest.TestCase):
         self.assertEqual(model_cfg['max_live_candidates'], 6)
         self.assertEqual(tool_cfg['max_live_candidates'], 6)
 
-        # 1. Outer predict_model_action emits 2 distinct proposals when >= 2 slots remain,
-        # degrades cleanly to 1 when 1 slot remains, and Abstains when 0 remain.
+        # 1. Outer predict_model_action emits 2 proposals (rank 1 & 2, no candidate_guidance)
+        # when >= 2 slots remain, degrades cleanly to 1 when 1 slot remains, and Abstains at 0.
+        self.assertFalse(hasattr(self.mod, 'SECONDARY_ACTION_GUIDANCE'))
         batch2 = self.mod.predict_model_action(runtime, (), model_cfg)
         self.assertIsInstance(batch2, ap.PredictBatch)
         self.assertEqual(len(batch2.proposals), 2)
         self.assertEqual(batch2.proposals[0].provenance.extra, {'rank': 1})
         self.assertIsNone(batch2.proposals[0].candidate_guidance)
         self.assertEqual(batch2.proposals[1].provenance.extra, {'rank': 2})
-        self.assertEqual(batch2.proposals[1].candidate_guidance, self.mod.SECONDARY_ACTION_GUIDANCE)
+        self.assertIsNone(batch2.proposals[1].candidate_guidance)
 
         batch1 = self.mod.predict_model_action(runtime, [dummy_branch] * 5, model_cfg)
         self.assertIsInstance(batch1, ap.PredictBatch)
@@ -585,7 +587,7 @@ class TomasuLLMVanillaTests(unittest.TestCase):
         self.assertEqual(outer_pred.proposals[0].provenance.extra, {'rank': 1})
         self.assertIsNone(outer_pred.proposals[0].candidate_guidance)
         self.assertEqual(outer_pred.proposals[1].provenance.extra, {'rank': 2})
-        self.assertEqual(outer_pred.proposals[1].candidate_guidance, self.mod.SECONDARY_ACTION_GUIDANCE)
+        self.assertIsNone(outer_pred.proposals[1].candidate_guidance)
         self.assertEqual(outer_pred.proposals[0].payload, outer_pred.proposals[1].payload)
 
         prompt = caps.model_complete.call_args[0][0]['prompt']

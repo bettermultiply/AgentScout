@@ -46,14 +46,6 @@ NESTED_CHILD_OWNER = 'nested_child_owner'
 
 DRAFTED_EDIT_TOOLS = frozenset({'edit', 'write'})
 WORKSPACE_TOOLS = frozenset({'read', 'grep', 'glob', 'ls', 'bash'})
-SECONDARY_ACTION_GUIDANCE = (
-    'Predict and invoke the distinct second-best non-edit tool call the main agent is likely '
-    'to issue next if the single most obvious first choice is not taken (for example, an '
-    'alternative targeted test, search, or file inspection step). NEVER issue edit or write '
-    'tool calls — only read-only inspection, search, build, or test commands matching '
-    'repository conventions (no extra flags, wrappers, or redundant cd prefixes). Keep '
-    'reasoning brief and do not run multi-step loops.'
-)
 HIGH_LATENCY_BINARIES = frozenset({
     'pytest', 'py.test', 'tox', 'nox', 'cargo', 'make', 'cmake', 'ninja', 'bazel',
     'gradle', 'gradlew', 'mvn', 'npm', 'pnpm', 'yarn', 'jest', 'vitest', 'go', 'ctest',
@@ -354,7 +346,6 @@ def predict_tool_runahead(
         proposals.append(ap.Proposal(
             payload=payload,
             provenance=ap.Provenance(source='draft_model', label=TOOL_RUNAHEAD, extra={'rank': 2}),
-            candidate_guidance=SECONDARY_ACTION_GUIDANCE,
         ))
     batch = ap.PredictBatch(proposals)
     if branch.is_candidate and branch.branch_id:
@@ -378,7 +369,6 @@ def predict_model_action(
     if slots >= 2:
         proposals.append(ap.Proposal(
             provenance=ap.Provenance(source='draft_model', label=MODEL_ACTION_DRAFT, extra={'rank': 2}),
-            candidate_guidance=SECONDARY_ACTION_GUIDANCE,
         ))
     return ap.PredictBatch(proposals)
 
