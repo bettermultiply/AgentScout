@@ -198,11 +198,103 @@ def workspace_shell_boundary(command: str | None) -> bool:
     return inspect(command[start:]) and not stack
 
 
+_HARMLESS_REDIR_RE = re.compile(
+    r'(?:[12]?>[ \t]*/dev/null|[12]>&[12])(?=$|[\s;|&()\n])'
+)
+_REDIR_PREFIX_BOUNDARY = frozenset({' ', '\t', ';', '|', '&', '(', ')', '\n'})
+
+
+def _strip_harmless_redirections(command: str) -> str | None:
+    """Return command with harmless fd/devnull redirections removed, or None if unsafe syntax is present.
+
+    Respects single/double quotes and backslash escapes. Rejects any file-writing redirection,
+    heredoc/herestring, process substitution, command substitution, or unclosed quotes.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if ch == '\\':
+            if i + 1 >= n:
+                return None
+            out.append(command[i:i + 2])
+            i += 2
+            continue
+        if ch == "'":
+            end = command.find("'", i + 1)
+            if end < 0:
+                return None
+            out.append(command[i:end + 1])
+            i = end + 1
+            continue
+        if ch == '"':
+            j = i + 1
+            closed = False
+            while j < n:
+                c = command[j]
+                if c == '\\':
+                    j += 2
+                    continue
+                if c == '`' or (c == '$' and j + 1 < n and command[j + 1] == '('):
+                    return None
+                if c == '"':
+                    out.append(command[i:j + 1])
+                    i = j + 1
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                return None
+            continue
+        if ch == '#' and (i == 0 or command[i - 1] in _REDIR_PREFIX_BOUNDARY):
+            end = command.find('\n', i)
+            if end < 0:
+                break
+            out.append('\n')
+            i = end + 1
+            continue
+        if ch == '`' or (ch == '$' and i + 1 < n and command[i + 1] == '('):
+            return None
+        if ch == '<':
+            nxt = command[i + 1] if i + 1 < n else ''
+            if nxt in ('<', '>', '(', '&'):
+                return None
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ('1', '2') and i + 1 < n and command[i + 1] == '>' and (
+            i == 0 or command[i - 1] in _REDIR_PREFIX_BOUNDARY
+        ):
+            m = _HARMLESS_REDIR_RE.match(command, i)
+            if m:
+                out.append(' ')
+                i = m.end()
+                continue
+            return None
+        if ch == '>':
+            if i > 0 and command[i - 1] in ('&', '<', '>'):
+                return None
+            if i == 0 or command[i - 1] in _REDIR_PREFIX_BOUNDARY:
+                m = _HARMLESS_REDIR_RE.match(command, i)
+                if m:
+                    out.append(' ')
+                    i = m.end()
+                    continue
+            return None
+        if ch == '&' and i + 1 < n and command[i + 1] == '>':
+            return None
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
 def is_readonly_bash(command: str | None) -> bool:
     """Return whether a bash command is composed only of conservative read operations."""
-    if not isinstance(command, str) or not workspace_shell_boundary(command):
+    if not isinstance(command, str):
         return False
-    if any(marker in command for marker in ('>', '$(', '`', '<<')):
+    sanitized = _strip_harmless_redirections(command)
+    if sanitized is None or not workspace_shell_boundary(sanitized):
         return False
 
     readonly = frozenset({
@@ -211,7 +303,7 @@ def is_readonly_bash(command: str | None) -> bool:
     })
     git_readonly = frozenset({'status', 'diff', 'log', 'show', 'grep', 'branch', 'rev-parse', 'ls-files'})
     saw_command = False
-    for words in bash_commands(command):
+    for words in bash_commands(sanitized):
         if not words:
             continue
         saw_command = True

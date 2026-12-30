@@ -208,12 +208,17 @@ def test_specagent_coding_effect_predict_and_replacement_validation():
     assert len(batch.proposals) == 1
     assert batch.proposals[0].candidate_guidance is None
 
-    # Finding 3: effect allows readonly tools & readonly bash, blocks edit/write/mutating bash
+    # Finding 3: effect allows readonly tools & readonly bash (including harmless redirections & chained reads),
+    # blocks edit/write/mutating bash/file redirections
     assert specagent.effect(ap.EffectAction('tool', 'read', {'path': 'a.py'}), coding_cfg) == ap.Effect.allow()
     assert specagent.effect(ap.EffectAction('tool', 'bash', {'command': 'git status'}), coding_cfg) == ap.Effect.allow()
-    assert specagent.effect(ap.EffectAction('tool', 'edit', {'path': 'a.py'}), coding_cfg).mode == ap.EffectMode.BLOCK
-    assert specagent.effect(ap.EffectAction('tool', 'write', {'path': 'a.py', 'content': 'x'}), coding_cfg).mode == ap.EffectMode.BLOCK
-    assert specagent.effect(ap.EffectAction('tool', 'bash', {'command': 'pytest -q'}), coding_cfg).mode == ap.EffectMode.BLOCK
+    assert specagent.effect(ap.EffectAction('tool', 'bash', {'command': 'grep -rn foo src/ 2>/dev/null | head -30; ls src/ 2>/dev/null'}), coding_cfg) == ap.Effect.allow()
+    assert specagent.effect(ap.EffectAction('tool', 'bash', {'command': "sed -n '1,20p' a.py 2>&1 | head"}), coding_cfg) == ap.Effect.allow()
+    assert specagent.effect(ap.EffectAction('tool', 'edit', {'path': 'a.py'}), coding_cfg) == ap.Effect.block('specagent_pending_strong_review')
+    assert specagent.effect(ap.EffectAction('tool', 'write', {'path': 'a.py', 'content': 'x'}), coding_cfg) == ap.Effect.block('specagent_pending_strong_review')
+    assert specagent.effect(ap.EffectAction('tool', 'bash', {'command': 'pytest -q'}), coding_cfg) == ap.Effect.block('specagent_pending_strong_review')
+    assert specagent.effect(ap.EffectAction('tool', 'bash', {'command': 'grep foo a.py > out.txt'}), coding_cfg) == ap.Effect.block('specagent_pending_strong_review')
+    assert specagent.effect(ap.EffectAction('tool', 'bash', {'command': "sed -i 's/a/b/' a.py"}), coding_cfg) == ap.Effect.block('specagent_pending_strong_review')
 
     # Finding 3: _valid_replacement checks coding tool schemas and tau2 compatibility
     assert specagent._valid_replacement({'tool': 'read', 'arguments': {'path': 'a.py'}}, coding_cfg) is True
@@ -225,12 +230,37 @@ def test_specagent_coding_effect_predict_and_replacement_validation():
     assert specagent._valid_replacement({'tool': 'write', 'arguments': {'path': 'a.py', 'content': 'hi'}}, coding_cfg) is True
     assert specagent._valid_replacement({'tool': 'write', 'arguments': {'path': 'a.py'}}, coding_cfg) is False
     assert specagent._valid_replacement({'type': 'message', 'content': 'done'}, coding_cfg) is False
+    assert specagent._valid_replacement({'tool': 'unknown_hallucinated_tool', 'arguments': {'x': 1}}, coding_cfg) is False
     tau2_cfg = {'adapter': 'tau2', 'readonly_prefixes': ['airline.get_'], 'write_tools': ['airline.change_flight']}
     assert specagent._valid_replacement({'tool': 'airline.change_flight', 'arguments': {'reservation_id': 'R1'}}, tau2_cfg) is True
 
     # Finding 4: _verdict salvages truncated trailing replacement_action
     salvaged = specagent._verdict('{"reason": "bad edit", "accepted_steps": 1, "replacement_action": {"tool": "edit", "arg', 2)
     assert salvaged == {'accepted_steps': 1, 'reason': 'bad edit', 'replacement_action': None}
+
+
+def test_specagent_four_level_classifier_supports_tau2_and_mcp_tools():
+    specagent = _decisions('specagent')
+    cfg = {'adapter': 'tau2', 'tool_classes': {'custom_read': False, 'custom_write': True}}
+    # Level 1: official tool_classes overrides
+    assert specagent.effect(ap.EffectAction('tool', 'custom_read', {}), cfg) == ap.Effect.allow()
+    assert specagent.effect(ap.EffectAction('tool', 'custom_write', {}), cfg) == ap.Effect.block('specagent_pending_strong_review')
+    # Level 3: exact tables + api_fetch HTTP method check
+    assert specagent.effect(ap.EffectAction('tool', 'notion__API-post-search', {}), cfg) == ap.Effect.allow()
+    assert specagent.effect(ap.EffectAction('tool', 'check_in', {}), cfg) == ap.Effect.block('specagent_pending_strong_review')
+    assert specagent.effect(ap.EffectAction('tool', 'api_fetch', {'method': 'GET', 'url': '/items'}), cfg) == ap.Effect.allow()
+    assert specagent.effect(ap.EffectAction('tool', 'api_fetch', {'method': 'HEAD', 'url': '/items'}), cfg) == ap.Effect.allow()
+    assert specagent.effect(ap.EffectAction('tool', 'api_fetch', {'method': 'OPTIONS', 'url': '/items'}), cfg) == ap.Effect.allow()
+    assert specagent.effect(ap.EffectAction('tool', 'api_fetch', {'method': 'POST', 'url': '/items'}), cfg) == ap.Effect.block('specagent_pending_strong_review')
+    assert specagent.effect(ap.EffectAction('tool', 'api_fetch', {'url': '/items'}), cfg) == ap.Effect.block('specagent_pending_strong_review')
+    # Level 4: tau2 & MCP markers + conservative unknown default
+    assert specagent.effect(ap.EffectAction('tool', 'get_reservation_details', {'reservation_id': 'R1'}), cfg) == ap.Effect.allow()
+    assert specagent.effect(ap.EffectAction('tool', 'svc__API-list-orders', {}), cfg) == ap.Effect.allow()
+    assert specagent.effect(ap.EffectAction('tool', 'svc__memory_get', {}), cfg) == ap.Effect.allow()
+    assert specagent.effect(ap.EffectAction('tool', 'mark_read', {}), cfg) == ap.Effect.block('specagent_pending_strong_review')
+    assert specagent.effect(ap.EffectAction('tool', 'cancel_reservation', {'reservation_id': 'R1'}), cfg) == ap.Effect.block('specagent_pending_strong_review')
+    assert specagent.effect(ap.EffectAction('tool', 'modify_pending_order_items', {}), cfg) == ap.Effect.block('specagent_pending_strong_review')
+    assert specagent.effect(ap.EffectAction('tool', 'totally_unknown_tool', {}), cfg) == ap.Effect.block('specagent_pending_strong_review')
 
 
 def test_cost_aware_reuses_a_read_recorded_with_an_absolute_workspace_path():

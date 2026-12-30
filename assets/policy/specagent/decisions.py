@@ -15,6 +15,150 @@ from ascout_policy.guards import is_readonly_bash
 
 _DEFAULT_READONLY_TOOLS = frozenset({'read', 'grep', 'glob', 'ls'})
 _DEFAULT_WRITE_TOOLS = frozenset({'edit', 'write'})
+
+# Upstream SpecAgent (src/specagent/protocol/side_effects.py) 4-level classifier tables.
+_MUTATING_EXACT = frozenset({
+    'claim_done',
+    'python_execute',
+    'write_file',
+    'edit_file',
+    'create_file',
+    'create_directory',
+    'move_file',
+    'search_and_replace',
+    'check_in',
+    'execute_tool',
+})
+
+_READONLY_EXACT = frozenset({
+    'list_allowed_directories',
+    'list_directory',
+    'list_events',
+    'get_workbook_metadata',
+    'get_document_text',
+    'read_data_from_excel',
+    'read_file',
+    'read',
+    'web_search',
+    'memory_search',
+    'session_status',
+    'maps__directions',
+    'maps__geocode',
+    'maps__distance_matrix',
+    'directions',
+    'geocode',
+    'reverse_geocode',
+    'distance_matrix',
+    'notion__API-post-search',
+    'post_search',
+    'post_database_query',
+    'check_connection',
+    'check_entry_requirements',
+    'canvas_health_check',
+    'canvas_get_user_profile',
+    'canvas_get_course_grades',
+    'canvas_get_submission',
+    'canvas_get_assignment',
+    'canvas_get_course',
+    'canvas_get_account_reports',
+    'canvas_list_announcements',
+    'canvas_list_assignments',
+    'canvas_list_courses',
+    'canvas_list_quizzes',
+    'canvas_list_assignment_groups',
+    'canvas_list_account_users',
+    'woo_coupons_list',
+    'woo_products_list',
+    'woo_products_reviews_list',
+    'woo_products_categories_list',
+    'manage_context',
+    'sleep',
+    'search',
+    'get_document',
+    'api_search',
+    'search_tools',
+    'base64_encode',
+    'web_fetch',
+    'memory_get',
+    'dir_list',
+    'resources_list',
+    'prompts_list',
+    'listaccounts',
+    'weather__check',
+    'calculator_calculate',
+    'cli-mcp-server_show_security_rules',
+    'clinicaltrialsgov-mcp-server_clinicaltrials_analyze_trends',
+    'context7_resolve-library-id',
+    'filesystem_directory_tree',
+    'git_git_diff',
+    'git_git_diff_staged',
+    'git_git_diff_unstaged',
+    'git_git_log',
+    'git_git_show',
+    'mcp-code-executor_check_installed_packages',
+    'memory_open_nodes',
+    'osm-mcp-server_analyze_commute',
+    'osm-mcp-server_analyze_neighborhood',
+    'osm-mcp-server_explore_area',
+    'osm-mcp-server_geocode_address',
+    'osm-mcp-server_reverse_geocode',
+    'osm-mcp-server_suggest_meeting_point',
+    'whois_whois_as',
+    'whois_whois_domain',
+    'whois_whois_ip',
+    'whois_whois_tld',
+    'wikipedia_extract_key_facts',
+    'wikipedia_summarize_article_for_query',
+    'wikipedia_summarize_article_section',
+})
+
+_SAFE_HTTP_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
+
+_WRITE_MARKERS = (
+    'create_',
+    'write_',
+    'update_',
+    'send_',
+    'add_',
+    'delete_',
+    'remove_',
+    'insert_',
+    'upload_',
+    'rename_',
+    'move_',
+    'format_',
+    'append_',
+    'post_',
+    'schedule_',
+    'share_',
+    'edit_',
+    'replace',
+    'mark_',
+)
+
+_READ_MARKERS = (
+    'list_',
+    'get_',
+    'search_',
+    'read_',
+    'find_',
+    'lookup_',
+    'fetch_',
+    'describe_',
+    'retrieve',
+    'track_',
+    'estimate_',
+    'health',
+    'metadata',
+)
+
+_READ_SUFFIXES = (
+    '_list',
+    '_get',
+    '_search',
+    '_status',
+    '_info',
+)
 _MAX_OBSERVATION_CHARS = 1600
 _MAX_HISTORY_TEXT_CHARS = 600
 _MAX_TASK_PROMPT_CHARS = 4000
@@ -61,27 +205,87 @@ def _hold_final_answer(config: Mapping[str, Any]) -> bool:
     return str(config.get('adapter', 'coding')).lower() != 'tau2'
 
 
-def _is_explicit_write(action: Any, config: Mapping[str, Any]) -> bool:
+def _normalized_suffix(name: str) -> str:
+    """Strip an MCP `server__` prefix and `API-` prefix; unify `-` to `_`."""
+    suffix = name.rsplit('__', 1)[-1]
+    if suffix.startswith('API-'):
+        suffix = suffix[4:]
+    return suffix.replace('-', '_')
+
+
+def _tool_class_override(name: str, suffix: str, config: Mapping[str, Any]) -> bool | None:
+    classes = config.get('tool_classes')
+    if not isinstance(classes, Mapping):
+        return None
+    for key in (name, suffix):
+        if key in classes:
+            val = classes[key]
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                low = val.strip().lower()
+                if low in ('write', 'mutating', 'state_changing', 'block'):
+                    return True
+                if low in ('read', 'readonly', 'read_only', 'allow'):
+                    return False
+    return None
+
+
+def _tool_mutates_state(action: Any, config: Mapping[str, Any]) -> bool:
+    """SpecAgent 4-level read/write classifier (returns True when action must be held)."""
     name = _tool_name(action)
-    return bool(name) and name in _write_tools(config)
+    if not name:
+        return True
+    suffix = _normalized_suffix(name)
+    candidates = (name, suffix)
+
+    # Level 1: Official tool-class map and explicit write_tools
+    override = _tool_class_override(name, suffix, config)
+    if override is not None:
+        return override
+    write_tools = _write_tools(config)
+    if any(c in write_tools for c in candidates):
+        return True
+
+    # Level 2: Explicit readonly_tools and bash via is_readonly_bash
+    if name == 'bash':
+        return not is_readonly_bash(_args(action).get('command'))
+    readonly_tools = _readonly_tools(config)
+    if any(c in readonly_tools for c in candidates):
+        return False
+
+    # Level 3: Upstream exact mutating/readonly tables + api_fetch HTTP method check
+    if any(c in _MUTATING_EXACT for c in candidates):
+        return True
+    if any(c in _READONLY_EXACT for c in candidates):
+        return False
+    if suffix.lower() == 'api_fetch':
+        method = str(_args(action).get('method') or '').strip().upper()
+        return not method or method not in _SAFE_HTTP_METHODS
+
+    # Level 4: Name-marker heuristics (write markers checked before read markers/suffixes)
+    lowered = suffix.lower()
+    if any(marker in lowered for marker in _WRITE_MARKERS):
+        return True
+    prefixes = tuple(str(v) for v in config.get('readonly_prefixes', ()))
+    if any(name.startswith(prefix) or suffix.startswith(prefix) for prefix in prefixes):
+        return False
+    if any(marker in lowered for marker in _READ_MARKERS):
+        return False
+    if lowered.endswith(_READ_SUFFIXES):
+        return False
+    return True
 
 
 def _is_readonly(action: Any, config: Mapping[str, Any]) -> bool:
     name = _tool_name(action)
-    if not name or name in _write_tools(config):
-        return False
-    if name == 'bash':
-        return is_readonly_bash(_args(action).get('command'))
-    prefixes = tuple(str(v) for v in config.get('readonly_prefixes', ()))
-    return name in _readonly_tools(config) or any(name.startswith(prefix) for prefix in prefixes)
+    return bool(name) and not _tool_mutates_state(action, config)
 
 
 def _is_held(action: Any, config: Mapping[str, Any]) -> bool:
     name = _tool_name(action)
-    if name == 'bash':
-        return not is_readonly_bash(_args(action).get('command'))
-    if name in _write_tools(config):
-        return True
+    if name:
+        return _tool_mutates_state(action, config)
     kind = str(action.get('kind', '') if isinstance(action, Mapping) else getattr(action, 'kind', ''))
     return _hold_final_answer(config) and kind in ('final', 'final_answer', 'message', 'text')
 
@@ -280,7 +484,17 @@ def _valid_replacement(value: Any, config: Mapping[str, Any]) -> bool:
         return False
     if len(serialized) > _MAX_REPLACEMENT_ACTION_CHARS:
         return False
-    allowed = name == 'bash' or _is_readonly(value, config) or _is_held(value, config)
+    suffix = _normalized_suffix(name)
+    candidates = (name, suffix)
+    write_tools = _write_tools(config)
+    tool_classes = config.get('tool_classes') if isinstance(config.get('tool_classes'), Mapping) else {}
+    known_mutating = (
+        any(c in write_tools for c in candidates)
+        or any(c in tool_classes for c in candidates)
+        or any(c in _MUTATING_EXACT for c in candidates)
+        or suffix.lower() == 'api_fetch'
+    )
+    allowed = name == 'bash' or _is_readonly(value, config) or known_mutating
     if not allowed:
         return False
     if name == 'bash':
