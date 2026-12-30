@@ -16,7 +16,7 @@ import ascout_policy as ap
 from ascout_policy.guards import (
     bash_commands,
     check_workspace_effect,
-    is_scratch_write,
+    is_workspace_write,
     workspace_shell_boundary,
 )
 from ascout_policy.readonly_salvage import truncate_text
@@ -224,7 +224,7 @@ def _held_final_answer(
 def _published_paths_for(record: ap.ActionWriteRecord | ap.ActionWrites | None, workspace: str) -> tuple[str, ...]:
     if record is None:
         return ()
-    return tuple(sorted({p for p in record.published_paths if not is_scratch_write(p, workspace)}))
+    return tuple(sorted({p for p in record.published_paths if is_workspace_write(p, workspace)}))
 
 
 def _nonempty_str(value: Any) -> bool:
@@ -357,7 +357,9 @@ def _prompt(
         'pending external action or final_answer is correct and verified.\n'
         '2. If accepted_steps == j < K: ALL COW file edits are discarded (never leaked into the workspace); '
         'only verified pre-edit read-only observations in 1..j are salvaged to the main agent.\n'
-        '3. Output ONLY one raw JSON object with exact keys in this order (no markdown fences, no prose):\n'
+        '3. For code edits and final answers, verify that the edited code actually implements the requested behavior '
+        'end-to-end (no no-op stubs or unreachable test assertions) and that tests genuinely exercise the changed behavior.\n'
+        '4. Output ONLY one raw JSON object with exact keys in this order (no markdown fences, no prose):\n'
         '{"reason": <string or null>, "accepted_steps": <int 0..K>, "replacement_action": <{"tool": "...", "arguments": {...}} or null>}\n'
         'If K > 0 and accepted_steps == K, set both "reason" and "replacement_action" to null.\n\n'
     )
@@ -538,6 +540,18 @@ def specagent_match(
     if not separator:
         model = provider
         provider = 'deepseek'
+    has_workspace_edit = bool(published_writes) or any(_tool_name(r) in WRITE_TOOLS for r in tool_results)
+    is_commit_review = has_workspace_edit or held_final is not None
+    max_tokens = int(
+        config.get('verifier_commit_max_tokens', 4096)
+        if is_commit_review
+        else config.get('verifier_max_tokens', 2048)
+    )
+    thinking = (
+        config.get('verifier_commit_thinking', 'high')
+        if is_commit_review
+        else config.get('verifier_thinking', 'low')
+    )
     request: dict[str, Any] = {
         'provider': provider,
         'model': model,
@@ -553,9 +567,8 @@ def specagent_match(
             user_task=user_task,
             workspace=workspace,
         ),
-        'max_tokens': int(config.get('verifier_max_tokens', 2048)),
+        'max_tokens': max_tokens,
     }
-    thinking = config.get('verifier_thinking', 'low')
     if isinstance(thinking, str) and thinking.strip():
         request['thinking'] = thinking.strip()
 

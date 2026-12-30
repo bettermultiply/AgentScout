@@ -211,22 +211,25 @@ def global_dispose(
             dispositions[cand.branch_id] = ap.Discard()
             continue
 
-        # 1. Filter reusable tools for unique target_action_id and writer conflict safety.
+        # 1. Filter reusable tools for unique target_action_id, live reuse eligibility, and writer conflict safety.
         kept_reuses: list[ap.ToolReuse] = []
         reuse_source_ids: set[str] = set()
-        for reuse in (local.reuse_tool_result or ()):
-            if reuse.target_action_id in claimed_targets:
-                continue
-            if any(
-                src.branch_id is None and cand.conflicts_with_writer(src.action_id, writer_branch_id)
-                for src in reuse.sources
-            ):
-                continue
-            kept_reuses.append(reuse)
-            claimed_targets.add(reuse.target_action_id)
-            for src in reuse.sources:
-                if src.branch_id is None:
-                    reuse_source_ids.add(src.action_id)
+        if cand.candidate.tool_reuse_eligible:
+            already_claimed = claimed_targets | set(cand.candidate.claimed_targets)
+            for reuse in (local.reuse_tool_result or ()):
+                if reuse.target_action_id in already_claimed:
+                    continue
+                if any(
+                    src.branch_id is None and cand.conflicts_with_writer(src.action_id, writer_branch_id)
+                    for src in reuse.sources
+                ):
+                    continue
+                kept_reuses.append(reuse)
+                claimed_targets.add(reuse.target_action_id)
+                already_claimed.add(reuse.target_action_id)
+                for src in reuse.sources:
+                    if src.branch_id is None:
+                        reuse_source_ids.add(src.action_id)
 
         # 2. Filter model_output (Salvage only, at most one, mutually exclusive with reuse).
         kept_model_output = None

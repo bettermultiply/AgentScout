@@ -30,7 +30,7 @@ import ascout_policy as ap
 from ascout_policy.guards import (
     bash_commands,
     check_workspace_effect,
-    is_scratch_write,
+    is_workspace_write,
     workspace_shell_boundary,
 )
 from ascout_policy.readonly_salvage import truncate_text
@@ -245,7 +245,7 @@ def _held_final_answer(
 def _published_paths_for(record: ap.ActionWriteRecord | ap.ActionWrites | None, workspace: str) -> tuple[str, ...]:
     if record is None:
         return ()
-    return tuple(sorted({p for p in record.published_paths if not is_scratch_write(p, workspace)}))
+    return tuple(sorted({p for p in record.published_paths if is_workspace_write(p, workspace)}))
 
 
 def _record_action(
@@ -415,8 +415,9 @@ def _verifier_instructions() -> str:
         '2. If accepted_steps == j < K: ALL COW file edits are discarded (never leaked into the workspace); '
         'only verified pre-edit read-only observations in 1..j are salvaged to the main agent.\n'
         '3. Executed reads (pending=false, no writes): reject ONLY when arguments are invalid or ungrounded.\n'
-        '4. Executed edits/writes/tests (pending=false): judge both the edits and the real command/test outputs. '
-        'Reject wrong edits, failing/incomplete fixes, or unverified final answers.\n'
+        '4. Executed edits/writes/tests (pending=false) and final answers: verify that the edited code actually '
+        'implements the requested behavior end-to-end (no no-op stubs or unreachable test assertions) and that '
+        'tests genuinely exercise the changed behavior. Reject wrong edits, incomplete fixes, or unverified final answers.\n'
         '5. Rejection diagnosis (j < K): write a concise, evidence-based reason (<= 300 chars) naming the failing step '
         'and what the main agent must do next.\n'
         '6. Fused replacement (j < K): if a single valid next tool call grounded in retained evidence repairs or '
@@ -661,6 +662,18 @@ def match(
     if not separator:
         model = provider
         provider = 'deepseek'
+    has_workspace_edit = bool(published_writes) or any(_tool_name(r) in WRITE_TOOLS for r in tool_results)
+    is_commit_review = has_workspace_edit or held_final is not None
+    max_tokens = int(
+        config.get('verifier_commit_max_tokens', 4096)
+        if is_commit_review
+        else config.get('verifier_max_tokens', 2048)
+    )
+    thinking = (
+        config.get('verifier_commit_thinking', 'high')
+        if is_commit_review
+        else config.get('verifier_thinking', 'low')
+    )
     request: dict[str, Any] = {
         'provider': provider,
         'model': model,
@@ -676,9 +689,8 @@ def match(
             user_task=user_task,
             workspace=workspace,
         ),
-        'max_tokens': int(config.get('verifier_max_tokens', 2048)),
+        'max_tokens': max_tokens,
     }
-    thinking = config.get('verifier_thinking', 'low')
     if isinstance(thinking, str) and thinking.strip():
         request['thinking'] = thinking.strip()
 

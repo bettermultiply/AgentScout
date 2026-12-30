@@ -158,7 +158,7 @@ class SpecAgentAscoutTests(unittest.TestCase):
         })
         self.assertEqual(self.mod.dispose([dc]).to_dict(), {'b1': {'intent': 'Promote'}})
 
-        # Published eBPF write forces Strong review with modified_files + thinking=low + max_tokens=2048.
+        # Published eBPF write forces Strong review with modified_files + adaptive commit thinking='high', max_tokens=4096.
         capabilities.model_complete.return_value = {
             'text': '{"reason": null, "accepted_steps": 8, "replacement_action": null}',
         }
@@ -171,13 +171,13 @@ class SpecAgentAscoutTests(unittest.TestCase):
         self.assertTrue(verdict_edit.details['strong_review'])
         self.assertEqual(verdict_edit.details['modified_files'], ['src/mod.py'])
         req = capabilities.model_complete.call_args.args[0]
-        self.assertEqual(req['thinking'], 'low')
-        self.assertEqual(req['max_tokens'], 2048)
+        self.assertEqual(req['thinking'], 'high')
+        self.assertEqual(req['max_tokens'], 4096)
         payload = _extract_prompt_payload(req['prompt'])
         self.assertEqual(payload['modified_files'], ['src/mod.py'])
         self.assertEqual(payload['proposed_trajectory'][3]['modified_files'], ['src/mod.py'])
 
-        # Truncated action_writes fails closed and calls Strong Verifier.
+        # Truncated action_writes fails closed and calls Strong Verifier (non-edit chunk uses low / 2048).
         capabilities.reset_mock()
         capabilities.model_complete.return_value = {
             'text': '{"reason": "truncated writes", "accepted_steps": 0, "replacement_action": null}',
@@ -186,6 +186,75 @@ class SpecAgentAscoutTests(unittest.TestCase):
         self.assertIs(verdict_trunc.verdict, ap.MatchVerdict.INCOMPATIBLE)
         self.assertTrue(verdict_trunc.details['writes_truncated'])
         capabilities.model_complete.assert_called_once()
+        trunc_req = capabilities.model_complete.call_args.args[0]
+        self.assertEqual(trunc_req['thinking'], 'low')
+        self.assertEqual(trunc_req['max_tokens'], 2048)
+
+    def test_workspace_only_modified_files_filter_and_adaptive_thinking(self) -> None:
+        ws = '/var/tmp/ascout-live/work/output/workspace'
+        capabilities = Mock()
+        eight_steps = [_tool_record(f'a{i}', 'bash', {'command': f'git show HEAD~{i}'}) for i in range(8)]
+        cand = ap.CandidateFacts._from_raw({'branch': {'status': 'blocked', 'blocked_reason': 'extent_reached'}})
+        fresh = _freshness({f'a{i}': 'fresh' for i in range(8)})
+
+        # Non-workspace /tmp and ~/.astropy published writes are ignored -> readonly_commit succeeds with 0 Strong calls!
+        non_ws_writes = _writes(
+            by_action=[{
+                'action_id': 'a1',
+                'mounts': {'other': {'paths': [
+                    '/tmp/pytest-of-nobody/pytest-0/foo',
+                    '/var/tmp/ascout-live/work/output/tmp/pytest-of-nobody/pytest-0',
+                    '/var/tmp/ascout-live/work/home/.astropy/config',
+                    f'{ws}/.pytest_cache/v/cache/nodeids',
+                ], 'publish': True}},
+            }],
+            published=[
+                '/tmp/pytest-of-nobody/pytest-0/foo',
+                '/var/tmp/ascout-live/work/output/tmp/pytest-of-nobody/pytest-0',
+                '/var/tmp/ascout-live/work/home/.astropy/config',
+                f'{ws}/.pytest_cache/v/cache/nodeids',
+            ],
+        )
+        verdict = self.mod.match(cand, eight_steps, non_ws_writes, fresh, {'max_steps': 8}, capabilities, workspace=ws)
+        self.assertIs(verdict.verdict, ap.MatchVerdict.COMPATIBLE)
+        self.assertTrue(verdict.details['readonly_commit'])
+        self.assertEqual(verdict.details['modified_files'], [])
+        capabilities.model_complete.assert_not_called()
+
+        # Non-edit mid-trajectory review (e.g. held external bash tool) -> thinking='low', max_tokens=2048.
+        capabilities.model_complete.return_value = {
+            'text': '{"reason": "block curl", "accepted_steps": 1, "replacement_action": null}',
+        }
+        held_cand = ap.CandidateFacts._from_raw({
+            'blocked_action': {
+                'action_id': 'curl-1', 'action_kind': 'tool_execution',
+                'tool_name': 'bash', 'name': 'bash',
+                'arguments': {'command': 'curl https://example.com'},
+                'reason': 'effect_gate',
+            },
+        })
+        self.mod.match(held_cand, eight_steps[:1], non_ws_writes, fresh, {'max_steps': 8}, capabilities, workspace=ws)
+        mid_req = capabilities.model_complete.call_args.args[0]
+        self.assertEqual(mid_req['thinking'], 'low')
+        self.assertEqual(mid_req['max_tokens'], 2048)
+
+        # Held final answer review (even with 0 edits) -> thinking='high', max_tokens=4096.
+        capabilities.reset_mock()
+        capabilities.model_complete.return_value = {
+            'text': '{"reason": null, "accepted_steps": 2, "replacement_action": null}',
+        }
+        final_results = [
+            _tool_record('r1', 'read', {'path': 'src/a.py'}, output_text='ok'),
+            ap.ToolRecord._from_raw({
+                'action_id': 'm1', 'kind': 'model_inference', 'status': 'succeeded',
+                'output_text': 'Done', 'result': {'content': 'Done', 'tool_calls': []},
+            }),
+        ]
+        fin_cand = ap.CandidateFacts._from_raw({'branch': {'status': 'finished'}})
+        self.mod.match(fin_cand, final_results, _writes(), _freshness({'r1': 'fresh'}), {'hold_final_answer': True}, capabilities, workspace=ws)
+        fin_req = capabilities.model_complete.call_args.args[0]
+        self.assertEqual(fin_req['thinking'], 'high')
+        self.assertEqual(fin_req['max_tokens'], 4096)
 
     def test_nonbinary_salvage_keeps_pre_edit_reads_and_drops_bad_cow_edits(self) -> None:
         capabilities = Mock()
@@ -297,13 +366,42 @@ class TomasuLLMAscoutTests(unittest.TestCase):
         dc = ap.DisposeCandidate._from_raw({
             'branch_id': 'b-edit',
             'match': verdict.to_dict(),
-            'candidate': {'full_acceptance_eligible': True, 'branch': {'policy_state': {}}},
+            'candidate': {'full_acceptance_eligible': True, 'tool_reuse_eligible': True, 'branch': {'policy_state': {}}},
             'candidate_results': [src],
         })
         disposed = self.mod.dispose_runahead([dc], workspace=ws).to_dict()['b-edit']
         self.assertEqual(disposed['intent'], 'Salvage')
         self.assertEqual(disposed['reuse_tool_result'][0]['target_action_id'], 'edit-tgt')
         self.assertEqual(disposed['results'][0]['files'], ['src/a.py'])
+
+        # If target_action_id is already in candidate.claimed_targets (cross-cohort race),
+        # dispose_runahead MUST skip ToolReuse AND drop COW files (Discard, zero duplicate file transfer)!
+        dc_claimed = ap.DisposeCandidate._from_raw({
+            'branch_id': 'b-edit-dup',
+            'match': verdict.to_dict(),
+            'candidate': {
+                'full_acceptance_eligible': True,
+                'tool_reuse_eligible': True,
+                'claimed_targets': ['edit-tgt'],
+                'branch': {'policy_state': {}},
+            },
+            'candidate_results': [src],
+        })
+        self.assertEqual(self.mod.dispose_runahead([dc_claimed], workspace=ws).to_dict()['b-edit-dup'], {'intent': 'Discard'})
+
+        # If Authority's tool_reuse boundary already closed (tool_reuse_eligible=False),
+        # dispose_runahead MUST Discard (never emit 'invalid tool reuse at the current Authority boundary')!
+        dc_closed = ap.DisposeCandidate._from_raw({
+            'branch_id': 'b-edit-closed',
+            'match': verdict.to_dict(),
+            'candidate': {
+                'full_acceptance_eligible': True,
+                'tool_reuse_eligible': False,
+                'branch': {'policy_state': {}},
+            },
+            'candidate_results': [src],
+        })
+        self.assertEqual(self.mod.dispose_runahead([dc_closed], workspace=ws).to_dict()['b-edit-closed'], {'intent': 'Discard'})
 
     def test_lossless_timeout_pipe_and_verification_coverage_reuse(self) -> None:
         ws = '/work/repo'
@@ -505,7 +603,7 @@ class TomasuLLMAscoutTests(unittest.TestCase):
         dc_adopt = ap.DisposeCandidate._from_raw({
             'branch_id': 'b-parent',
             'match': reuse_match.to_dict(),
-            'candidate': {'branch': {'policy_state': {self.mod.NESTED_CHILD_OWNER: 'b-parent'}}},
+            'candidate': {'tool_reuse_eligible': True, 'branch': {'policy_state': {self.mod.NESTED_CHILD_OWNER: 'b-parent'}}},
         })
         self.assertEqual(self.mod.dispose_runahead([dc_adopt], workspace=ws).to_dict()['b-parent']['intent'], 'Yield')
 
@@ -638,6 +736,7 @@ class ComposedAscoutTests(unittest.TestCase):
             'branch_id': 'b-r1',
             'rule_name': 'tomasullm_runahead',
             'is_finished': True,
+            'candidate': {'tool_reuse_eligible': True},
             'match': {'verdict': 'incompatible', 'reusable_tools': [{'sources': [{'action_id': 's1'}], 'target_action_id': 't1'}]},
             'local_disposition': {'intent': 'Salvage', 'reuse_tool_result': [{'sources': [{'action_id': 's1'}], 'target_action_id': 't1'}]},
         })
@@ -645,6 +744,7 @@ class ComposedAscoutTests(unittest.TestCase):
             'branch_id': 'b-r2',
             'rule_name': 'tomasullm_runahead',
             'is_finished': True,
+            'candidate': {'tool_reuse_eligible': True},
             'match': {'verdict': 'incompatible', 'reusable_tools': [{'sources': [{'action_id': 's2'}], 'target_action_id': 't1'}]},
             'local_disposition': {'intent': 'Salvage', 'reuse_tool_result': [{'sources': [{'action_id': 's2'}], 'target_action_id': 't1'}]},
         })

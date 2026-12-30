@@ -650,7 +650,7 @@ def runahead_match(
     calls = authority.tool_calls
     if not calls:
         return ap.Match.incompatible(details)
-    claimed = set(authority.claimed_targets)
+    claimed = set(authority.claimed_targets) | set(candidate.claimed_targets)
     effective_writes = _effective_authority_writes(authority_suffix, unchanged_overlaps, workspace)
 
     tools = [entry for entry in candidate_results if entry.kind == 'tool_execution']
@@ -783,7 +783,7 @@ def runahead_match(
 
     if own_source is not None and own_clean_readonly and not is_nested:
         matched_claimed = any(
-            call.get('id') in authority.claimed_targets
+            call.get('id') in claimed
             and _match_single_source_exact_or_pipe(
                 own_source,
                 None,
@@ -821,22 +821,25 @@ def runahead_dispose(
         is_nested = bool(details.get('is_nested'))
         saw_nested = saw_nested or is_nested
         conflicted_ids = {aid for aid, writers in entry.action_writer_conflicts.items() if writers}
+        already_claimed = claimed_targets | set(entry.candidate.claimed_targets)
         salvage_by_id = {result.id: result for result in entry.match.salvageable_results}
         reuses: list[ap.ToolReuse] = []
         delivered: list[ap.DeliveredResult] = []
-        for reuse in entry.match.reusable_tools:
-            target = reuse.target_action_id
-            if target in claimed_targets:
-                continue
-            if any(source.branch_id is None and source.action_id in conflicted_ids for source in reuse.sources):
-                continue
-            claimed_targets.add(target)
-            reuses.append(reuse)
-            for source in reuse.sources:
-                if source.branch_id is None:
-                    result = salvage_by_id.get(source.action_id)
-                    if result is not None:
-                        delivered.append(result)
+        if entry.candidate.tool_reuse_eligible:
+            for reuse in entry.match.reusable_tools:
+                target = reuse.target_action_id
+                if target in already_claimed:
+                    continue
+                if any(source.branch_id is None and source.action_id in conflicted_ids for source in reuse.sources):
+                    continue
+                claimed_targets.add(target)
+                already_claimed.add(target)
+                reuses.append(reuse)
+                for source in reuse.sources:
+                    if source.branch_id is None:
+                        result = salvage_by_id.get(source.action_id)
+                        if result is not None:
+                            delivered.append(result)
 
         if reuses:
             has_nested_child = (
