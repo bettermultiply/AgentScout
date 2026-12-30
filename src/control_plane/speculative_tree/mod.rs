@@ -9,6 +9,8 @@ mod cleanup_tests;
 mod commands;
 pub(crate) mod conflict;
 mod messages;
+#[cfg(test)]
+pub(crate) use messages::delivery_tests::lazy_tool_reuse_tree;
 mod metrics;
 mod task;
 pub(crate) use task::summarize_task_end_field;

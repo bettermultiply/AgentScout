@@ -1,8 +1,29 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { packReuseSources, reuseSourceIds } from './tool-reuse.ts';
+import { ActionHold, BranchGate } from '../core/waits.ts';
+import { packReuseSources, reuseSourceIds, reuseTarget } from './tool-reuse.ts';
 
 const target = {target_action_id:'target', model_action_id:'model'};
+
+test('lazy tool reuse matches a held action ID and its tool name without the model gate', async () => {
+    const actions = new ActionHold();
+    const gate = new BranchGate();
+    const waiting = actions.wait('parent', 'target', 'tool_execution', undefined);
+    try {
+        const pending = actions.find('parent', 'tool_execution');
+        assert.equal(pending, 'target');
+        const mapping = {...target, sources:[{action_id:'source'}], output_position:'pipe' as const};
+        const arbitrating = gate.has('parent', 'result_arbitration', mapping.model_action_id);
+        assert.equal(arbitrating, false);
+        assert.equal(reuseTarget(mapping, undefined, pending, 'bash', arbitrating).name, 'bash');
+        assert.throws(() => reuseTarget({...mapping, target_action_id:'other'}, undefined, pending, 'bash', arbitrating), /pairing unavailable/);
+        assert.throws(() => reuseTarget(mapping, undefined, pending, undefined, arbitrating), /pairing unavailable/);
+        assert.throws(() => reuseTarget(mapping, undefined, pending, 'read', arbitrating), /pairing unavailable/);
+    } finally {
+        actions.release('parent', 'target');
+        await waiting;
+    }
+});
 
 test('source identities are explicit and branch scoped', () => {
     assert.deepEqual(reuseSourceIds('local', {...target, sources:[{action_id:'a'}]}), [{branch_id:'local', action_id:'a'}]);

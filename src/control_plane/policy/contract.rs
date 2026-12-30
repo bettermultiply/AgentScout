@@ -617,6 +617,40 @@ fn validate_partial_against_ceiling(
     Ok(())
 }
 
+#[cfg(test)]
+mod dispose_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn delivered_text_flags_are_allowed_but_global_dispose_cannot_enable_them() {
+        let delivered = json!({"id":"result", "files":[], "notification":"review",
+            "include_assistant_text":true, "include_thinking":true});
+        let mut data = json!({"candidates":[{"branch_id":"candidate", "is_finished":false,
+            "yielded":true, "match":{"verdict":"compatible", "salvageable_results":[delivered]}}]});
+        let global = json!({"candidate":{"intent":"Yield", "results":[delivered]}});
+        validate_decision_result(Decision::Dispose, &data, &global).unwrap();
+
+        for flag in ["include_assistant_text", "include_thinking"] {
+            let mut local = global["candidate"].clone();
+            local["results"][0][flag] = json!(false);
+            data["candidates"][0]["local_disposition"] = local.clone();
+            validate_decision_result(Decision::Dispose, &data, &json!({"candidate":local})).unwrap();
+            assert!(validate_decision_result(Decision::Dispose, &data, &global).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn discard_notification_must_not_be_blank() {
+        let data = json!({"candidates":[{"branch_id":"candidate", "is_finished":true,
+            "yielded":false, "match":{"verdict":"incompatible"}}]});
+        let validate = |notification| validate_decision_result(Decision::Dispose, &data,
+            &json!({"candidate":{"intent":"Discard", "notification":notification}}));
+        validate("reason").unwrap();
+        assert!(validate("   ").is_err());
+    }
+}
+
 fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
     let candidates = data["candidates"].as_array().ok_or(())?;
     let dispositions: BTreeMap<String, DispositionOutput> =

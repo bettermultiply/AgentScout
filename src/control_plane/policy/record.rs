@@ -133,6 +133,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deleting_missing_record_does_not_create_a_run_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(access(Some(dir.path()), Some("run"), "record_delete", &json!({"key":"missing"})).unwrap(), false);
+        assert!(!dir.path().join("runs/run.json").exists());
+    }
+
+    #[test]
+    fn listing_rejects_latest_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = access(Some(dir.path()), Some("run"), "record_list", &json!({"scope":"latest"})).unwrap_err();
+        assert!(error.to_string().contains("invalid record scope"));
+    }
+
+    #[test]
     fn records_isolate_runs_and_prioritize_the_current_run() {
         let dir = tempfile::tempdir().unwrap();
         let first = safe_run_id("../first");

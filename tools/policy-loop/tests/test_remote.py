@@ -143,6 +143,8 @@ class RemoteRunnerTest(unittest.TestCase):
             folder = Path(temp)
             credentials = folder/'credentials'
             credentials.mkdir()
+            for adapter in ('pi', 'core'):
+                (folder/'instrumentation'/adapter).mkdir(parents=True)
             supplied = {'auth.json': '{}', 'models.json': '{"providers":{}}'}
             remote.corpus.dump(folder/'live.json', dict(instance='a__b-1', smoke=False, policy='serial-baseline',
                                model='fake', spec_model='fake', timeout=60, remote='193'))
@@ -434,7 +436,7 @@ class RemoteRunnerTest(unittest.TestCase):
                     remote.run_live(Mock(), args)
                 build.assert_not_called()
 
-    def test_live_mounts_named_policy_state_after_creating_namespace(self):
+    def test_live_copies_named_policy_state_after_creating_namespace(self):
         from loop import parser
 
         with tempfile.TemporaryDirectory() as temp:
@@ -443,23 +445,28 @@ class RemoteRunnerTest(unittest.TestCase):
             host = Mock(alias='193')
             state = remote.BASE/'corpus/policy_state/memory.astropy'
 
-            def check_mount(label, cpus, memory, idle, **kwargs):
+            def check_start(label, cpus, memory, idle, **kwargs):
                 self.assertIn('umask 077', host.run.call_args.args[0])
                 self.assertIn(f'mkdir -p {state}', host.run.call_args.args[0])
-                self.assertEqual(kwargs['mounts'], (f'{state}:/data/policy_state',))
-                return None
+                self.assertEqual(kwargs['mounts'], ())
 
             def check_metadata(_host, _label, staging, _target, **kwargs):
                 self.assertEqual(remote.corpus.load(staging/'live.json')['policy_state'], args.policy_state)
-                raise OSError('stop after staging')
 
-            host.up.side_effect = check_mount
+            host.up.side_effect = check_start
+            host.host_exec.return_value = 'guest-receiver'
+            host.exec.side_effect = OSError('stop after state transfer')
             with (patch.object(remote, 'build', return_value={'path': '/tmp/bin'}),
                   patch.object(remote, 'upload', side_effect=check_metadata) as upload):
                 _, info = remote.run_live(host, args)
             host.up.assert_called_once()
             upload.assert_called_once()
-            self.assertEqual(info['runs'][0]['error'], 'stop after staging')
+            label = host.up.call_args.args[0]
+            target = '/var/tmp/ascout-live/policy_state_in'
+            self.assertEqual(host.host_exec.call_args_list[0].args,
+                             (label, ['tar', '--no-same-owner', '-C', target, '-xf', '-']))
+            host.run.assert_any_call(f'mkdir -p {target} && tar -C {state} -cf - . | guest-receiver')
+            self.assertEqual(info['runs'][0]['error'], 'stop after state transfer')
 
     def test_collect_live_returns_audit_ledgers_and_keeps_full_recording_on_host(self):
         with tempfile.TemporaryDirectory() as temp:

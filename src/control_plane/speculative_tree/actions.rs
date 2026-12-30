@@ -1914,7 +1914,7 @@ impl SpeculativeTree {
         if cross_boundary {
             if let Some(pending) = &mut self.pending_tool_reuse {
                 pending.evaluated_candidates.insert(candidate.clone());
-            } else if let Some(parent) = self.chance_parent(branch)
+            } else if let Some(parent) = self.chance_parent(self.branch(&candidate)?)
                 && let Some(chance_id) = self.lazy_tool_reuse_chance(parent).map(|chance| chance.chance_id.clone())
                 && let Some(chance) = self.chances.get_mut(&chance_id)
             {

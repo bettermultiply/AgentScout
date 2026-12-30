@@ -361,14 +361,17 @@ policy_model_grant:
         ] {
             let mut count = 0;
             let mut embed = |request: &Value, deadline| {
+                assert_eq!(request["provider"], "mock");
                 assert_eq!(request["model"], "embed");
+                assert_eq!(request["input"], "é".repeat(chars));
+                assert!(request.get("prompt").is_none());
                 assert!(deadline > Instant::now());
                 count += 1;
                 Ok(json!({"embedding":[1, 2]}))
             };
             let result = engine.evaluate(&policy, Decision::OnTaskEnd, None, &json!({
                 "task": {}, "authority_actions": [], "meta": {},
-                "speculations": [{"provider":"mock", "model":model, "prompt":"é".repeat(chars), "calls":calls}],
+                "speculations": [{"provider":"mock", "model":model, "input":"é".repeat(chars), "calls":calls}],
             }), Some(ModelCapability {
                 models: &grant.models, embed_models: &grant.embed_models, requests: grant.max_requests,
                 max_prompt_bytes: grant.max_prompt_bytes, timeout: None, cancelled: None,
@@ -420,7 +423,11 @@ policy_model_grant:
                 }), Some(ModelCapability {
                     models: &grant.models, embed_models: &grant.embed_models, embed: None, requests: grant.max_requests,
                     max_prompt_bytes: grant.max_prompt_bytes, timeout: None, cancelled: None,
-                    complete: &mut |_, _| { called = true; Ok(json!({"text": "ok"})) },
+                    complete: &mut |request, _| {
+                        assert_eq!(request["prompt"], "é".repeat(chars));
+                        called = true;
+                        Ok(json!({"text": "ok"}))
+                    },
                 }));
                 assert_eq!(called, allowed, "{result:?}");
                 if allowed {

@@ -24,7 +24,7 @@ import {environmentTools} from './tools.ts';
 import {withWorkspaceFingerprint, workspaceFingerprintCommand, workspaceFingerprintOutput} from './workspace-fingerprint.ts';
 import { Interaction } from './interaction.ts';
 import { RetainedToolResults } from './retained-tool-results.ts';
-import { packReuseSources, reuseSourceIds, type ToolReuse } from './tool-reuse.ts';
+import { packReuseSources, reuseSourceIds, reuseTarget, type ToolReuse } from './tool-reuse.ts';
 
 const root = process.env.ASCOUT_PI_ROOT;
 if (!root) throw Error('ASCOUT_PI_ROOT is required');
@@ -349,6 +349,7 @@ async function stopSession(branch) {
         await report({message:'adapter_capability_gap',branch_id:branch,capability:'notification',status:'failed',reason:String(error)})
             .catch(() => {});
     }
+    pendingToolNames.delete(branch);
     session?.dispose();sessions.delete(branch);modelActions.delete(branch);
     transcriptScans.delete(branch);
     transcriptQueues.delete(branch);
@@ -434,7 +435,7 @@ let authority = tree.authority;
 const host = createHost({socketPath, agentId, taskId, serviceName: 'ascout-pi'});
 const {ascProxy, access, report, finishActions, toolContext} = host;
 const {gate, actions} = access;
-const pendingToolNames = new Map();
+const pendingToolNames = new Map<string, Map<string, string>>();
 const key = (branch, operation) => JSON.stringify([branch,operation]);
 const text = value => typeof value==='string'?value:JSON.stringify(value);
 
@@ -840,10 +841,12 @@ function ensureToolWrapped(tool) {
 
 function install(session,branch) {
     const before=session.agent.beforeToolCall, after=session.agent.afterToolCall;
+    const toolNames = new Map<string, string>();
+    pendingToolNames.set(branch, toolNames);
     session.agent.beforeToolCall=async(context,signal)=>{
         if(cancelled.has(branch))throw Error('Tool cancelled');
         const hookKey=key(branch,context.toolCall.id);
-        pendingToolNames.set(hookKey, context.toolCall.name);
+        toolNames.set(context.toolCall.id, context.toolCall.name);
         try {
         await gate.waitUntilClear(branch, signal, 'tool', ['rebalanced', 'extent_reached', 'effect_gate']);
         await ascProxy.ensureEnvironment(branch, signal);
@@ -902,6 +905,8 @@ function install(session,branch) {
             simulatedTools.delete(hookKey);
             pendingForkTriggers.delete(hookKey);
             throw error;
+        } finally {
+            toolNames.delete(context.toolCall.id);
         }
     };
     session.agent.afterToolCall=async(context,signal)=>{
@@ -1084,16 +1089,11 @@ function reusedToolResult(branch: string, action: string): ToolResultMessage | u
 function prepareReusedToolResult(branch: string, parent: string, mapping: ToolReuse, commandId: string) {
     const {target_action_id, model_action_id} = mapping;
     const pendingTool = actions.find(parent, 'tool_execution');
-    const pendingToolName = pendingTool === undefined ? undefined : pendingToolNames.get(key(parent, pendingTool));
-    const target = checkpoints.get(key(parent, model_action_id))?.assistant?.content.find(
-        part => part.type === 'toolCall' && part.id === target_action_id)
-        ?? (pendingTool === target_action_id
-            ? {type:'toolCall' as const, id:target_action_id, name:pendingToolName}
-            : undefined);
-    if ((!gate.has(parent, 'result_arbitration', model_action_id) && pendingTool !== target_action_id) || !target
-        || (mapping.output_position === 'pipe' && (target.type !== 'toolCall' || target.name !== 'bash'))) {
-        throw Error('Accepted tool result pairing unavailable');
-    }
+    const pendingToolName = pendingTool === undefined ? undefined : pendingToolNames.get(parent)?.get(pendingTool);
+    const checkpointTarget = checkpoints.get(key(parent, model_action_id))?.assistant?.content.find(
+        part => part.type === 'toolCall' && part.id === target_action_id);
+    const target = reuseTarget(mapping, checkpointTarget, pendingTool, pendingToolName,
+        gate.has(parent, 'result_arbitration', model_action_id));
     const ids = reuseSourceIds(branch, mapping);
     const sources = ids.map(id => {
         const result = reusedToolResult(id.branch_id, id.action_id);

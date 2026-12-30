@@ -3013,6 +3013,57 @@ mod policy_span_tests {
     }
 
     #[test]
+    fn prepare_match_exposes_lazy_tool_calls_to_yielded_candidates() {
+        use crate::control_plane::speculative_tree::lazy_tool_reuse_tree;
+
+        let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/policy/coding/policy.yaml")).unwrap();
+        let (tree, branch_id) = lazy_tool_reuse_tree();
+        assert!(tree.pending_tool_reuse.is_none());
+        let mut work = SpeculationCoordinator::prepare_match(&policy, &tree, &branch_id,
+            tree.branch_proposal(&branch_id).unwrap(), "model", &Value::Null, &Value::Null, 3).unwrap();
+        work.probe(|_| None, &[], |context| {
+            assert_eq!(context["authority"]["tool_calls"], json!([{"id":"target", "name":"bash", "arguments":{}}]));
+        });
+    }
+
+    #[test]
+    fn physical_pruning_preserves_discard_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("decisions.py"), r#"
+def dispose(candidates):
+    return {candidates[0].branch_id: {'intent': 'Discard', 'notification': 'reason'}}
+"#).unwrap();
+        let path = dir.path().join("policy.yaml");
+        std::fs::write(&path, r#"version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 0}
+rebalance: false
+rules: []
+dispose: dispose
+"#).unwrap();
+        let engine = PolicyEngine::new("/usr/bin/python3".into(), Duration::from_secs(20)).unwrap();
+        let policy = engine.compile(&path).unwrap();
+        let outcome = SpeculationCoordinator::offline().perform_cohort_dispose(&policy, &engine, CohortDisposeInput {
+            parent_branch_id: "root".into(),
+            candidates_json: vec![json!({"branch_id":"candidate", "chance_id":"chance", "is_finished":true, "yielded":false,
+                "match":{"verdict":"incompatible"}, "candidate":{}})],
+            candidates: vec![CohortCandidateMeta {
+                branch_id: "candidate".into(), chance_id: "chance".into(), rule_name: None,
+                verdict: "incompatible".into(), match_policy_error: None, yielded: false, promote_replace: false,
+                yielded_action_ids: Default::default(), full_acceptance_eligible: false,
+                action_writer_conflicts: Default::default(), results: Default::default(), tool_reuse: None,
+                model_output_eligible: false,
+            }],
+            rule_groups: vec![(None, vec![0], Default::default())], global_ctx: None,
+            overlap_checks: vec![], freshness_checks: Default::default(),
+        }).unwrap();
+        assert!(matches!(&outcome[0].outcome.intent,
+            DispositionIntent::Discard { notification: Some(reason) } if reason == "reason"));
+    }
+
+    #[test]
     fn prepare_predict_populates_chance_protocol_fields() {
         let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets/policy/coding/policy.yaml")).unwrap();

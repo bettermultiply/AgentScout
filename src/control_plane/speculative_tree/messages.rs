@@ -1179,14 +1179,13 @@ impl SpeculativeTree {
                         }
                     }
                 }
+                let lazy_chance_id = self.lazy_tool_reuse_chance(&old)
+                    .filter(|chance| reuse.iter().any(|mapping| chance.tool_calls.iter().any(|call| call["id"] == mapping.target_action_id)))
+                    .map(|chance| chance.chance_id.clone());
                 if let Some(delivered) = yielded {
                     let mut actions = ControlActions::default();
-                    if !reuse.is_empty()
-                        && let Some(chance_id) = self.lazy_tool_reuse_chance(&old).filter(|chance| reuse.iter().any(|mapping| chance.tool_calls.iter().any(|call| call["id"] == mapping.target_action_id))).map(|chance| chance.chance_id.clone())
-                    {
-                        let mut authority_actions = ControlActions::default();
-                        self.authorize_authority(&chance_id, &mut authority_actions)?;
-                        actions.commands.extend(authority_actions.commands);
+                    if let Some(chance_id) = lazy_chance_id.as_deref() {
+                        self.authorize_authority(chance_id, &mut actions)?;
                     }
                     self.change_status(branch_id, previous_status, "Candidate continues after Yield")?;
                     let chance_id = self.branch(branch_id)?.chance_id.clone().unwrap();
@@ -1200,7 +1199,6 @@ impl SpeculativeTree {
                     return Ok(actions.commands);
                 }
                 if part {
-                    let lazy_chance_id = self.lazy_tool_reuse_chance(&old).map(|chance| chance.chance_id.clone());
                     let mut commands = Vec::new();
                     if let Some(model_output) = model_output
                         && let Some(chance_id) = self.branch(branch_id)?.chance_id.clone()
@@ -1232,12 +1230,10 @@ impl SpeculativeTree {
                         }
                     }
                     self.queue_disposition_settlement(branch_id, accepted, "Salvage")?;
-                    if !reuse.is_empty() {
-                        if let Some(chance_id) = lazy_chance_id.as_deref() {
-                            let mut authority_actions = ControlActions::default();
-                            self.authorize_authority(chance_id, &mut authority_actions)?;
-                            commands.extend(authority_actions.commands);
-                        }
+                    if let Some(chance_id) = lazy_chance_id.as_deref() {
+                        let mut authority_actions = ControlActions::default();
+                        self.authorize_authority(chance_id, &mut authority_actions)?;
+                        commands.extend(authority_actions.commands);
                     }
                     if !self.is_stopping() {
                         commands.push(self.make_cancel_acceptance(&old)?);
@@ -1592,7 +1588,7 @@ impl SpeculativeTree {
 }
 
 #[cfg(test)]
-mod delivery_tests {
+pub(super) mod delivery_tests {
     use super::*;
     use serde_json::json;
 
@@ -1634,6 +1630,24 @@ mod delivery_tests {
         }).unwrap();
         let usage = tree.branches["authority"].action_facts["model"].usage.as_ref().unwrap();
         assert_eq!(usage.output_tokens, 3);
+    }
+
+    #[test]
+    fn authority_stream_progress_wakes_rebalance_with_only_paused_candidates() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        let candidate = candidate(&mut tree, "prior");
+        tree.branch_mut(&candidate).unwrap().status = BranchStatus::Blocked(BlockedReason::Rebalanced);
+        assert!(!tree.branches.values().any(BranchRecord::is_rebalanceable_active));
+        let run = tree.execution_id().to_owned();
+        tree.handle_action_started(&run, "authority", "model".into(), ActionKind::ModelInference,
+            "model".into(), None, json!({}), 1).unwrap();
+        tree.rebalance_epoch = Some(tree.epoch);
+        tree.handle_action_progress(&run, "authority", "model", ActionKind::ModelInference,
+            InFlightProgress { text: Some("partial answer".into()), ..Default::default() }).unwrap();
+        assert_eq!(tree.rebalance_epoch, None);
+        let actions = tree.progress(&crate::protocol::contract::RuntimeCapabilities::default()).unwrap();
+        assert!(actions.operations.iter().any(|(_, op)| matches!(op, ControlOperation::Rebalance)));
     }
 
     #[test]
@@ -2179,7 +2193,7 @@ mod delivery_tests {
         }
     }
 
-    fn lazy_tool_reuse_tree() -> (SpeculativeTree, String) {
+    pub(crate) fn lazy_tool_reuse_tree() -> (SpeculativeTree, String) {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.create_authority("authority", "").unwrap();
         tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
@@ -2226,15 +2240,48 @@ mod delivery_tests {
     }
 
     #[test]
+    fn empty_yield_does_not_dispose_again_at_the_same_lazy_boundary() {
+        let (mut tree, winner) = lazy_tool_reuse_tree();
+        let caps = crate::protocol::contract::RuntimeCapabilities::default();
+        let match_id = tree.progress(&caps).unwrap().operations.into_iter().find_map(|(id, op)|
+            matches!(op, ControlOperation::Match(branch) if branch == winner).then_some(id)).unwrap();
+        let matched = serde_json::from_value(json!({"verdict":"incompatible"})).unwrap();
+        tree.complete_work(match_id, Ok(ControlResult::Match(matched))).unwrap();
+        let dispose_id = tree.progress(&caps).unwrap().operations.into_iter().find_map(|(id, op)|
+            matches!(op, ControlOperation::Dispose(parent, branches) if parent == "authority" && branches == [winner.clone()]).then_some(id)).unwrap();
+        let outcome = BranchDispositionOutcome { branch_id: winner.clone(), outcome: ValidationOutcome {
+            compatible: false, verdict: "incompatible".into(), validated_at_ms: None, validation_duration_ms: None,
+            intent: DispositionIntent::Yield(PartialDisposition::default(), YieldOptions::default()),
+            audit: None, policy_error: None,
+        }};
+        tree.complete_work(dispose_id, Ok(ControlResult::Dispositions(vec![outcome]))).unwrap();
+        assert!(tree.lazy_tool_reuse_chance("authority").unwrap().lazy_evaluated_candidates.contains(&winner));
+        assert!(!tree.cross_boundary_tool_reuse_due(tree.branch(&winner).unwrap()));
+        assert!(!tree.progress(&caps).unwrap().operations.iter().any(|(_, op)|
+            matches!(op, ControlOperation::Match(branch) if branch == &winner)
+            || matches!(op, ControlOperation::Dispose(_, branches) if branches.contains(&winner))));
+    }
+
+    #[test]
     fn lazy_tool_boundary_releases_pending_tool_after_salvage_reuse() {
+        assert_lazy_tool_reuse_releases_pending_tool(false);
+    }
+
+    #[test]
+    fn lazy_tool_boundary_releases_pending_tool_after_yield_reuse() {
+        assert_lazy_tool_reuse_releases_pending_tool(true);
+    }
+
+    fn assert_lazy_tool_reuse_releases_pending_tool(yielded: bool) {
         let (mut tree, winner) = lazy_tool_reuse_tree();
         let reuse: ToolReuse = serde_json::from_value(json!({
             "sources":[{"action_id":"source"}], "target_action_id":"target",
             "model_action_id":"target", "derived_output":"reused output"
         })).unwrap();
+        let part = PartialDisposition { results: vec![], reuse: Some(vec![reuse.clone()]), model_output: None };
         let outcome = BranchDispositionOutcome { branch_id: winner.clone(), outcome: ValidationOutcome {
             compatible: false, verdict: "incompatible".into(), validated_at_ms: None, validation_duration_ms: None,
-            intent: DispositionIntent::Salvage(PartialDisposition { results: vec![], reuse: Some(vec![reuse.clone()]), model_output: None }),
+            intent: if yielded { DispositionIntent::Yield(part.clone(), YieldOptions::default()) } else { DispositionIntent::Salvage(part.clone()) },
             audit: None, policy_error: None,
         }};
         let mut actions = ControlActions::default();
@@ -2247,13 +2294,39 @@ mod delivery_tests {
                 if branch_id == &winner && mappings[0]["target_action_id"] == "target")));
         tree.pending_acceptance.as_mut().unwrap().stage = AcceptanceStage::Committing {
             outcome: Acceptance::PartResults { results: vec![] }, kept_source_environment: false,
-            previous_status: BranchStatus::Finished, accepted: true, yielded: None,
+            previous_status: BranchStatus::Finished, accepted: !yielded, yielded: yielded.then_some(part),
             reuse: vec![reuse], model_output: None, validation_id: work_id, yield_options: YieldOptions::default(),
         };
         let commands = tree.apply_command_result(&winner, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
         assert!(commands.iter().any(|command| matches!(command,
             AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
                 if branch_id == "authority" && operation_id == "target" && outcome["phase"] == "execute")));
+    }
+
+    #[test]
+    fn unrelated_reuse_does_not_release_a_lazy_tool() {
+        for yielded in [false, true] {
+            let (mut tree, winner) = lazy_tool_reuse_tree();
+            let reuse = serde_json::from_value(json!({
+                "sources":[{"action_id":"source"}], "target_action_id":"other-target",
+                "model_action_id":"other-model", "derived_output":"reused output"
+            })).unwrap();
+            // The adapter acknowledged reuse at a different boundary.
+            tree.pending_acceptance = Some(PendingAcceptance {
+                branch_id: winner.clone(), interrupted: false, reuse_source_branches: BTreeSet::new(),
+                stage: AcceptanceStage::Committing {
+                    outcome: Acceptance::PartResults { results: vec![] }, kept_source_environment: false,
+                    previous_status: BranchStatus::Finished, accepted: !yielded,
+                    yielded: yielded.then(PartialDisposition::default), reuse: vec![reuse],
+                    model_output: None, validation_id: 1, yield_options: YieldOptions::default(),
+                },
+            });
+            let commands = tree.apply_command_result(&winner, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
+            assert!(!commands.iter().any(|command| matches!(command,
+                AgentCommand::ResolvePending { branch_id, operation_id, .. }
+                    if branch_id == "authority" && operation_id == "target")), "yielded={yielded}");
+            assert_eq!(tree.lazy_tool_reuse_chance("authority").unwrap().authority, AuthorityState::NotRequested);
+        }
     }
 
     #[test]

@@ -11,6 +11,24 @@ export type ToolReuse = {
     derived_output?: string | {text: string; is_error?: boolean; exit_code?: number};
 };
 
+export function reuseTarget(
+    mapping: ToolReuse,
+    checkpointTarget: {type: string; name: string} | undefined,
+    pendingTool: string | undefined,
+    pendingToolName: string | undefined,
+    arbitrating: boolean,
+) {
+    const {target_action_id, output_position} = mapping;
+    const target = checkpointTarget ?? (pendingTool === target_action_id && pendingToolName !== undefined
+        ? {type: 'toolCall', name: pendingToolName}
+        : undefined);
+    if ((!arbitrating && pendingTool !== target_action_id) || !target
+        || (output_position === 'pipe' && (target.type !== 'toolCall' || target.name !== 'bash'))) {
+        throw Error('Accepted tool result pairing unavailable');
+    }
+    return target;
+}
+
 export function reuseSourceIds(branch: string, mapping: ToolReuse): Required<ToolReuseSource>[] {
     const sources = mapping.sources;
     const seen = new Set<string>();
