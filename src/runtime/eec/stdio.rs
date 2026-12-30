@@ -223,3 +223,118 @@ impl ServiceAdapter for StdioAdapter {
         self.call("discard", json!({"state":state}))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::eec::{CommitProgress, Coordinator, ReplayReceipt};
+    use std::path::PathBuf;
+
+    fn tau2_adapter_script() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/tau2-bench/tau2_eec_adapter.py")
+    }
+
+    #[test]
+    fn stdio_adapter_runs_tau2_airline_end_to_end_under_seccomp() {
+        let script = tau2_adapter_script();
+        assert!(script.is_file(), "missing {}", script.display());
+        let adapter = StdioAdapter::spawn(&ServiceAdapterConfig {
+            id: "tau2-airline".into(),
+            command: "/usr/bin/python3".into(),
+            args: vec![script.to_string_lossy().into_owned(), "--domain".into(), "airline".into()],
+            timeout_ms: 5000,
+        })
+        .expect("spawn tau2_eec_adapter.py under disable_sockets seccomp");
+
+        let coordinator = Coordinator::default();
+        coordinator
+            .register("tau2-airline".into(), Box::new(adapter))
+            .expect("register tau2-airline adapter");
+        assert!(coordinator.available());
+
+        // Speculative branch A: read + cancel -> discard leaves authority untouched.
+        coordinator.fork(None, "branch-discard").expect("fork branch-discard");
+        let sim_cancel = coordinator
+            .simulate(
+                "branch-discard",
+                Invocation::Tool {
+                    action_id: "act-1".into(),
+                    tool: "cancel_reservation".into(),
+                    arguments: json!({"reservation_id": "RES001"}),
+                },
+            )
+            .expect("simulate cancel_reservation");
+        assert_eq!(sim_cancel.result["isError"], json!(false));
+        assert_eq!(sim_cancel.result["details"]["value"]["status"], json!("cancelled"));
+        coordinator.discard("branch-discard");
+
+        // Fork two sibling branches from clean authority; winner commits, stale conflicts.
+        coordinator.fork(None, "branch-win").expect("fork branch-win");
+        coordinator.fork(None, "branch-stale").expect("fork branch-stale");
+
+        let check_clean = coordinator
+            .simulate(
+                "branch-win",
+                Invocation::Tool {
+                    action_id: "act-read".into(),
+                    tool: "get_reservation_details".into(),
+                    arguments: json!({"reservation_id": "RES001"}),
+                },
+            )
+            .expect("simulate read on clean authority");
+        assert_eq!(check_clean.result["details"]["value"]["status"], json!(null));
+
+        let sim_update = coordinator
+            .simulate(
+                "branch-win",
+                Invocation::Tool {
+                    action_id: "act-write".into(),
+                    tool: "update_reservation_flights".into(),
+                    arguments: json!({
+                        "reservation_id": "RES001",
+                        "cabin": "economy",
+                        "flights": [{"flight_number": "HAT101", "date": "2024-05-22"}],
+                        "payment_id": "gift_card_2001"
+                    }),
+                },
+            )
+            .expect("simulate update_reservation_flights");
+        assert_eq!(sim_update.result["isError"], json!(false));
+
+        let _ = coordinator
+            .simulate(
+                "branch-stale",
+                Invocation::Tool {
+                    action_id: "act-stale".into(),
+                    tool: "cancel_reservation".into(),
+                    arguments: json!({"reservation_id": "RES001"}),
+                },
+            )
+            .expect("simulate stale cancel");
+
+        // Commit winner: only the mutating op replays, read-only op does not.
+        let step = coordinator.commit("branch-win", None).expect("commit branch-win");
+        let CommitProgress::Replay { op_id, tool, arguments } = step else {
+            panic!("expected Replay progress, got {step:?}");
+        };
+        assert_eq!(op_id, sim_update.op_id);
+        assert_eq!(tool, "update_reservation_flights");
+        assert_eq!(arguments["reservation_id"], json!("RES001"));
+
+        let done = coordinator
+            .commit("branch-win", Some(ReplayReceipt { op_id: op_id.clone(), error: None }))
+            .expect("finish commit");
+        let CommitProgress::Finished { report } = done else {
+            panic!("expected Finished progress, got {done:?}");
+        };
+        assert_eq!(report.error, None);
+        assert_eq!(report.committed_ops, vec![op_id]);
+
+        // Stale sibling commit must fail with adapter error (conflict).
+        let stale = coordinator.commit("branch-stale", None).expect("commit stale");
+        let CommitProgress::Finished { report: stale_report } = stale else {
+            panic!("expected Finished error report for stale branch, got {stale:?}");
+        };
+        assert!(stale_report.error.is_some(), "expected conflict error on stale branch");
+    }
+}

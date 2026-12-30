@@ -22,6 +22,8 @@ node_modules/
 !/assets/policy/spec_memory/
 !/assets/policy/paste/
 !/assets/policy/spec_actions/
+!/assets/policy/spec_actions_ascout/
+!/assets/policy/specagent_tau2_ascout/
 /docs/survey/[0-9]*.pdf
 /docs/survey/[0-9]*.txt
 __pycache__/

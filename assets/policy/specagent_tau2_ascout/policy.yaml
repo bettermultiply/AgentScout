@@ -1,0 +1,124 @@
+# EEC-accelerated SpecAgent policy for τ²-Bench (Airline & Retail).
+# Weak drafts both read-only calls (allow) and domain mutations inside AScout's
+# External Effect Coordinator (effect: simulate), keeping the authority DB untouched
+# until Strong verifies the full trajectory and promotes it (EEC commit + replay).
+version: 1
+language: python
+files: [decisions.py]
+requires:
+  models: [deepseek/deepseek-flash]
+  runtime_features: [branch_environment]
+policy_model_grant:
+  decisions: [match]
+  models: [zai-coding-cn/glm-5.4]
+  max_requests: 1
+  timeout_ms: 60000
+  max_prompt_bytes: 524288
+select:
+  max_active_candidates: 1
+rebalance: false
+rules:
+  - name: specagent_tau2_ascout
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      function: admit
+    launch: lazy
+    predict:
+      draft:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
+          Advance the τ²-Bench Airline/Retail customer request normally using domain tools.
+          Read-only queries execute directly; state-changing API mutations execute safely inside
+          AScout's isolated EEC snapshot so you can observe post-mutation results and continue
+          drafting up to the chunk horizon. Final authority commit happens only after Strong review.
+    extent:
+      function: extent
+      max_steps: 6
+    effect:
+      function: effect
+      fs_write: deny
+      policy_config:
+        adapter: tau2
+        hold_final_answer: false
+        readonly_tools:
+          - read
+          - grep
+          - glob
+          - ls
+          - calculate
+          - get_flight_status
+          - get_reservation_details
+          - get_user_details
+          - list_all_airports
+          - search_direct_flight
+          - search_onestop_flight
+          - find_user_id_by_email
+          - find_user_id_by_name_zip
+          - get_item_details
+          - get_order_details
+          - get_product_details
+          - list_all_product_types
+        readonly_prefixes: [get_, search_, list_, find_, lookup_]
+        simulate_tools:
+          - book_reservation
+          - cancel_reservation
+          - send_certificate
+          - update_reservation_baggages
+          - update_reservation_flights
+          - update_reservation_passengers
+          - cancel_pending_order
+          - exchange_delivered_order_items
+          - modify_pending_order_address
+          - modify_pending_order_items
+          - modify_pending_order_payment
+          - modify_user_address
+          - return_delivered_order_items
+        block_tools: [transfer_to_human_agents]
+    match:
+      function: match
+      history: {mode: transcript_tail, max_entries: 64}
+      policy_config:
+        adapter: tau2
+        max_steps: 6
+        hold_final_answer: false
+        verifier_model: zai-coding-cn/glm-5.4
+        verifier_thinking: "low"
+        verifier_max_tokens: 2048
+        readonly_tools:
+          - read
+          - grep
+          - glob
+          - ls
+          - calculate
+          - get_flight_status
+          - get_reservation_details
+          - get_user_details
+          - list_all_airports
+          - search_direct_flight
+          - search_onestop_flight
+          - find_user_id_by_email
+          - find_user_id_by_name_zip
+          - get_item_details
+          - get_order_details
+          - get_product_details
+          - list_all_product_types
+        readonly_prefixes: [get_, search_, list_, find_, lookup_]
+        simulate_tools:
+          - book_reservation
+          - cancel_reservation
+          - send_certificate
+          - update_reservation_baggages
+          - update_reservation_flights
+          - update_reservation_passengers
+          - cancel_pending_order
+          - exchange_delivered_order_items
+          - modify_pending_order_address
+          - modify_pending_order_items
+          - modify_pending_order_payment
+          - modify_user_address
+          - return_delivered_order_items
+        block_tools: [transfer_to_human_agents]
+    dispose: dispose
+record: true
+on_task_end: on_task_end
