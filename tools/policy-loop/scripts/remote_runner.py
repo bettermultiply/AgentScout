@@ -20,6 +20,7 @@ from uuid import uuid4
 import yaml
 
 import corpus
+import native_egress
 import verify
 
 BASE = Path('/mnt/xfs/bm-ascout')
@@ -86,8 +87,8 @@ class Host:
     def host_exec_script(self, name, body, *, work_dir=None):
         return self.host_exec(name, bash_argv(body), work_dir=work_dir)
 
-    def up(self, name, cpus, memory, idle, *, work=None, mounts=(), offline=False, force=False):
-        args = ['--image', 'ascout', '--cpus', str(cpus), '--memory', str(memory),
+    def up(self, name, cpus, memory, idle, *, image='ascout', work=None, mounts=(), offline=False, force=False):
+        args = ['--image', image, '--cpus', str(cpus), '--memory', str(memory),
                 '--idle-stop', idle, '--timeout', '90s', '--name', name, '-q']
         if work is not None:
             args += ['--work-dir', str(work)]
@@ -396,6 +397,69 @@ def guest_isolate(folder):
     isolate_benchmark(BENCH, BENCH/spec['instance'], Path('/'))
 
 
+def _smoke_verify_native_egress(credentials, uid, gid):
+    import http.server
+    import threading
+
+    class DummyUpstream(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def do_GET(self):
+            if self.path != '/v1/stream':
+                self.send_response(404)
+                self.send_header('Content-Length', '0')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                return
+            chunk = b'data: smoke-ok\n\n'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(f'{len(chunk):x}\r\n'.encode('ascii') + chunk + b'\r\n0\r\n\r\n')
+            self.wfile.flush()
+
+        def log_message(self, *_args):
+            return
+
+    upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), DummyUpstream)
+    upstream.daemon_threads = True
+    upstream_thread = threading.Thread(target=upstream.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True)
+    upstream_thread.start()
+    try:
+        upstream_url = f'http://127.0.0.1:{upstream.server_address[1]}/v1'
+        with native_egress.UpstreamProxy(upstream_url) as proxy:
+            native_egress.configure_credentials_proxy(
+                credentials, 'smoke-local', 'smoke-model', proxy.proxy_base_url, uid, gid,
+            )
+            probe = (
+                'import json, socket, sys, urllib.error, urllib.request\n'
+                'base_url = json.loads(open(sys.argv[1]).read())["providers"]["smoke-local"]["baseUrl"]\n'
+                'body = urllib.request.urlopen(base_url + "/stream", timeout=5).read()\n'
+                'assert body == b"data: smoke-ok\\n\\n", repr(body)\n'
+                'try:\n'
+                '    socket.create_connection(("1.1.1.1", 443), timeout=2).close()\n'
+                '    raise SystemExit("unexpected external TCP success")\n'
+                'except OSError:\n'
+                '    pass\n'
+                'try:\n'
+                '    socket.getaddrinfo("example.com", 443)\n'
+                '    raise SystemExit("unexpected external DNS success")\n'
+                'except OSError:\n'
+                '    pass\n'
+            )
+            subprocess.run(
+                ['setpriv', '--reuid', str(uid), '--regid', str(gid), '--clear-groups',
+                 sys.executable, '-c', probe, str(credentials / 'models.json')],
+                check=True,
+            )
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+        upstream_thread.join(timeout=5)
+
+
 def guest_live(folder):
     spec = corpus.load(folder/'live.json')
     assert_isolated(BENCH, BENCH/spec['instance'], Path('/'))
@@ -417,6 +481,9 @@ def guest_live(folder):
         path.chmod(0o600)
         os.chown(path, uid, gid)
     folder.chmod(0o755)
+    is_native = spec.get('execution_mode', 'ascout') == 'native'
+    if is_native:
+        native_egress.install_egress_firewall(uid)
     if spec['smoke']:
         from run_live import prepare_workspace
 
@@ -436,13 +503,26 @@ def guest_live(folder):
             subprocess.run([*git, 'merge-base', '--is-ancestor', 'v5.2.dev', 'HEAD'], check=True)
             subprocess.run([*git, 'show', 'v5.2.dev:astropy/nddata/mixins/ndarithmetic.py'],
                            check=True, stdout=subprocess.DEVNULL)
+        if is_native:
+            _smoke_verify_native_egress(credentials, uid, gid)
+            username = pwd.getpwuid(uid).pw_name
+            with (out/'native_pi.log').open('wb') as log:
+                subprocess.run(['setpriv', '--reuid', str(uid), '--regid', str(gid), '--clear-groups',
+                                'node', f'--import={SUIT}/pi/packages/coding-agent/src/experimental/source-resolver.ts',
+                                f'{SUIT}/pi/packages/coding-agent/src/cli.ts', '--help'],
+                               cwd=workspace, stdout=log, stderr=subprocess.STDOUT, check=True,
+                               env=dict(os.environ, HOME=str(work), USER=username, LOGNAME=username,
+                                        PI_CODING_AGENT_DIR=str(credentials)))
         run = folder/spec['label']
         (run/'policy_evidence').mkdir(parents=True)
         (run/'events.jsonl').write_text('{"message":"remote_smoke_no_model"}\n')
         (run/'policy_evidence/records.jsonl').write_text('{}\n')
         metric_path = out/'metrics.json'
-        corpus.dump(metric_path, dict(instance=spec['instance'], run_id=run.name,
-                    run_dir=str(run), smoke_no_model=True, workspace_commits=commits, acceptance_exit=None))
+        corpus.dump(metric_path, dict(instance=spec['instance'], execution_mode=spec.get('execution_mode', 'ascout'),
+                    model=spec.get('model'), thinking=spec.get('thinking'), policy=spec.get('policy'),
+                    run_id=run.name, run_dir=str(run), smoke_no_model=True, workspace_commits=commits,
+                    duration_seconds=0, model_calls=None, tool_calls=None, model_seconds=None,
+                    tool_seconds=None, total_cost_usd=None, acceptance_exit=None))
         os.chown(metric_path, uid, gid)
         return 0
     home = work/'home'
@@ -472,12 +552,23 @@ def guest_live(folder):
                     '--out-dir', str(out), '--home', str(home), '--pi-agent-dir', str(credentials),
                     '--ascout-bin', str(folder/BINARIES[0]), '--model', spec['model'],
                     '--spec-model', spec['spec_model'], '--timeout', str(spec['timeout']),
-                    '--environment', 'overstand-'+spec['remote'], '--skip-acceptance']
+                    '--environment', 'overstand-'+spec['remote'], '--skip-acceptance',
+                    '--execution-mode', spec.get('execution_mode', 'ascout'), '--thinking', spec.get('thinking', 'high')]
     assert_isolated(BENCH, BENCH/spec['instance'], Path('/'))
     username = pwd.getpwuid(uid).pw_name
-    return subprocess.run(command_line, env=dict(os.environ, HOME=str(home), USER=username, LOGNAME=username,
-                          ASCOUT_BENCH_ROOT=str(BENCH), GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='safe.directory',
-                          GIT_CONFIG_VALUE_0=str(BENCH/spec['instance']/'repo'))).returncode
+    run_env = dict(os.environ, HOME=str(home), USER=username, LOGNAME=username,
+                   ASCOUT_BENCH_ROOT=str(BENCH), GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='safe.directory',
+                   GIT_CONFIG_VALUE_0=str(BENCH/spec['instance']/'repo'))
+    if is_native:
+        provider, model_id, upstream_base_url = native_egress.resolve_pi_model_upstream(
+            SUIT/'pi', credentials, spec['model'], uid=uid, gid=gid,
+        )
+        with native_egress.UpstreamProxy(upstream_base_url) as proxy:
+            native_egress.configure_credentials_proxy(
+                credentials, provider, model_id, proxy.proxy_base_url, uid, gid,
+            )
+            return subprocess.run(command_line, env=run_env).returncode
+    return subprocess.run(command_line, env=run_env).returncode
 
 
 def live_script(folder, label):
@@ -516,23 +607,30 @@ mkdir -m 700 {CREDENTIAL_DIR}
 touch tmpfs-verified
 export ASCOUT_CALLER="$(id -u nobody):$(id -g nobody)"
 install -d -m 0755 /run/ascout
-# Wrap only the filesystem holder; the adapter also launches Pi.
-mv ./{BINARIES[2]} ./{BINARIES[2]}.real
-install -m 0755 tools/policy-loop/scripts/tool-network.sh ./{BINARIES[2]}
-(
-echo "$BASHPID" > "$cgroup/cgroup.procs"
-./{BINARIES[1]} --caller "$ASCOUT_CALLER" --listen unix:///run/ascout/runtime.sock \
-    --state-dir /var/lib/ascout/fs-state >adapter.log 2>&1 &
-adapter=$!
-for ((i=0; i<240; i++)); do
-    kill -0 "$adapter"
-    if grep -q '^LISTENING ' adapter.log && [[ -S /run/ascout/runtime.sock ]]; then break; fi
-    sleep 0.25
-done
-grep -q '^LISTENING ' adapter.log
-[[ -S /run/ascout/runtime.sock ]]
+if [[ $(python3 -c 'import json; print(json.load(open("live.json"))["execution_mode"])') == native ]]; then
+    (
+    echo "$BASHPID" > "$cgroup/cgroup.procs"
+    python3 tools/policy-loop/scripts/remote_runner.py live {folder}
+    )
+else
+    # AScout mode wraps tools and starts the adapter; native mode has neither.
+    mv ./{BINARIES[2]} ./{BINARIES[2]}.real
+    install -m 0755 tools/policy-loop/scripts/tool-network.sh ./{BINARIES[2]}
+    (
+    echo "$BASHPID" > "$cgroup/cgroup.procs"
+    ./{BINARIES[1]} --caller "$ASCOUT_CALLER" --listen unix:///run/ascout/runtime.sock \
+        --state-dir /var/lib/ascout/fs-state >adapter.log 2>&1 &
+    adapter=$!
+    for ((i=0; i<240; i++)); do
+        kill -0 "$adapter"
+        if grep -q '^LISTENING ' adapter.log && [[ -S /run/ascout/runtime.sock ]]; then break; fi
+        sleep 0.25
+    done
+    grep -q '^LISTENING ' adapter.log
+    [[ -S /run/ascout/runtime.sock ]]
 python3 tools/policy-loop/scripts/remote_runner.py live {folder}
-)
+    )
+fi
 '''
 
 
@@ -592,7 +690,7 @@ def guest_export(folder):
     for name in ('adapter.log', *LIFECYCLE_MARKERS):
         if (folder/name).is_file():
             shutil.copyfile(folder/name, export/name)
-    for name in ('control.log', 'acceptance.log', 'metrics.json', 'acceptance_exit'):
+    for name in ('control.log', 'native_pi.log', 'native_pi.jsonl', 'workspace.diff', 'acceptance.log', 'metrics.json', 'acceptance_exit'):
         path = out/name
         if path.is_file() and not path.is_symlink():
             shutil.copyfile(path, export/name)
@@ -689,7 +787,7 @@ if [[ -f {tmp}/run.tar ]]; then
     tar -C {tmp}/run -xf {tmp}/run.tar
     rm {tmp}/run.tar
 fi''')
-    names = ('metrics.json', 'acceptance_exit', 'adapter.log', *LIFECYCLE_MARKERS,
+    names = ('metrics.json', 'acceptance_exit', 'workspace.diff', 'adapter.log', 'native_pi.log', 'native_pi.jsonl', *LIFECYCLE_MARKERS,
              'control.log', 'acceptance.log', 'agent.log', 'ascout.log')
     archive_paths = {name: name for name in names}
     archive_paths.update({
@@ -712,7 +810,8 @@ tar -cf - --files-from /dev/null "${{files[@]}}"''', output=True).stdout
                 shutil.copyfileobj(source, output)
     metrics = corpus.load(local/'metrics.json')
     if not metrics or not metrics.get('run_id'):
-        return {'diagnostics': str(tmp)}
+        host.run(f'rm -rf {tmp}')
+        return {'diagnostics': str(tmp), 'native_artifacts': True}
     run_id = metrics['run_id']
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', run_id) or run_id in ('.', '..'):
         raise ValueError('invalid run ID')
@@ -766,9 +865,15 @@ def run_live(host, args):
         raise ValueError('invalid instance name')
     if not re.fullmatch(NAME_PATTERN, args.policy):
         raise ValueError(f'invalid policy name: {args.policy!r}')
-    policy_state = args.policy_state
+    policy_state = getattr(args, 'policy_state', None)
     if policy_state and not re.fullmatch(NAME_PATTERN, policy_state):
         raise ValueError(f'invalid --policy-state name: {policy_state!r}')
+    image = getattr(args, 'image', None) or 'ascout'
+    if not re.fullmatch(NAME_PATTERN, image):
+        raise ValueError(f'invalid image name: {image!r}')
+    thinking = getattr(args, 'thinking', None) or 'high'
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', thinking):
+        raise ValueError(f'invalid --thinking level: {thinking!r}')
     policy_dir = args.policy_dir if args.policy_dir is not None else corpus.ROOT/'assets/policy'/args.policy
     if not policy_dir.is_dir():
         raise ValueError(f'policy directory does not exist: {policy_dir}')
@@ -777,7 +882,7 @@ def run_live(host, args):
     else:
         agent = Path.home()/'.pi/agent'
         credentials = {name: (agent/name).read_text() for name in PI_FILES if (agent/name).is_file()}
-    binary = build(host)['path']
+    binary = build(host)['path'] if getattr(args, 'execution_mode', 'ascout') == 'ascout' else None
     mounts = ()
     if policy_state:
         state_dir = BASE/'corpus/policy_state'/policy_state
@@ -806,11 +911,12 @@ def run_live(host, args):
                         destination.unlink(missing_ok=True)
                     shutil.copytree(policy_dir, destination, ignore=ignored, symlinks=True)
                 corpus.dump(staging/'live.json', dict(instance=instance, label=label, remote=host.alias,
-                            smoke=args.smoke_no_model, policy=args.policy, model=args.model,
+                            smoke=args.smoke_no_model, policy=args.policy, image=image, model=args.model,
+                            thinking=thinking, execution_mode=getattr(args, 'execution_mode', 'ascout'),
                             spec_model=args.spec_model, timeout=args.timeout, policy_state=policy_state))
                 (staging/'live.json').chmod(0o644)
                 active = True
-                host.up(label, 8, 16384, 'off', work='none', mounts=mounts, offline=args.smoke_no_model)
+                host.up(label, 8, 16384, 'off', image=image, work='none', mounts=mounts, offline=args.smoke_no_model)
                 (staging/'.instance').write_text(label+'\n')
                 if policy_state:
                     (staging/'policy_state_in').mkdir()
@@ -819,7 +925,8 @@ def run_live(host, args):
                     receiver = host.host_exec(label, ['tar', '--no-same-owner', '-C', f'{target}/policy_state_in', '-xf', '-'])
                     host.run(f'tar -C {state_dir} -cf - . | {receiver}')
                 receiver = host.host_exec(label, ['tar', '--no-same-owner', '-C', target, '-xf', '-'])
-                host.run(f'tar -C {binary} -cf - {" ".join(BINARIES)} | {receiver}')
+                if binary is not None:
+                    host.run(f'tar -C {binary} -cf - {" ".join(BINARIES)} | {receiver}')
                 # End-to-end SSH from this client, not a shell or temporary file on the host.
                 task = host.exec(
                     label,
@@ -842,7 +949,12 @@ def run_live(host, args):
                 result.update(collect_live(host, label, target, label, local,
                                            policy_state=policy_state if not args.smoke_no_model else None))
                 result.update({name.replace('-', '_'): (local/name).is_file() for name in LIFECYCLE_MARKERS})
-                complete = all((local/name).is_file() for name in LIFECYCLE_MARKERS) and 'run_id' in result
+                native = getattr(args, 'execution_mode', 'ascout') == 'native'
+                complete = all((local/name).is_file() for name in LIFECYCLE_MARKERS)
+                if native:
+                    complete = complete and (local/'metrics.json').is_file() and (local/'acceptance_exit').is_file()
+                else:
+                    complete = complete and 'run_id' in result
                 if complete:
                     score = corpus.load(local/'metrics.json')['acceptance_exit']
                     result['exit_code'] = int(task.returncode != 0 or score != 0)
