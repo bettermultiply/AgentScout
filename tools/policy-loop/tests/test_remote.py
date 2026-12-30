@@ -55,15 +55,35 @@ class RemoteRunnerTest(unittest.TestCase):
         self.assertTrue({'target/', '/tools/policy-loop/.state/', 'node_modules/', '/webui/dist/',
                          '__pycache__/', '.pytest_cache/'} <= set(patterns))
 
-    def test_nested_guest_command_preserves_shell_quoting_and_stdin(self):
-        with tempfile.TemporaryDirectory() as temp:
-            shim = Path(temp)/'ssh'
-            shim.write_text('#!/bin/sh\nexec /bin/sh -c "$1"\n')
-            shim.chmod(0o700)
-            outer = remote.script([], remote.script([str(shim)], 'cat; printf "%s" "a\'b"'))
-            proc = subprocess.run(['/bin/sh', '-c', outer], input=b'payload\n', capture_output=True, check=True)
-            self.assertEqual(proc.stdout, b"payload\na'b")
-            self.assertNotIn('payload', outer)
+    def test_host_exec_and_up_use_overstand_v031_flags(self):
+        config = {'hosts': [{'alias': '193', 'host': 'bm@example', 'remote_bin': '/opt/overstand-remote'}]}
+        with patch.object(remote, 'command', return_value=Mock(stdout=json.dumps(config).encode())):
+            host = remote.Host('193')
+        with patch.object(remote, 'command', return_value=Mock(returncode=0)) as run:
+            host.exec('sb-1', ['uname', '-a'], work_dir='/var/tmp/work', data=b'in', output=True)
+        run.assert_called_once_with(
+            ['overstand', 'exec', '-H', '193', '--name', 'sb-1', '--work-dir', '/var/tmp/work', '--', 'uname', '-a'],
+            data=b'in', output=True,
+        )
+        self.assertEqual(
+            host.host_exec('sb-1', ['tar', '-xf', '-'], work_dir='/var/tmp/work'),
+            '/opt/overstand-remote exec --local --name sb-1 --work-dir /var/tmp/work -- tar -xf -',
+        )
+        with (patch.dict(os.environ, {'OVERSTAND_INSTANCE': 'stale-inst', 'KEEP': '1'}, clear=True),
+              patch.object(remote.subprocess, 'run') as sub):
+            host.up('verifier-193', 48, 49152, '30m', work='none', mounts=('corpus',), offline=True, force=True)
+        argv = sub.call_args.args[0]
+        env = sub.call_args.kwargs['env']
+        self.assertEqual(
+            argv,
+            ['overstand', 'up', '--remote', '193', '--image', 'ascout', '--cpus', '48', '--memory', '49152',
+             '--idle-stop', '30m', '--timeout', '90s', '--name', 'verifier-193', '-q',
+             '--work-dir', 'none', '--mount', 'corpus', '--net', 'none', '--force'],
+        )
+        self.assertNotIn('OVERSTAND_INSTANCE', env)
+        self.assertEqual(env['OVERSTAND_SESSION'], 'verifier-193')
+        self.assertEqual(env['KEEP'], '1')
+        self.assertIs(sub.call_args.kwargs['stdout'], sys.stderr)
 
     def test_tmpfs_mount_and_swap_gate_fail_closed(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -191,11 +211,11 @@ class RemoteRunnerTest(unittest.TestCase):
                 (root/'policy_lib/x.py').write_text('source edit')
                 self.assertNotEqual(key, remote.fingerprint(root))
                 host.run.return_value.returncode = 1
-                host.guest.return_value = ['ssh', 'overstand']
+                expected_builder = f'ascout-builder-193-{remote.sha256(os.fsencode(root.resolve())).hexdigest()[:8]}'
+                host.host_exec_script.return_value = f'overstand-remote exec --local --name {expected_builder} -- bash'
                 report = remote.build(host)
                 self.assertFalse(report['cache_hit'])
-                host.up.assert_called_once_with('ascout-builder-193', 32, 32768, '30m', sync=True,
-                                                name='ascout-builder-193')
+                host.up.assert_called_once_with(expected_builder, 32, 32768, '30m', force=True)
                 self.assertIn('mv -T', host.run.call_args.args[0])
 
     def test_isolation_rejects_leftovers_and_removes_staged_metadata(self):
@@ -390,7 +410,7 @@ class RemoteRunnerTest(unittest.TestCase):
             events = b'{"message":"synthetic"}\n'
             records = b'{"record_id":"fixture"}\n'
             host = Mock()
-            host.guest.return_value = ['unused-guest']
+            host.host_exec_script.return_value = 'unused-guest'
 
             def run(body, *, output=False, data=None):
                 if not staging.exists():
@@ -421,8 +441,8 @@ class RemoteRunnerTest(unittest.TestCase):
             with self.subTest(transfer_ok=transfer_ok), tempfile.TemporaryDirectory() as temp:
                 args.out_dir = Path(temp)
                 host = Mock(alias='193')
-                host.guest.return_value = ['ssh', 'overstand']
-                host.client_guest.return_value = ['ssh', 'overstand']
+                host.host_exec.return_value = 'overstand-remote exec --local'
+                host.exec.return_value = Mock(returncode=0, stderr=b'')
                 calls = []
                 host.down.side_effect = lambda _: calls.append('destroy')
                 host.run.return_value.returncode = 0
@@ -438,12 +458,11 @@ class RemoteRunnerTest(unittest.TestCase):
 
                 with (patch.object(remote, 'collect_live', side_effect=collect), patch.object(remote, 'upload'),
                       patch.object(remote, 'accept_live', side_effect=lambda *args: calls.append('score')),
-                      patch.object(remote, 'build', return_value={'path': '/tmp/bin'}),
-                      patch.object(remote, 'command', return_value=Mock(returncode=0)) as execute):
+                      patch.object(remote, 'build', return_value={'path': '/tmp/bin'})):
                     code, info = remote.run_live(host, args)
-                self.assertEqual(json.loads(execute.call_args.kwargs['data']), {'auth.json': '{}'})
+                self.assertEqual(json.loads(host.exec.call_args.kwargs['data']), {'auth.json': '{}'})
                 self.assertEqual(calls, ['score', 'collect', 'destroy'])
-                self.assertIn('model-stopped', host.run.call_args_list[1].args[0])
+                self.assertIn('model-stopped', host.exec_script.call_args.args[1])
                 self.assertEqual(code, 0 if transfer_ok else 2)
                 self.assertTrue(info['runs'][0].get('destroyed'))
 
