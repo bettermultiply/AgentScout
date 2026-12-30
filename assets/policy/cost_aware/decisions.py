@@ -309,6 +309,20 @@ def tier(rule, predicted, actual, workspace=''):
     return 0
 
 
+def normalize_read_arguments(arguments, workspace=''):
+    normalized = dict(arguments)
+    path = normalized.get('path')
+    if isinstance(path, str) and workspace and path.startswith('/'):
+        ws = posixpath.normpath(workspace)
+        norm = posixpath.normpath(path)
+        if norm == ws:
+            normalized['path'] = ''
+        elif norm.startswith(ws + '/'):
+            normalized['path'] = norm[len(ws) + 1:]
+    normalized.setdefault('offset', 1)
+    return normalized
+
+
 def match_prediction(proposal, authority, candidate, candidate_results, action_freshness, policy_state, capabilities, workspace=''):
     provenance = proposal.provenance or {}
     trial = provenance.get('extra', {})
@@ -331,8 +345,8 @@ def match_prediction(proposal, authority, candidate, candidate_results, action_f
                 if expected is not None and ((CONFIG.get('allow_readonly_bash') and entry.tool_name == expected['name']) or entry.tool_name == 'read') and entry.status == ap.ActionStatus.SUCCEEDED:
                     if not action_freshness.is_fresh(entry.action_id):
                         return ap.Match.incompatible({'reason': 'stale_tool_result'})
-                    observed_args = {'offset': 1, **entry.arguments}
-                    expected_args = {'offset': 1, **expected['arguments']}
+                    observed_args = normalize_read_arguments(entry.arguments, workspace)
+                    expected_args = normalize_read_arguments(expected['arguments'], workspace)
                     if expected['name'] == entry.tool_name and expected_args == observed_args:
                         reuse.append(ap.ToolReuse([ap.ToolReuseSource(entry.action_id)], target))
                         break

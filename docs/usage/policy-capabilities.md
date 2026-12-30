@@ -21,7 +21,7 @@ AScout 在控制面统一求值 `admit`、`select`、`rebalance`、`extent`、`p
 
 Bash 还支持通过 `Admit.deferred(ForkTrigger)` 在指定语句边界创建延迟分叉。无法唯一定位语句、语句被跳过或运行时无法确认写入者静止时，动作退化为普通执行。
 
-策略可在 `admit`、`predict`、`rebalance` 按需声明 `in_flight_inference` 和 `in_flight_content`。存在活跃候选或暂停候选 `Blocked(Rebalanced)` 时，权威的新流式进展会唤醒 `rebalance`，由策略决定暂停、恢复或抢占。Pi 目前只上报 `output_chars` 与 `approx_tokens`，不提供精确 `output_tokens` 或 `logprobs`，也不提供在途工具 stdout/stderr 流。
+策略可在 `admit`、`predict`、`rebalance` 按需声明 `in_flight_inference` 和 `in_flight_content`。存在活跃候选或暂停候选 `Blocked(Rebalanced)` 时，权威的新流式进展会唤醒 `rebalance`，由策略决定暂停、恢复或抢占。Pi 流式 `output_tokens` 按模型提供商是否在流式分片中返回 usage 而可选提供（未返回时为 `None`，始终提供 `output_chars` 与 `approx_tokens`），也不提供 `logprobs` 或在途工具 stdout/stderr 流。
 
 流式数据有两类截断标记：`source_truncated` 表示适配器或流式缓存已经截断源输出，`preview_truncated` 表示控制面注入策略前截断了预览；`truncated` 只表示两者任一发生。控制面文本预览默认 256 KiB，可配置的上限为 2 MiB。
 

@@ -239,20 +239,25 @@ def is_readonly_bash(command: str | None) -> bool:
         elif name == 'find':
             if any(arg in ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fls', '-fprint', '-fprint0', '-fprintf') for arg in operands):
                 return False
-        elif name in ('sed', 'sort'):
-            if name == 'sed' and '-n' not in operands:
+        elif name == 'sed':
+            # Only line-number printing is read-only. The first non-option is the script;
+            # remaining non-options are input files.
+            allowed = {'-n', '--quiet', '--silent'}
+            if not operands or any(arg not in allowed and arg != '--' and arg.startswith('-') for arg in operands):
                 return False
-            if name == 'sed':
-                scripts = [arg for arg in operands if not arg.startswith('-')]
-                for script in scripts:
-                    # Reject sed write, read, and shell execution commands, including
-                    # substitution flags such as s///w and address commands like 1e.
-                    if re.search(r'(?:^|[;}]|/|[0-9])\s*[wWerR](?:\s|$|/)', script):
-                        return False
-                    if re.search(r'(^|/)s?[^/]*/[^/]*/[gipI]*[wWerR]', script):
-                        return False
-            short, long = ('i', '--in-place') if name == 'sed' else ('o', '--output')
-            # GNU tools also accept unambiguous abbreviations of long options.
+            args = operands[:]
+            while args and args[0] in allowed:
+                args.pop(0)
+            if args and args[0] == '--':
+                args.pop(0)
+            if not args:
+                return False
+            script = args[0]
+            if any(not statement or not re.fullmatch(r'(?:[0-9]+(?:,[0-9$]+)?|\$)p', statement)
+                   for statement in script.split(';')):
+                return False
+        elif name == 'sort':
+            short, long = 'o', '--output'
             for arg in operands:
                 if arg.startswith('--'):
                     option = arg.partition('=')[0]

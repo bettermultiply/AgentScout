@@ -159,7 +159,7 @@ def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecor
     verdict['strong_review'] = True
     verdict['policy_config'] = dict(config)
     if 0 < verdict['accepted_steps'] < n:
-        salvageable = [ap.SalvageableResult(id=str(item.action_id), files=())
+        salvageable = [ap.DeliveredResult(id=str(item.action_id), notification=f'SpecAgent accepted step: {_tool_name(item)}', files=())
                        for item in tool_results[:verdict['accepted_steps']]
                        if getattr(item, 'action_id', None)]
         return ap.Match.incompatible(verdict, salvageable_results=salvageable)
@@ -212,14 +212,22 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
 
 
 def on_task_end(task: Any, authority_actions: Sequence[Any], speculations: Sequence[Any], meta: Any, capabilities: ap.Capabilities) -> None:
-    settlements = getattr(task, 'settlements', None)
-    if settlements is None and isinstance(task, Mapping):
-        settlements = task.get('settlements', ())
-    rows = settlements if isinstance(settlements, Sequence) and not isinstance(settlements, (str, bytes, Mapping)) else ()
+    rows = []
+    for speculation in speculations:
+        if isinstance(speculation, Mapping):
+            nested = speculation.get('settlements', ())
+            if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes, Mapping)):
+                rows.extend(nested)
+    if not rows:
+        settlements = getattr(task, 'settlements', None)
+        if settlements is None and isinstance(task, Mapping):
+            settlements = task.get('settlements', ())
+        if isinstance(settlements, Sequence) and not isinstance(settlements, (str, bytes, Mapping)):
+            rows = list(settlements)
     counts = {'Promote': 0, 'Salvage': 0, 'Discard': 0}
     rules: dict[str, int] = {}
     for item in rows:
-        kind = item.get('kind') if isinstance(item, Mapping) else type(item).__name__
+        kind = item.get('disposition', item.get('kind')) if isinstance(item, Mapping) else type(item).__name__
         if kind in counts:
             counts[kind] += 1
         rule = item.get('rule_name') if isinstance(item, Mapping) else getattr(item, 'rule_name', None)

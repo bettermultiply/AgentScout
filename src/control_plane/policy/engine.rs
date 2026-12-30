@@ -127,8 +127,13 @@ impl PolicyEngine {
                 let model = request["model"]
                     .as_str()
                     .ok_or_else(|| invalid("invalid model"))?;
-                let input = request["input"].as_str().or_else(|| request["prompt"].as_str())
-                    .ok_or_else(|| invalid("invalid input"))?;
+                let embedding = operation == "model_embed";
+                let input = if embedding {
+                    request["input"].as_str().or_else(|| request["prompt"].as_str())
+                        .ok_or_else(|| invalid("invalid input"))?
+                } else {
+                    request["prompt"].as_str().ok_or_else(|| invalid("invalid prompt"))?
+                };
                 let tokens = request["max_tokens"].as_u64().unwrap_or(0);
                 if grant.requests == 0 {
                     return Err(invalid("Policy request budget exhausted"));
@@ -139,7 +144,6 @@ impl PolicyEngine {
                 if input.len() > grant.max_prompt_bytes.unwrap_or(128 * 1024) {
                     return Err(invalid("Policy prompt exceeds configured limit"));
                 }
-                let embedding = operation == "model_embed";
                 if !embedding && (tokens == 0 || tokens > 1024) {
                     return Err(invalid("Policy max_tokens must be between 1 and 1024"));
                 }

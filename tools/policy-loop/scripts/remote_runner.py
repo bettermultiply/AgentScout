@@ -812,10 +812,12 @@ def run_live(host, args):
                 active = True
                 host.up(label, 8, 16384, 'off', work='none', mounts=mounts, offline=args.smoke_no_model)
                 (staging/'.instance').write_text(label+'\n')
+                if policy_state:
+                    (staging/'policy_state_in').mkdir()
                 upload(host, label, staging, target)
                 if policy_state:
                     receiver = host.host_exec(label, ['tar', '--no-same-owner', '-C', f'{target}/policy_state_in', '-xf', '-'])
-                    host.run(f'mkdir -p {target}/policy_state_in && tar -C {state_dir} -cf - . | {receiver}')
+                    host.run(f'tar -C {state_dir} -cf - . | {receiver}')
                 receiver = host.host_exec(label, ['tar', '--no-same-owner', '-C', target, '-xf', '-'])
                 host.run(f'tar -C {binary} -cf - {" ".join(BINARIES)} | {receiver}')
                 # End-to-end SSH from this client, not a shell or temporary file on the host.

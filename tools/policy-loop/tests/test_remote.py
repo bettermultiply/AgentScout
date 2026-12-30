@@ -451,6 +451,7 @@ class RemoteRunnerTest(unittest.TestCase):
                 self.assertEqual(kwargs['mounts'], ())
 
             def check_metadata(_host, _label, staging, _target, **kwargs):
+                self.assertTrue((staging/'policy_state_in').is_dir())
                 self.assertEqual(remote.corpus.load(staging/'live.json')['policy_state'], args.policy_state)
 
             host.up.side_effect = check_start
@@ -465,7 +466,8 @@ class RemoteRunnerTest(unittest.TestCase):
             target = '/var/tmp/ascout-live/policy_state_in'
             self.assertEqual(host.host_exec.call_args_list[0].args,
                              (label, ['tar', '--no-same-owner', '-C', target, '-xf', '-']))
-            host.run.assert_any_call(f'mkdir -p {target} && tar -C {state} -cf - . | guest-receiver')
+            host.run.assert_any_call(f'tar -C {state} -cf - . | guest-receiver')
+            self.assertNotIn(f'mkdir -p {target} && ', [call.args[0] for call in host.run.call_args_list])
             self.assertEqual(info['runs'][0]['error'], 'stop after state transfer')
 
     def test_collect_live_returns_audit_ledgers_and_keeps_full_recording_on_host(self):

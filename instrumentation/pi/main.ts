@@ -1088,7 +1088,7 @@ function reusedToolResult(branch: string, action: string): ToolResultMessage | u
 
 function prepareReusedToolResult(branch: string, parent: string, mapping: ToolReuse, commandId: string) {
     const {target_action_id, model_action_id} = mapping;
-    const pendingTool = actions.find(parent, 'tool_execution');
+    const pendingTool = actions.has(parent, target_action_id) ? target_action_id : undefined;
     const pendingToolName = pendingTool === undefined ? undefined : pendingToolNames.get(parent)?.get(pendingTool);
     const checkpointTarget = checkpoints.get(key(parent, model_action_id))?.assistant?.content.find(
         part => part.type === 'toolCall' && part.id === target_action_id);

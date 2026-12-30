@@ -10,7 +10,7 @@ use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, B
 use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability};
 use crate::control_plane::speculative_tree::{
-    AcceptanceKind, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
+    AcceptanceKind, AuthorityState, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
     BranchDispositionOutcome, MatchOutcome, ToolReuse, ValidationOutcome,
     ValidationVerdict,
 };
@@ -1342,7 +1342,8 @@ impl SpeculationCoordinator {
             candidate_facts["session_reusable_tools"] = session_tool_facts(tree);
         }
         let active_tool_batch = tree.tool_reuse_boundary(branch)
-            .filter(|_| branch.yielded)
+            .filter(|_| branch.yielded || chance_id.and_then(|id| tree.chances.get(id)).is_some_and(|c|
+                c.speculation_kind == Some(ActionKind::ToolExecution) && c.authority == AuthorityState::NotRequested))
             .map(|(model_action_id, tool_calls)| (model_action_id, tool_calls));
         let authority_action = active_tool_batch.map_or(operation_id, |(id, _)| id);
         let reuse_outcome = active_tool_batch.map(|(id, calls)| {
