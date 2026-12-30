@@ -151,7 +151,7 @@ def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecor
     if not separator:
         model = provider
         provider = 'deepseek'
-    raw = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': _prompt(tool_results, config, history), 'max_tokens': 2048})
+    raw = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': _prompt(tool_results, config, history), 'max_tokens': 1024})
     try:
         verdict = _verdict(raw, n)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
