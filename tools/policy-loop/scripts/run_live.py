@@ -209,16 +209,25 @@ def parse_native_pi(path, duration_seconds, status, error=None):
                 if cost is not None:
                     total_cost_usd += float(cost)
                     cost_seen = True
-                for key in ('duration_seconds', 'model_seconds'):
-                    if usage.get(key) is not None:
-                        model_seconds = (model_seconds or 0) + float(usage[key])
+                if message.get('durationMs') is not None:
+                    model_seconds = (model_seconds or 0.0) + float(message['durationMs']) / 1000.0
+                else:
+                    for key in ('duration_seconds', 'model_seconds'):
+                        if usage.get(key) is not None:
+                            model_seconds = (model_seconds or 0.0) + float(usage[key])
+                            break
         elif kind == 'tool_execution_start':
             tool_calls += 1
-        if event.get('duration_seconds') is not None and kind == 'tool_execution_end':
-            tool_seconds = (tool_seconds or 0) + float(event['duration_seconds'])
+        elif kind == 'tool_execution_end':
+            if event.get('durationMs') is not None:
+                tool_seconds = (tool_seconds or 0.0) + float(event['durationMs']) / 1000.0
+            elif event.get('duration_seconds') is not None:
+                tool_seconds = (tool_seconds or 0.0) + float(event['duration_seconds'])
     return dict(duration_seconds=round(duration_seconds, 3), model_calls=model_calls or None,
-                tool_calls=tool_calls or None, model_seconds=model_seconds,
-                tool_seconds=tool_seconds, total_cost_usd=total_cost_usd if cost_seen else None,
+                tool_calls=tool_calls or None,
+                model_seconds=round(model_seconds, 3) if model_seconds is not None else None,
+                tool_seconds=round(tool_seconds, 3) if tool_seconds is not None else None,
+                total_cost_usd=total_cost_usd if cost_seen else None,
                 status=status, error=error)
 
 

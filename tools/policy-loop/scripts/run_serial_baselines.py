@@ -56,7 +56,8 @@ def summary(rows):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--remote', default='193'); p.add_argument('--models', nargs='+', required=True)
+    p.add_argument('--remote', default='193'); p.add_argument('--image', default='ascout')
+    p.add_argument('--models', nargs='+', required=True)
     p.add_argument('--modes', nargs='+', choices=('native', 'ascout'), default=['native', 'ascout'])
     p.add_argument('--instances', nargs='*', default=[]); p.add_argument('--instances-file', type=Path)
     p.add_argument('--repeats', type=int, default=1); p.add_argument('--parallel', type=int, default=1)
@@ -68,7 +69,7 @@ def main():
     if not instances or a.repeats < 1 or a.parallel < 1: p.error('invalid instances, repeats, or parallelism')
     planned = matrix(a.models, a.modes, instances, a.repeats, a.seed)
     a.out_dir.mkdir(parents=True, exist_ok=True)
-    manifest = dict(remote=a.remote, seed=a.seed, timeout=a.timeout, parallel=a.parallel, runs=planned)
+    manifest = dict(remote=a.remote, image=a.image, seed=a.seed, timeout=a.timeout, parallel=a.parallel, runs=planned)
     (a.out_dir/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
     if a.dry_run:
         print(json.dumps(manifest, indent=2)); return 0
@@ -77,7 +78,7 @@ def main():
         metrics = find_metrics(dest)
         if metrics is not None: return dict(row, output=str(dest), skipped=True, metrics=metrics)
         cmd = [sys.executable, 'tools/policy-loop/scripts/loop.py', 'run-live', '--remote', a.remote,
-               '--execution-mode', row['mode'], '--thinking', row['thinking'], '--model', row['model'],
+               '--image', a.image, '--execution-mode', row['mode'], '--thinking', row['thinking'], '--model', row['model'],
                '--policy', 'serial-baseline', '--timeout', str(a.timeout), '--out-dir', str(dest), row['instance']]
         subprocess.run(cmd, check=False)
         return dict(row, output=str(dest), skipped=False, metrics=find_metrics(dest))

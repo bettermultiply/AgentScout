@@ -31,6 +31,7 @@ def parser():
     build.add_argument('--memory', type=int, default=32768)
     live = commands.add_parser('run-live', help='run SWE-bench instances in disposable remote guests')
     live.add_argument('--remote', required=True)
+    live.add_argument('--image', default='ascout')
     live.add_argument('instances', nargs='+')
     live.add_argument('--parallel', type=int, default=1)
     live.add_argument('--policy', default='coding')
