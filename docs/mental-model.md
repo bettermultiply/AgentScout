@@ -72,4 +72,5 @@ AScout 不把投机执行固化为单一线性流程，而是组织为一组可�
 - [架构](architecture.md)：系统一级组件与控制闭环
 - [Branch 语义设计](design/branch-semantics.md)：Branch 生命周期、可见性与 single-winner 语义
 - [Policy Decisions 设计](design/policy-decisions.md)：九类决策语义与单调结算管道
+- [Policy 现有能力速查索引](usage/policy-capabilities.md)：Policy 能力地图、配置入口与源码真值索引
 - [设计决策](design/decisions.md)：关键设计取舍与理由

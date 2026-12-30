@@ -198,6 +198,11 @@ pub fn check(path: &Path, evidence: Option<&Path>) -> Result<Value, Error> {
             "bash",
             json!({"command":COMMAND}),
         ),
+        (
+            ActionKind::ToolExecution,
+            "read",
+            json!({"path": "src/lib.rs", "offset": 1, "limit": 20}),
+        ),
         (ActionKind::ModelInference, "model", json!({})),
     ] {
         let request = BeforeActionRequest {

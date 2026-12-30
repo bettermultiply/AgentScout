@@ -91,7 +91,8 @@ impl SpeculationCoordinator {
                         Some(false) => AdmitRule::Declarative,
                         Some(true) => AdmitRule::Python(input(Decision::AdmitCheck, Some(rule), json!({
                             "op": {"kind": kind, "name": request.name, "arguments": request.arguments,
-                                "branch_id": id, "authority": !candidate, "predicting": false},
+                                "action_id": request.action_id, "branch_id": id,
+                                "authority": !candidate, "predicting": false},
                         }))),
                     };
                     (rule.to_owned(), binding)
@@ -277,7 +278,7 @@ impl SpeculationCoordinator {
                 ),
                 AdmitRule::Declarative => {
                     self.stage("rule", || json!({"name":rule_name,"status":"declarative"}));
-                    return Ok(Admit { rule_name });
+                    return Ok(Admit { rule_name, recheck_after_ms: None });
                 }
                 AdmitRule::Python(mut input) => {
                     self.stage("rule", || json!({"name":rule_name,"status":"python"}));
@@ -294,7 +295,7 @@ impl SpeculationCoordinator {
                         {
                             return Ok(AdmitDeferred { rule_name, trigger });
                         }
-                        return Ok(Admit { rule_name });
+                        return Ok(Admit { rule_name, recheck_after_ms });
                     }
                     if (is_recheck || request.action_kind == ActionKind::ModelInference)
                         && let Some(delay) = recheck_after_ms
@@ -322,8 +323,8 @@ impl SpeculationCoordinator {
                     input.admit.unwrap_or_default(),
                     true,
                 )? {
-                    BeforeActionOutcome::Admit { rule_name } => {
-                        MidInferenceAdmitOutcome::Admit { rule_name }
+                    BeforeActionOutcome::Admit { rule_name, recheck_after_ms } => {
+                        MidInferenceAdmitOutcome::Admit { rule_name, recheck_after_ms }
                     }
                     BeforeActionOutcome::Defer { recheck_after_ms } => {
                         MidInferenceAdmitOutcome::Defer { recheck_after_ms }

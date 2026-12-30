@@ -9,8 +9,11 @@ mod cleanup_tests;
 mod commands;
 pub(crate) mod conflict;
 mod messages;
+#[cfg(test)]
+pub(crate) use messages::delivery_tests::lazy_tool_reuse_tree;
 mod metrics;
 mod task;
+pub(crate) use task::summarize_task_end_field;
 mod settlement;
 mod transcripts;
 mod tree;
@@ -148,6 +151,8 @@ pub struct InFlightProgress {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolcall: Option<String>,
+    #[serde(default)]
+    pub source_truncated: bool,
     pub updated_at_ms: u64,
 }
 
@@ -168,6 +173,8 @@ pub struct ActionRecord {
 pub(super) struct DeferredAdmit {
     pub request: crate::control_plane::gateway::agent::protocol::BeforeActionRequest,
     pub recheck_at_ms: u64,
+    pub remaining: u8,
+    pub admitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,11 +191,15 @@ pub(super) struct PendingDeferredFork {
 pub(crate) struct SessionReusableTool {
     pub branch_id: String,
     pub action_id: String,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
     pub tool_name: String,
     pub arguments: Value,
     pub exit_code: Option<i64>,
     pub is_error: bool,
     pub output_text: String,
+    pub source_truncated: bool,
+    pub preview_truncated: bool,
     pub truncated: bool,
     pub action_reads: Value,
     #[serde(skip)]
@@ -239,6 +250,8 @@ pub(crate) struct ActionFinishedFact {
     pub result: Option<Value>,
     pub evidence: Option<Value>,
     pub tool_calls: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageTotals>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -348,6 +361,8 @@ pub struct BranchRecord {
     pub(crate) execution_position: ExecutionPosition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) chance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) predict_chance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -469,6 +484,8 @@ pub struct ChanceRecord {
     pub operation_id: String,
     pub tool_name: String,
     pub arguments: Value,
+    #[serde(default)]
+    pub(crate) tool_calls: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Value>,
     pub stage: ChanceStage,
@@ -499,6 +516,8 @@ pub struct ChanceRecord {
     pub(crate) deferred_forked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wait: Option<ChanceWait>,
+    #[serde(default)]
+    pub(crate) lazy_evaluated_candidates: BTreeSet<String>,
     #[serde(skip)]
     pub(crate) timing: ChanceTiming,
 }
@@ -686,6 +705,8 @@ pub(crate) struct ModelUsageFact {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub tokens_used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageTotals>,
     pub cost: Option<f64>,
 }
 

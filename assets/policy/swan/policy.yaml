@@ -1,0 +1,64 @@
+version: 1
+language: python
+files: [decisions.py, narrowing.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+requires:
+  models: [deepseek/deepseek-flash]
+policy_model_grant:
+  decisions: [predict]
+  models: [deepseek/deepseek-flash]
+  max_requests: 1
+  timeout_ms: 20000
+
+select:
+  max_active_candidates: 2
+rebalance: false
+
+rules:
+  - name: swan_probe
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      function: admit
+    launch: eager
+    predict:
+      function: predict
+      history: {mode: transcript_tail, max_entries: 12}
+      policy_config:
+        model: deepseek/deepseek-flash
+    extent:
+      function: extent
+    effect:
+      function: effect
+    match:
+      function: match
+      history: {mode: transcript_tail, max_entries: 16}
+      action_io_scope: since_chance
+    dispose: dispose
+  - name: swan_narrow_race
+    admit:
+      include:
+        - {kind: tool, name: read, max_depth: 1}
+        - {kind: tool, name: pytest, max_depth: 1}
+        - {kind: tool, name: web, max_depth: 1}
+        - {kind: tool, name: sql, max_depth: 1}
+        - {kind: tool, name: bash, max_depth: 1}
+        - {kind: tool, name: grep, max_depth: 1}
+        - {kind: tool, name: glob, max_depth: 1}
+      function: admit
+    launch: lazy
+    predict:
+      function: predict
+      history: {mode: transcript_tail, max_entries: 12}
+      policy_config:
+        model: deepseek/deepseek-flash
+    extent:
+      function: extent
+    effect:
+      function: effect
+    match:
+      function: match
+      history: {mode: transcript_tail, max_entries: 16}
+      action_io_scope: since_chance
+    dispose: dispose

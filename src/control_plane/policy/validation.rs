@@ -391,11 +391,16 @@ pub(super) fn validate_model_grant(grant: &super::PolicyModelGrant) -> io::Resul
         "policy_model_grant decisions must be nonempty and unique",
     )?;
     require(
-        !grant.models.is_empty() && grant.models.iter().all(|id| model_id(id)),
+        (!grant.models.is_empty() || !grant.embed_models.is_empty()) && grant.models.iter().all(|id| model_id(id)),
         "policy_model_grant models must use provider/model format",
     )?;
+    require(
+        grant.embed_models.iter().all(|id| model_id(id)),
+        "policy_model_grant embed_models must use provider/model format",
+    )?;
     require((1..=16).contains(&grant.max_requests), "invalid policy_model_grant max_requests")?;
-    require((100..=300_000).contains(&grant.timeout_ms), "invalid policy_model_grant timeout_ms")
+    require((100..=300_000).contains(&grant.timeout_ms), "invalid policy_model_grant timeout_ms")?;
+    require(grant.max_prompt_bytes.is_none_or(|bytes| (1024..=2_097_152).contains(&bytes)), "invalid policy_model_grant max_prompt_bytes")
 }
 
 pub(super) fn validate_binding(

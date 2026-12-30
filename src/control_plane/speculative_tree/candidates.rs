@@ -121,6 +121,7 @@ impl SpeculativeTree {
             transcript_index,
         };
         branch.proposal_id = Some(proposal_id.clone());
+        branch.predict_chance_id = Some(chance_id.to_owned());
         branch.assumption_set = parent_assumptions;
         branch.assumption_set.push(Assumption {
             chance_id: chance_id.to_string(),
@@ -289,6 +290,18 @@ impl SpeculativeTree {
                 .is_some_and(|saved| self.validation_deferred(candidate, saved))
     }
 
+    pub(crate) fn sibling_outputs<'a>(&'a self, candidate: &'a BranchRecord) -> impl Iterator<Item = &'a BranchRecord> {
+        let chance = candidate.chance_id.as_ref()
+            .filter(|id| candidate.predict_chance_id.as_ref() == Some(*id))
+            .and_then(|id| self.chances.get(id));
+        chance.into_iter().flat_map(|chance| &chance.branch_ids)
+            .filter_map(|id| self.branches.get(id))
+            .filter(|branch| branch.branch_id != candidate.branch_id
+                && branch.role == BranchRole::Candidate
+                && branch.chance_id == candidate.chance_id
+                && branch.predict_chance_id == candidate.predict_chance_id)
+    }
+
     pub(crate) fn candidate_model_fact(&self, candidate: &str) -> Option<&ActionFinishedFact> {
         let facts = &self.branches.get(candidate)?.action_facts;
         facts.values().filter(|fact| fact.action_kind == ActionKind::ModelInference)
@@ -445,29 +458,62 @@ impl SpeculativeTree {
     }
 
     pub(super) fn cross_boundary_tool_reuse_due(&self, candidate: &BranchRecord) -> bool {
-        let Some(pending) = self.pending_tool_reuse.as_ref() else { return false };
-        !self.parent_is_in_flight(&pending.parent_branch_id)
+        let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };
+        let Some(parent) = self.chance_parent(candidate) else { return false };
+        let pending = self.pending_tool_reuse.as_ref();
+        !self.parent_is_in_flight(parent)
             && candidate.is_pending_candidate()
             && candidate.is_decidable()
             && candidate.yielded
-            && !pending.evaluated_candidates.contains(&candidate.branch_id)
-            && self.tool_reuse_boundary(candidate).is_some()
-            && pending.tool_calls.iter().any(|call| call["id"].as_str().is_some_and(|id| !pending.claimed_targets.contains(id)))
+            && pending.as_ref().is_none_or(|pending| !pending.evaluated_candidates.contains(&candidate.branch_id))
+            && (pending.is_some() || self.lazy_tool_reuse_chance(parent)
+                .is_none_or(|chance| !chance.lazy_evaluated_candidates.contains(&candidate.branch_id)))
+            && calls.iter().any(|call| call["id"].as_str().is_some_and(|id| {
+                pending.is_none_or(|pending| pending.model_action_id != model_action_id || !pending.claimed_targets.contains(id))
+            }))
             && (candidate.action_facts.values().any(|fact| Self::reusable_tool_source(candidate, fact))
                 || self.sibling_tool_sources(candidate).next().is_some())
     }
 
+    pub(crate) fn lazy_tool_reuse_chance(&self, parent: &str) -> Option<&ChanceRecord> {
+        self.chances.values().find(|chance| {
+            chance.parent_branch_id == parent
+                && chance.speculation_kind == Some(ActionKind::ToolExecution)
+                && chance.authority == AuthorityState::NotRequested
+                && self.chance_waiting_live(chance)
+                && !chance.tool_calls.is_empty()
+        })
+    }
+
     pub(crate) fn tool_reuse_boundary(&self, candidate: &BranchRecord) -> Option<(&str, &[Value])> {
         if candidate.yielded {
-            let pending = self.pending_tool_reuse.as_ref()?;
-            return (!self.task_finishing()
-                && self.transfer_target(candidate, true) == Some(pending.parent_branch_id.as_str())
+            if let Some(pending) = self.pending_tool_reuse.as_ref() {
+                if !self.task_finishing()
+                    && self.transfer_target(candidate, true) == Some(pending.parent_branch_id.as_str())
+                    && !candidate.status.is_discarded()
+                    && !pending.tool_calls.is_empty()
+                {
+                    return Some((&pending.model_action_id, pending.tool_calls.as_slice()));
+                }
+            }
+            if let Some(parent) = self.chance_parent(candidate)
+                && let Some(chance) = self.lazy_tool_reuse_chance(parent)
+                && self.transfer_target(candidate, true) == Some(parent)
                 && !candidate.status.is_discarded()
-                && !pending.tool_calls.is_empty())
-                .then_some((&pending.model_action_id, pending.tool_calls.as_slice()));
+            {
+                return Some((&chance.operation_id, chance.tool_calls.as_slice()));
+            }
         }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
-        let parent = self.transfer_target(candidate, false)?;
+        let parent = self.transfer_target(candidate, candidate.yielded)?;
+        if chance.speculation_kind == Some(ActionKind::ToolExecution)
+            && chance.authority == AuthorityState::NotRequested
+            && !self.task_finishing()
+            && self.authority_branch_id.as_deref() == Some(parent)
+            && self.chance_waiting_live(chance)
+        {
+            return (!chance.tool_calls.is_empty()).then_some((&chance.operation_id, chance.tool_calls.as_slice()));
+        }
         if chance.speculation_kind != Some(ActionKind::ModelInference)
             || chance.authority != AuthorityState::Arrived
             || self.authority_branch_id.as_deref() != Some(parent)
@@ -572,17 +618,19 @@ impl SpeculativeTree {
                 child = parent;
             }
         }
-        let (output_text, truncated) = crate::control_plane::extract_output_text_with_truncated(
+        let (output_text, preview_truncated) = crate::control_plane::extract_output_text_with_truncated(
             result.get("content").unwrap_or(&result["payload"]));
-        let truncated = truncated || [result, &result["details"], &result["payload"]].iter()
-            .any(|fields| fields["truncated"] == true);
+        let source_truncated = [result, &result["details"], &result["payload"]].iter()
+            .any(|fields| fields["truncated"].as_bool() == Some(true));
+        let truncated = source_truncated || preview_truncated;
         let entry = SessionReusableTool {
+            started_at_ms: fact.started_at_ms,
             branch_id: branch_id.to_owned(), action_id: action_id.to_owned(),
             tool_name: result["tool_name"].as_str().unwrap_or_default().to_owned(),
             arguments: result["arguments"].clone(),
             exit_code: crate::control_plane::action_exit_code(result),
             is_error: result["is_error"].as_bool().unwrap_or(fact.status == ActionStatus::Failed),
-            output_text, truncated, action_reads: fact.evidence.as_ref()
+            output_text, source_truncated, preview_truncated, truncated, action_reads: fact.evidence.as_ref()
                 .and_then(|e| e.get("action_reads")).cloned().unwrap_or(Value::Null),
             read_paths, read_dirs, reads_incomplete,
         };

@@ -143,6 +143,8 @@ class RemoteRunnerTest(unittest.TestCase):
             folder = Path(temp)
             credentials = folder/'credentials'
             credentials.mkdir()
+            for adapter in ('pi', 'core'):
+                (folder/'instrumentation'/adapter).mkdir(parents=True)
             supplied = {'auth.json': '{}', 'models.json': '{"providers":{}}'}
             remote.corpus.dump(folder/'live.json', dict(instance='a__b-1', smoke=False, policy='serial-baseline',
                                model='fake', spec_model='fake', timeout=60, remote='193'))
@@ -313,6 +315,31 @@ class RemoteRunnerTest(unittest.TestCase):
                     else:
                         self.assertFalse(os.path.lexists(exported))
 
+    def test_guest_export_keeps_only_current_policy_state_without_symlinks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp).resolve()
+            run = folder/'runs/run-now'
+            run.mkdir(parents=True)
+            remote.corpus.dump(folder/'work/output/metrics.json', dict(run_id=run.name, run_dir=str(run)))
+            state = run.parent/'policy_state'
+            records = state/'memory/runs'
+            records.mkdir(parents=True)
+            current = records/'run-now.json'
+            current.write_text('current')
+            (records/'run-old.json').write_text('old')
+            (state/'linked-policy').symlink_to(records.parent)
+            (state/'linked-runs').mkdir()
+            (state/'linked-runs/runs').symlink_to(records)
+            (state/'linked-file/runs').mkdir(parents=True)
+            (state/'linked-file/runs/run-now.json').symlink_to(current)
+
+            remote.guest_export(folder)
+
+            exported = folder/'export/policy_state'
+            self.assertEqual(list(p.relative_to(exported).as_posix() for p in exported.rglob('*.json')),
+                             ['memory/runs/run-now.json'])
+            self.assertEqual((exported/'memory/runs/run-now.json').read_text(), 'current')
+
     def test_postrun_metadata_install_and_official_score(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -369,7 +396,7 @@ class RemoteRunnerTest(unittest.TestCase):
                 ('custom', root/'override', ('coding', 'serial-baseline')),
             ):
                 with self.subTest(policy=policy, override=override):
-                    args = argparse.Namespace(policy=policy, policy_dir=override, parallel=1,
+                    args = argparse.Namespace(policy=policy, policy_dir=override, policy_state=None, parallel=1,
                                               instances=['a__b-1'], timeout=60, smoke_no_model=True,
                                               model='fake', spec_model='fake', out_dir=root/'out')
 
@@ -393,11 +420,55 @@ class RemoteRunnerTest(unittest.TestCase):
         for policy, override in (('../coding', remote.corpus.ROOT/'assets/policy/coding'),
                                  ('missing-test-policy', None)):
             with (self.subTest(policy=policy), patch.object(remote, 'build') as build):
-                args = argparse.Namespace(policy=policy, policy_dir=override, parallel=1,
+                args = argparse.Namespace(policy=policy, policy_dir=override, policy_state=None, parallel=1,
                                           timeout=60, instances=['a__b-1'], smoke_no_model=True)
                 with self.assertRaisesRegex(ValueError, 'policy'):
                     remote.run_live(Mock(), args)
                 build.assert_not_called()
+
+    def test_live_rejects_invalid_policy_state_before_build(self):
+        from loop import parser
+
+        for name in ('../memory', '..', '/memory', 'other/name', 'white space'):
+            with self.subTest(name=name), patch.object(remote, 'build') as build:
+                args = parser().parse_args(['run-live', '--remote', '193', 'a__b-1', '--policy-state', name])
+                with self.assertRaisesRegex(ValueError, 'invalid --policy-state name'):
+                    remote.run_live(Mock(), args)
+                build.assert_not_called()
+
+    def test_live_copies_named_policy_state_after_creating_namespace(self):
+        from loop import parser
+
+        with tempfile.TemporaryDirectory() as temp:
+            args = parser().parse_args(['run-live', '--remote', '193', 'a__b-1', '--smoke-no-model',
+                                        '--out-dir', temp, '--policy-state', 'memory.astropy'])
+            host = Mock(alias='193')
+            state = remote.BASE/'corpus/policy_state/memory.astropy'
+
+            def check_start(label, cpus, memory, idle, **kwargs):
+                self.assertIn('umask 077', host.run.call_args.args[0])
+                self.assertIn(f'mkdir -p {state}', host.run.call_args.args[0])
+                self.assertEqual(kwargs['mounts'], ())
+
+            def check_metadata(_host, _label, staging, _target, **kwargs):
+                self.assertTrue((staging/'policy_state_in').is_dir())
+                self.assertEqual(remote.corpus.load(staging/'live.json')['policy_state'], args.policy_state)
+
+            host.up.side_effect = check_start
+            host.host_exec.return_value = 'guest-receiver'
+            host.exec.side_effect = OSError('stop after state transfer')
+            with (patch.object(remote, 'build', return_value={'path': '/tmp/bin'}),
+                  patch.object(remote, 'upload', side_effect=check_metadata) as upload):
+                _, info = remote.run_live(host, args)
+            host.up.assert_called_once()
+            upload.assert_called_once()
+            label = host.up.call_args.args[0]
+            target = '/var/tmp/ascout-live/policy_state_in'
+            self.assertEqual(host.host_exec.call_args_list[0].args,
+                             (label, ['tar', '--no-same-owner', '-C', target, '-xf', '-']))
+            host.run.assert_any_call(f'tar -C {state} -cf - . | guest-receiver')
+            self.assertNotIn(f'mkdir -p {target} && ', [call.args[0] for call in host.run.call_args_list])
+            self.assertEqual(info['runs'][0]['error'], 'stop after state transfer')
 
     def test_collect_live_returns_audit_ledgers_and_keeps_full_recording_on_host(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -436,7 +507,7 @@ class RemoteRunnerTest(unittest.TestCase):
 
     def test_live_scores_after_lifecycle_check_then_collects_and_destroys(self):
         args = argparse.Namespace(parallel=1, instances=['a__b-1'], timeout=60, smoke_no_model=True,
-                                  policy='coding', policy_dir=None, model='fake', spec_model='fake')
+                                  policy='coding', policy_dir=None, policy_state=None, model='fake', spec_model='fake')
         for transfer_ok in (True, False):
             with self.subTest(transfer_ok=transfer_ok), tempfile.TemporaryDirectory() as temp:
                 args.out_dir = Path(temp)
@@ -447,7 +518,7 @@ class RemoteRunnerTest(unittest.TestCase):
                 host.down.side_effect = lambda _: calls.append('destroy')
                 host.run.return_value.returncode = 0
 
-                def collect(_host, _session, _target, _label, local):
+                def collect(_host, _session, _target, _label, local, *, policy_state=None):
                     calls.append('collect')
                     if not transfer_ok:
                         raise OSError('transfer failed')

@@ -10,7 +10,7 @@ use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, B
 use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability};
 use crate::control_plane::speculative_tree::{
-    AcceptanceKind, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
+    AcceptanceKind, AuthorityState, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
     BranchDispositionOutcome, MatchOutcome, ToolReuse, ValidationOutcome,
     ValidationVerdict,
 };
@@ -199,7 +199,7 @@ impl SpeculationCoordinator {
         match work {
             ControlOperation::EvaluateBeforeAction(request) => Self::prepare_action(tree, policy, capabilities, request, false, now_ms, None)
                 .map(|input| DispatchedOperation::BeforeAction(Box::new(input))),
-            ControlOperation::EvaluateMidInferenceAdmit(request) => Self::prepare_action(tree, policy, capabilities, request, true, now_ms, None)
+            ControlOperation::EvaluateMidInferenceAdmit(request, ..) => Self::prepare_action(tree, policy, capabilities, request, true, now_ms, None)
                 .map(|input| DispatchedOperation::MidInferenceAdmit(Box::new(input))),
             ControlOperation::Select(ids) => Ok(Self::prepare_select(tree, policy, ids)),
             ControlOperation::Predict(tool) => {
@@ -961,7 +961,10 @@ impl SpeculationCoordinator {
         {
             engine.evaluate_observed(policy, decision, rule_name, data, Some(ModelCapability {
                 models: &grant.models,
+                embed_models: &grant.embed_models,
+                embed: None,
                 requests: grant.max_requests,
+                max_prompt_bytes: grant.max_prompt_bytes,
                 complete: &mut |request, deadline| {
                     let started_at_ms = super::execution::now_ms();
                     let (result, usage) = provider.complete(request, deadline, &self.cancelled);
@@ -1088,16 +1091,25 @@ impl SpeculationCoordinator {
                 .map(|branch| tree.candidate_summary(branch))).collect::<Vec<_>>()),
         );
         ctx.insert("steps_completed".into(), json!(completed_rounds(tree, &tool.branch_id)));
+        let speculation_kind = tree
+            .chances
+            .get(&tool.chance_id)
+            .and_then(|chance| chance.speculation_kind);
+        let legacy_kind = speculation_kind.map(|kind| format!("{kind:?}").to_lowercase());
         let data = json!({
             "chance": {
                 "chance_id": tool.chance_id,
                 "tool_name": tool.tool_name,
                 "arguments": tool.arguments,
-                "kind": tree
-                    .chances
-                    .get(&tool.chance_id)
-                    .and_then(|chance| chance.speculation_kind)
-                    .map(|kind| format!("{kind:?}").to_lowercase()),
+                "kind": legacy_kind,
+                "operation_id": tool.operation_id,
+                "action_kind": speculation_kind,
+                "speculation_kind": speculation_kind,
+                "parent_branch_id": tool.branch_id,
+                "assumption_depth": tree
+                    .branches
+                    .get(&tool.branch_id)
+                    .map_or(0, |branch| branch.assumption_set.len()),
             },
             "assumption_set": assumptions,
             "context": ctx,
@@ -1294,29 +1306,47 @@ impl SpeculationCoordinator {
         let reuse_boundary = tree.tool_reuse_boundary(branch);
         let (proposal_view, candidate_fact, mut candidate_facts, ..) =
             build_candidate_facts_view(tree, branch, chance_id, operation_id, proposal, &policy.ignore_globs);
+        candidate_facts["sibling_outputs"] = Value::Array(tree.sibling_outputs(branch).filter_map(|sibling| {
+            let proposal = tree.branch_proposal(&sibling.branch_id)?;
+            let result = proposal.payload.as_ref().or_else(|| {
+                tree.candidate_model_fact(&sibling.branch_id)?.result.as_ref()
+            }).unwrap_or(&Value::Null);
+            let (output_text, preview_truncated) = content_with_truncated(
+                result.get("content").or_else(|| result.get("payload")).unwrap_or(result),
+            );
+            let source_truncated = [result, &result["details"], &result["payload"]].iter()
+                .any(|value| value["truncated"].as_bool() == Some(true)
+                    || value["source_truncated"].as_bool() == Some(true));
+            Some(json!({"branch_id": sibling.branch_id, "proposal_id": proposal.proposal_id,
+                "provenance": proposal.provenance, "status": sibling.status.status_fields().0,
+                "is_finished": tree.is_candidate_finished(sibling), "output_text": output_text,
+                "source_truncated": source_truncated, "preview_truncated": preview_truncated,
+                "truncated": source_truncated || preview_truncated}))
+        }).collect());
         if reuse_boundary.is_some() {
             let sources: Vec<_> = tree.sibling_tool_sources(branch).map(|(branch_id, fact)| {
                 let result = fact.result.as_ref().unwrap_or(&Value::Null);
-                let (output_text, truncated) = content_with_truncated(
+                let exit_code = crate::control_plane::action_exit_code(result);
+                let (output_text, preview_truncated) = content_with_truncated(
                     result.get("content").unwrap_or(&result["payload"]),
                 );
-                let exit_code = crate::control_plane::action_exit_code(result);
+                let source_truncated = [result, &result["details"], &result["payload"]].iter()
+                    .any(|fields| fields["truncated"].as_bool() == Some(true));
                 json!({"branch_id": branch_id, "action_id": fact.action_id, "status": fact.status,
                     "tool_name": result["tool_name"], "arguments": result["arguments"],
                     "exit_code": exit_code, "is_error": result["is_error"], "output_text": output_text,
-                    "result": {"exit_code": exit_code, "truncated": truncated
-                        || [result, &result["details"], &result["payload"]].iter()
-                            .any(|fields| fields["truncated"].as_bool() == Some(true))}})
+                    "result": {"exit_code": exit_code, "source_truncated": source_truncated,
+                        "preview_truncated": preview_truncated, "truncated": preview_truncated || source_truncated}})
             }).collect();
             candidate_facts["sibling_reusable_tools"] = json!(sources);
             candidate_facts["session_reusable_tools"] = session_tool_facts(tree);
         }
-        let active_tool_batch = tree.pending_tool_reuse.as_ref()
-            .filter(|pending| branch.yielded && parent == Some(pending.parent_branch_id.as_str()));
-        let authority_action = active_tool_batch.map_or(operation_id, |pending| pending.model_action_id.as_str());
-        let reuse_outcome = active_tool_batch.map(|pending| {
-            let id = &pending.model_action_id;
-            let calls = &pending.tool_calls;
+        let active_tool_batch = tree.tool_reuse_boundary(branch)
+            .filter(|_| branch.yielded || chance_id.and_then(|id| tree.chances.get(id)).is_some_and(|c|
+                c.speculation_kind == Some(ActionKind::ToolExecution) && c.authority == AuthorityState::NotRequested))
+            .map(|(model_action_id, tool_calls)| (model_action_id, tool_calls));
+        let authority_action = active_tool_batch.map_or(operation_id, |(id, _)| id);
+        let reuse_outcome = active_tool_batch.map(|(id, calls)| {
             let mut current = parent.and_then(|parent| tree.branches.get(parent))
                 .and_then(|parent| parent.action_facts.get(id))
                 .and_then(|fact| fact.result.as_ref()).and_then(Value::as_object)
@@ -1329,10 +1359,10 @@ impl SpeculationCoordinator {
         let current_chance = chance.filter(|chance| parent == Some(chance.parent_branch_id.as_str()));
         let policy_outcome = reuse_outcome.as_ref().unwrap_or(if current_chance.is_some() { outcome } else { &Value::Null });
         let mut authority_facts = match_facts(tree, parent, authority_action, Some(policy_outcome), None);
-        if let Some(pending) = active_tool_batch {
-            authority_facts["tool_calls"] = json!(pending.tool_calls);
-            authority_facts["claimed_targets"] = json!(pending.tool_calls.iter().filter_map(|call| call["id"].as_str())
-                .filter(|target| !tree.tool_reuse_target_available(&pending.model_action_id, target)).collect::<Vec<_>>());
+        if let Some((model_action_id, tool_calls)) = active_tool_batch {
+            authority_facts["tool_calls"] = json!(tool_calls);
+            authority_facts["claimed_targets"] = json!(tool_calls.iter().filter_map(|call| call["id"].as_str())
+                .filter(|target| !tree.tool_reuse_target_available(model_action_id, target)).collect::<Vec<_>>());
         } else if current_chance.is_none() {
             authority_facts["tool_calls"] = json!([]);
         }
@@ -1873,7 +1903,7 @@ impl SpeculationCoordinator {
                 Some("Promote") if premise_ok && meta.full_acceptance_eligible => DispositionIntent::Promote {
                     notification: action["notification"].as_str().map(str::to_owned),
                 },
-                Some("Promote") => DispositionIntent::Discard,
+                Some("Promote") => DispositionIntent::Discard { notification: None },
                 Some(intent @ ("Salvage" | "Yield")) => {
                     let is_salvage = intent == "Salvage";
                     let part = resolve_partial_acceptance(
@@ -1885,7 +1915,7 @@ impl SpeculationCoordinator {
                         is_salvage && meta.model_output_eligible,
                     )?;
                     match part {
-                        None => DispositionIntent::Discard,
+                        None => DispositionIntent::Discard { notification: None },
                         Some(part) if is_salvage => DispositionIntent::Salvage(part),
                         Some(part) => DispositionIntent::Yield(part, crate::control_plane::speculative_tree::YieldOptions {
                             model: action["model"].as_str().map(str::to_owned),
@@ -1897,13 +1927,15 @@ impl SpeculationCoordinator {
                                     id: result["id"].as_str()?.to_owned(),
                                     files: Vec::new(),
                                     notification: result["notification"].as_str()?.to_owned(),
+                                    include_assistant_text: result["include_assistant_text"].as_bool().unwrap_or(false),
+                                    include_thinking: result["include_thinking"].as_bool().unwrap_or(false),
                                 })
                             }).collect(),
                             candidate_policy_state: action["candidate_policy_state"].as_object().cloned().unwrap_or_default(),
                         }),
                     }
                 }
-                Some("Discard") => DispositionIntent::Discard,
+                Some("Discard") => DispositionIntent::Discard { notification: action["notification"].as_str().map(str::to_owned) },
                 _ => DispositionIntent::Wait,
             };
             resolved.push(intent);
@@ -1921,7 +1953,7 @@ impl SpeculationCoordinator {
                     if p.reuse.is_some() || p.results.iter().any(|r| !r.files.is_empty()) => 2,
                 DispositionIntent::Salvage(_) | DispositionIntent::Yield(..) => 3,
                 DispositionIntent::Wait => 4,
-                DispositionIntent::Discard => 5,
+                DispositionIntent::Discard { .. } => 5,
             }
         };
         let mut order: Vec<usize> = (0..resolved.len()).collect();
@@ -1934,7 +1966,7 @@ impl SpeculationCoordinator {
         let mut claimed_reuse_targets = std::collections::BTreeSet::new();
 
         for idx in order {
-            let current = std::mem::replace(&mut resolved[idx], DispositionIntent::Discard);
+            let current = std::mem::replace(&mut resolved[idx], DispositionIntent::Discard { notification: None });
             resolved[idx] = match current {
                 DispositionIntent::Promote { notification } if promote_winner.is_none() => {
                     let wid = candidates[idx].branch_id.clone();
@@ -1960,7 +1992,7 @@ impl SpeculationCoordinator {
                             && r.files.is_empty()
                             && !candidates[idx].conflicts_with(&r.id, wid)
                     });
-                    if part.results.is_empty() { DispositionIntent::Discard } else { DispositionIntent::Salvage(part) }
+                    if part.results.is_empty() { DispositionIntent::Discard { notification: None } } else { DispositionIntent::Salvage(part) }
                 }
                 DispositionIntent::Salvage(mut part) => {
                     if part.model_output.is_some() && model_output_winner_chance.is_none() {
@@ -1973,7 +2005,7 @@ impl SpeculationCoordinator {
                         &mut writer_branch, &mut accepted_actions, &mut claimed_reuse_targets,
                     );
                     if part.results.is_empty() && part.reuse.is_none() && part.model_output.is_none() {
-                        DispositionIntent::Discard
+                        DispositionIntent::Discard { notification: None }
                     } else {
                         DispositionIntent::Salvage(part)
                     }
@@ -1985,7 +2017,7 @@ impl SpeculationCoordinator {
                         &mut writer_branch, &mut accepted_actions, &mut claimed_reuse_targets,
                     );
                     if proposed_reuse && part.reuse.is_none() && part.results.is_empty() && options == Default::default() {
-                        DispositionIntent::Discard
+                        DispositionIntent::Discard { notification: None }
                     } else {
                         DispositionIntent::Yield(part, options)
                     }
@@ -1996,7 +2028,8 @@ impl SpeculationCoordinator {
                 {
                     DispositionIntent::Wait
                 }
-                _ => DispositionIntent::Discard,
+                DispositionIntent::Discard { notification } => DispositionIntent::Discard { notification },
+                _ => DispositionIntent::Discard { notification: None },
             };
         }
 
@@ -2012,7 +2045,7 @@ impl SpeculationCoordinator {
                 if has_promote && let DispositionIntent::Salvage(part) = &mut intent {
                     part.results.retain(|r| !meta.yielded_action_ids.contains(&r.id));
                     if part.results.is_empty() {
-                        intent = DispositionIntent::Discard;
+                        intent = DispositionIntent::Discard { notification: None };
                     }
                 }
                 let builtin_dispose = if policy.has_global_dispose() {
@@ -2026,7 +2059,7 @@ impl SpeculationCoordinator {
                 let accepted = premise_ok && (full || (!has_promote && matches!(intent, DispositionIntent::Salvage(_))));
                 let verdict = if matches!(intent, DispositionIntent::Wait) {
                     ValidationVerdict::Wait
-                } else if matches!(intent, DispositionIntent::Discard) && builtin_dispose && meta.yielded {
+                } else if matches!(intent, DispositionIntent::Discard { .. }) && builtin_dispose && meta.yielded {
                     ValidationVerdict::Discard
                 } else {
                     meta.verdict.as_str().into()
@@ -2103,7 +2136,8 @@ pub(super) fn candidate_results(
         .into_iter()
         .flat_map(|facts| facts.values())
         .filter(|fact| {
-            matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            (matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+                || fact.action_kind == ActionKind::ModelInference && fact.usage.is_some())
                 && matches!(fact.action_kind, ActionKind::ToolExecution | ActionKind::ModelInference)
         })
         .collect();
@@ -2120,6 +2154,7 @@ pub(super) fn candidate_results(
                 "timestamp_ms": fact.timestamp_ms,
                 "action_kind": fact.action_kind,
                 "started_at_ms": fact.started_at_ms,
+                "usage": fact.usage,
                 "status": fact.status,
                 "exit_code": crate::control_plane::action_exit_code(result),
                 "output_text": output_text,
@@ -2199,6 +2234,10 @@ struct PolicyPartResult {
     id: String,
     files: Option<Vec<String>>,
     notification: String,
+    #[serde(default)]
+    include_assistant_text: bool,
+    #[serde(default)]
+    include_thinking: bool,
 }
 
 fn resolve_partial_acceptance(
@@ -2213,7 +2252,7 @@ fn resolve_partial_acceptance(
     if model_output.is_some() && (!model_output_eligible || reuse_tool_result.is_some()) {
         return Err("invalid model output handoff at the current Authority boundary".into());
     }
-    let mut results = results.into_iter().map(|PolicyPartResult { id, files, notification }| {
+    let mut results = results.into_iter().map(|PolicyPartResult { id, files, notification, include_assistant_text, include_thinking }| {
         let notification_only = files.as_ref().is_some_and(Vec::is_empty);
         if notification_only && !notification.trim().is_empty() && !facts.contains_key(&id)
             && id.split_once(':').is_some_and(|(namespace, source)| {
@@ -2223,7 +2262,7 @@ fn resolve_partial_acceptance(
                 })
             })
         {
-            return Ok(NotifiedResult { id, files: Vec::new(), notification });
+            return Ok(NotifiedResult { id, files: Vec::new(), notification, include_assistant_text, include_thinking });
         }
         let fact = facts.get(&id).filter(|fact| match fact.kind {
             ActionKind::ModelInference => notification_only && fact.status == ActionStatus::Succeeded,
@@ -2250,7 +2289,7 @@ fn resolve_partial_acceptance(
                 path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
             }).collect::<Result<_, _>>()?,
         };
-        Ok::<_, &str>(NotifiedResult { id, files, notification })
+        Ok::<_, &str>(NotifiedResult { id, files, notification, include_assistant_text, include_thinking })
     }).collect::<Result<Vec<_>, _>>()?;
     let mut lost_claim = false;
     let mut retained = Vec::new();
@@ -2282,6 +2321,7 @@ fn resolve_partial_acceptance(
                     results.push(NotifiedResult {
                         id: action.to_owned(), files: Vec::new(),
                         notification: "Matching tool result transferred.".into(),
+                        include_assistant_text: false, include_thinking: false,
                     });
                 }
             }
@@ -2382,7 +2422,8 @@ pub(super) fn recent_completed_actions(
         .map(|branch| &branch.action_facts)
         .into_iter()
         .flat_map(|facts| facts.values())
-        .filter(|fact| fact.action_id != operation && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed))
+        .filter(|fact| fact.action_id != operation && (matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            || fact.action_kind == ActionKind::ModelInference && fact.usage.is_some()))
         .collect();
     facts.sort_by_key(|fact| std::cmp::Reverse((fact.timestamp_ms, &fact.action_id)));
     facts.truncate(max_entries);
@@ -2390,6 +2431,7 @@ pub(super) fn recent_completed_actions(
         let result = fact.result.as_ref().unwrap_or(&Value::Null);
         json!({"action_id": summary(&fact.action_id), "kind": fact.action_kind,
             "timestamp_ms": fact.timestamp_ms, "started_at_ms": fact.started_at_ms, "status": fact.status,
+            "usage": fact.usage,
             "tool_name": result["tool_name"].as_str().map(summary),
             "arguments": result.get("arguments"), "is_error": result.get("is_error"),
             "exit_code": crate::control_plane::action_exit_code(result),
@@ -2404,14 +2446,15 @@ pub(super) fn active_tools(tree: &SpeculativeTree, branch: Option<&str>) -> Vec<
         .map(|(id, action)| json!({"action_id": id, "tool_name": action.name, "arguments": action.arguments, "started_at_ms": action.started_at_ms})).collect()
 }
 
-fn session_tool_facts(tree: &SpeculativeTree) -> Value {
+pub(super) fn session_tool_facts(tree: &SpeculativeTree) -> Value {
     Value::Array(tree.session_reusable_tools.iter().map(|tool| {
         json!({"branch_id": tool.branch_id, "action_id": tool.action_id,
-            "tool_name": tool.tool_name, "arguments": tool.arguments,
+            "tool_name": tool.tool_name, "arguments": tool.arguments, "started_at_ms": tool.started_at_ms,
             "status": if tool.is_error { ActionStatus::Failed } else { ActionStatus::Succeeded },
             "exit_code": tool.exit_code, "is_error": tool.is_error,
             "output_text": tool.output_text,
-            "result": {"exit_code": tool.exit_code, "truncated": tool.truncated},
+            "result": {"exit_code": tool.exit_code, "source_truncated": tool.source_truncated,
+                "preview_truncated": tool.preview_truncated, "truncated": tool.truncated},
             "action_reads": tool.action_reads})
     }).collect())
 }
@@ -2499,7 +2542,7 @@ fn match_facts(
         "model": selected_model,
         "result": selected_result,
         "evidence": selected_evidence.map(compact_evidence),
-        "usage": usage,
+        "usage": fact.and_then(|item| item.usage.as_ref()),
         "tool_calls": selected_tool_calls,
         "pairing": {"operation_id": operation_id, "action_id": selected_action_id, "branch_id": branch_id},
     })
@@ -2931,6 +2974,145 @@ mod partial_acceptance_tests {
 mod policy_span_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn match_only_projects_outputs_from_siblings_in_the_same_predict_batch() {
+        let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/policy/coding/policy.yaml")).unwrap();
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("root", "").unwrap();
+        let chance = tree.admit_chance("root", "inference", "model", None, json!({}), None, Some(1)).unwrap();
+        let other = tree.admit_chance("root", "inference", "model", None, json!({}), None, Some(2)).unwrap();
+        let add = |tree: &mut SpeculativeTree, chance, text: &str| {
+            let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate(chance, None,
+                &json!({"payload":{"content":text, "truncated":true}, "provenance":{"label":"mock"}})).unwrap()
+            else { unreachable!() };
+            branch_id
+        };
+        let candidate = add(&mut tree, &chance, "self");
+        let sibling = add(&mut tree, &chance, "sibling");
+        let outsider = add(&mut tree, &other, "outsider");
+        let lookup = |tree: &SpeculativeTree| {
+            let proposal = tree.branch_proposal(&candidate).unwrap();
+            let mut prepared = SpeculationCoordinator::prepare_match(&policy, tree, &candidate, proposal,
+                "inference", &Value::Null, &Value::Null, 3).unwrap();
+            let mut output = Value::Null;
+            prepared.probe(|_| None, &[], |ctx| output = ctx["candidate"]["sibling_outputs"].clone());
+            output
+        };
+        let outputs = lookup(&tree);
+        assert_eq!(outputs.as_array().unwrap().len(), 1);
+        assert_eq!(outputs[0]["branch_id"], sibling);
+        assert_eq!(outputs[0]["output_text"], "sibling");
+        assert_eq!(outputs[0]["provenance"]["label"], "mock");
+        assert_eq!(outputs[0]["source_truncated"], true);
+        assert_eq!(outputs[0]["preview_truncated"], false);
+        // A candidate moved into this Chance has a different batch of origin.
+        tree.branches.get_mut(&outsider).unwrap().chance_id = Some(chance.clone());
+        tree.chance_mut(&chance).unwrap().branch_ids.push(outsider);
+        assert_eq!(lookup(&tree), outputs);
+    }
+
+    #[test]
+    fn prepare_match_exposes_lazy_tool_calls_to_yielded_candidates() {
+        use crate::control_plane::speculative_tree::lazy_tool_reuse_tree;
+
+        let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/policy/coding/policy.yaml")).unwrap();
+        let (tree, branch_id) = lazy_tool_reuse_tree();
+        assert!(tree.pending_tool_reuse.is_none());
+        let mut work = SpeculationCoordinator::prepare_match(&policy, &tree, &branch_id,
+            tree.branch_proposal(&branch_id).unwrap(), "model", &Value::Null, &Value::Null, 3).unwrap();
+        work.probe(|_| None, &[], |context| {
+            assert_eq!(context["authority"]["tool_calls"], json!([{"id":"target", "name":"bash", "arguments":{}}]));
+        });
+    }
+
+    #[test]
+    fn prepare_match_exposes_lazy_tool_calls_to_candidates_on_the_tool_chance() {
+        use crate::control_plane::speculative_tree::lazy_tool_reuse_tree;
+
+        let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/policy/coding/policy.yaml")).unwrap();
+        let (mut tree, _) = lazy_tool_reuse_tree();
+        let chance_id = tree.lazy_tool_reuse_chance("authority").unwrap().chance_id.clone();
+        let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate(
+            &chance_id, None, &json!({"kind":"tool_result"}),
+        ).unwrap() else { unreachable!() };
+        assert!(!tree.branch(&branch_id).unwrap().yielded);
+        assert!(tree.pending_tool_reuse.is_none());
+        let mut work = SpeculationCoordinator::prepare_match(&policy, &tree, &branch_id,
+            tree.branch_proposal(&branch_id).unwrap(), "target", &Value::Null, &Value::Null, 3).unwrap();
+        work.probe(|_| None, &[], |context| {
+            assert_eq!(context["authority"]["tool_calls"], json!([{"id":"target", "name":"bash", "arguments":{}}]));
+        });
+    }
+
+    #[test]
+    fn physical_pruning_preserves_discard_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("decisions.py"), r#"
+def dispose(candidates):
+    return {candidates[0].branch_id: {'intent': 'Discard', 'notification': 'reason'}}
+"#).unwrap();
+        let path = dir.path().join("policy.yaml");
+        std::fs::write(&path, r#"version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 0}
+rebalance: false
+rules: []
+dispose: dispose
+"#).unwrap();
+        let engine = PolicyEngine::new("/usr/bin/python3".into(), Duration::from_secs(20)).unwrap();
+        let policy = engine.compile(&path).unwrap();
+        let outcome = SpeculationCoordinator::offline().perform_cohort_dispose(&policy, &engine, CohortDisposeInput {
+            parent_branch_id: "root".into(),
+            candidates_json: vec![json!({"branch_id":"candidate", "chance_id":"chance", "is_finished":true, "yielded":false,
+                "match":{"verdict":"incompatible"}, "candidate":{}})],
+            candidates: vec![CohortCandidateMeta {
+                branch_id: "candidate".into(), chance_id: "chance".into(), rule_name: None,
+                verdict: "incompatible".into(), match_policy_error: None, yielded: false, promote_replace: false,
+                yielded_action_ids: Default::default(), full_acceptance_eligible: false,
+                action_writer_conflicts: Default::default(), results: Default::default(), tool_reuse: None,
+                model_output_eligible: false,
+            }],
+            rule_groups: vec![(None, vec![0], Default::default())], global_ctx: None,
+            overlap_checks: vec![], freshness_checks: Default::default(),
+        }).unwrap();
+        assert!(matches!(&outcome[0].outcome.intent,
+            DispositionIntent::Discard { notification: Some(reason) } if reason == "reason"));
+    }
+
+    #[test]
+    fn prepare_predict_populates_chance_protocol_fields() {
+        let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/policy/coding/policy.yaml")).unwrap();
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("root", "").unwrap();
+        let model_chance = tree.admit_chance("root", "model-op", "model", None, json!({}), None, Some(1)).unwrap();
+        let tool_chance = tree.admit_chance("root", "tool-op", "bash", None, json!({"command":"pwd"}), None, Some(2)).unwrap();
+        tree.chance_mut(&model_chance).unwrap().speculation_kind = Some(ActionKind::ModelInference);
+        tree.chance_mut(&tool_chance).unwrap().speculation_kind = Some(ActionKind::ToolExecution);
+
+        for (chance_id, operation_id, expected_kind) in [
+            (model_chance, "model-op", "model_inference"),
+            (tool_chance, "tool-op", "tool_execution"),
+        ] {
+            let prepared = SpeculationCoordinator::prepare_predict(&tree, &policy, &ToolPending {
+                chance_id,
+                branch_id: "root".into(),
+                operation_id: operation_id.into(),
+                tool_name: "action".into(),
+                arguments: json!({}),
+            }).unwrap();
+            let chance = &prepared.data["chance"];
+            assert_eq!(chance["action_kind"], expected_kind);
+            assert_eq!(chance["operation_id"], operation_id);
+            assert_eq!(chance["parent_branch_id"], "root");
+            assert_eq!(chance["assumption_depth"], 0);
+        }
+    }
 
     #[test]
     fn policy_span_result_formats_cohort_dispose_dictionary() {

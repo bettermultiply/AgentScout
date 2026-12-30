@@ -198,6 +198,80 @@ def workspace_shell_boundary(command: str | None) -> bool:
     return inspect(command[start:]) and not stack
 
 
+def is_readonly_bash(command: str | None) -> bool:
+    """Return whether a bash command is composed only of conservative read operations."""
+    if not isinstance(command, str) or not workspace_shell_boundary(command):
+        return False
+    if any(marker in command for marker in ('>', '$(', '`', '<<')):
+        return False
+
+    readonly = frozenset({
+        'cd', 'ls', 'pwd', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg',
+        'find', 'stat', 'file', 'nl', 'cut', 'uniq', 'tr', 'diff', 'which', 'echo', 'true',
+    })
+    git_readonly = frozenset({'status', 'diff', 'log', 'show', 'grep', 'branch', 'rev-parse', 'ls-files'})
+    saw_command = False
+    for words in bash_commands(command):
+        if not words:
+            continue
+        saw_command = True
+        name, *operands = words
+        name = name.rsplit('/', 1)[-1]
+        if name == 'git':
+            if not operands or operands[0] not in git_readonly:
+                return False
+            subcommand = operands[0]
+            args = operands[1:]
+            if any(arg == '--output' or arg.startswith('--output=') for arg in args):
+                return False
+            if subcommand == 'branch':
+                allowed = {
+                    '--list', '-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose',
+                    '--show-current', '--no-color', '--contains', '--no-contains', '--merged',
+                    '--no-merged', '--points-at',
+                }
+                for arg in args:
+                    if arg in allowed or arg.startswith(('--color=', '--format=', '--sort=')):
+                        continue
+                    if arg.startswith('-'):
+                        return False
+                    return False
+        elif name == 'find':
+            if any(arg in ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fls', '-fprint', '-fprint0', '-fprintf') for arg in operands):
+                return False
+        elif name == 'sed':
+            # Require quiet mode before the option terminator so sed only prints selected lines.
+            allowed = {'-n', '--quiet', '--silent'}
+            option_end = operands.index('--') if '--' in operands else len(operands)
+            if not any(arg in allowed for arg in operands[:option_end]) or any(
+                arg not in allowed and arg != '--' and arg.startswith('-') for arg in operands
+            ):
+                return False
+            args = operands[:]
+            while args and args[0] in allowed:
+                args.pop(0)
+            if args and args[0] == '--':
+                args.pop(0)
+            if not args:
+                return False
+            script = args[0]
+            if any(not statement or not re.fullmatch(r'(?:[0-9]+(?:,[0-9$]+)?|\$)p', statement)
+                   for statement in script.split(';')):
+                return False
+        elif name == 'sort':
+            short, long = 'o', '--output'
+            for arg in operands:
+                if arg.startswith('--'):
+                    option = arg.partition('=')[0]
+                    if option != '--' and long.startswith(option):
+                        return False
+                elif arg.startswith('-') and short in arg[1:]:
+                    return False
+        elif name not in readonly:
+            return False
+    return saw_command
+
+
 def check_workspace_effect(effect: EffectAction) -> Effect:
     tool = effect.tool
     args = effect.arguments

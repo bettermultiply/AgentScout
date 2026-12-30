@@ -12,6 +12,15 @@ pub struct ToolReuse {
     pub arguments: Option<serde_json::Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_position: Option<OutputPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_output: Option<DerivedOutput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum DerivedOutput {
+    Text(String),
+    Structured { text: String, #[serde(default)] is_error: bool, #[serde(default)] exit_code: Option<i32> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +94,10 @@ pub struct NotifiedResult {
     pub id: String,
     pub files: Vec<String>,
     pub notification: String,
+    #[serde(default)]
+    pub include_assistant_text: bool,
+    #[serde(default)]
+    pub include_thinking: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,13 +181,28 @@ impl ValidationVerdict {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DispositionIntent {
     Promote { notification: Option<String> },
     Salvage(PartialDisposition),
     Yield(PartialDisposition, YieldOptions),
     Wait,
-    Discard,
+    Discard { notification: Option<String> },
+}
+
+impl Serialize for DispositionIntent {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: serde::Serializer {
+        let value = match self {
+            Self::Promote { notification } => serde_json::json!({"Promote": {"notification": notification}}),
+            Self::Salvage(part) => serde_json::json!({"Salvage": part}),
+            Self::Yield(part, options) => serde_json::json!({"Yield": {"part": part, "options": options}}),
+            Self::Wait => serde_json::json!("Wait"),
+            Self::Discard { notification: None } => serde_json::json!("Discard"),
+            Self::Discard { notification: Some(notification) } => serde_json::json!({"Discard": {"notification": notification}}),
+        };
+        value.serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

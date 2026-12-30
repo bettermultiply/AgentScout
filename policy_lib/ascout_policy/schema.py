@@ -155,10 +155,11 @@ class PolicyState(Mapping[str, Any]):
 
 class Capabilities(Protocol):
     def model_complete(self, request: dict[str, Any]) -> dict[str, Any]: ...
-    def record_read(self, key: str) -> Any: ...
+    def model_embed(self, request: dict[str, Any]) -> dict[str, Any]: ...
+    def record_read(self, key: str, scope: str = 'latest') -> Any: ...
     def record_write(self, key: str, value: Any) -> Any: ...
     def record_delete(self, key: str) -> bool: ...
-    def record_list(self, prefix: str | None = None) -> list[str]: ...
+    def record_list(self, prefix: str | None = None, scope: str = 'all') -> list[str]: ...
 
 
 PerBranch = _PerBranchMap
@@ -202,6 +203,15 @@ def _extract_exit_code(raw: Mapping[str, Any]) -> int | None:
     return None
 
 
+def _truncation_flags(raw: Mapping[str, Any]) -> tuple[bool, bool, bool]:
+    nested = raw.get('result')
+    fields = nested if isinstance(nested, Mapping) else raw
+    legacy = bool(fields.get('truncated', raw.get('truncated', False)))
+    source = bool(fields.get('source_truncated', legacy))
+    preview = bool(fields.get('preview_truncated', False))
+    return source, preview, bool(fields.get('truncated', source or preview))
+
+
 @dataclass(frozen=True, slots=True)
 class ToolRecord:
     action_id: str
@@ -221,6 +231,12 @@ class ToolRecord:
     evidence: Any = None
     source_branch_id: str | None = None
     notification: str | None = None
+    usage: Mapping[str, Any] | None = None
+    branch_id: str | None = None
+    action_reads: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
+    source_truncated: bool = False
+    preview_truncated: bool = False
+    truncated: bool = False
 
     @classmethod
     def _from_raw(cls, raw: Any) -> ToolRecord:
@@ -230,6 +246,7 @@ class ToolRecord:
             return cls('', '', None, None, _EMPTY_MAP, None, '', None, 0, None)
         kind = str(raw.get('kind') or raw.get('action_kind') or raw.get('role') or '')
         tool_name = raw.get('tool_name') or raw.get('name')
+        source_truncated, preview_truncated, truncated = _truncation_flags(raw)
         return cls(
             action_id=str(raw.get('action_id') or ''),
             kind=kind,
@@ -248,6 +265,12 @@ class ToolRecord:
             evidence=raw.get('evidence'),
             source_branch_id=raw.get('source_branch_id'),
             notification=raw.get('notification'),
+            usage=_freeze_map(raw['usage']) if raw.get('usage') is not None else None,
+            branch_id=raw.get('branch_id'),
+            action_reads=_freeze_map(raw.get('action_reads')),
+            source_truncated=source_truncated,
+            preview_truncated=preview_truncated,
+            truncated=truncated,
         )
 
 
@@ -771,20 +794,27 @@ class PendingChance:
     speculation_kind: str | None
     parent_branch_id: str
     rule_name: str | None = None
+    tool_name: str | None = None
+    arguments: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
 
     @classmethod
     def _from_raw(cls, raw: Any) -> PendingChance:
         if isinstance(raw, PendingChance):
             return raw
+        raw = raw or {}
+        name = raw.get('name') or raw.get('tool_name')
+        tool_name = raw.get('tool_name') or raw.get('name')
         return cls(
             chance_id=str(raw.get('chance_id') or ''),
             operation_id=str(raw.get('operation_id') or ''),
             action_kind=str(raw.get('action_kind') or ''),
-            name=raw.get('name'),
+            name=name,
             assumption_depth=int(raw.get('assumption_depth', 0)),
             speculation_kind=raw.get('speculation_kind'),
             parent_branch_id=str(raw.get('parent_branch_id') or ''),
             rule_name=raw.get('rule_name'),
+            tool_name=tool_name,
+            arguments=_freeze_map(raw.get('arguments')),
         )
 
 
@@ -957,6 +987,7 @@ class ProposalView:
     base_chance_id: str | None
     model: str | None = None
     thinking: str | None = None
+    rule_name: str | None = None
 
     @property
     def label(self) -> str | None:
@@ -975,13 +1006,14 @@ class ProposalView:
         if thinking_val is None and isinstance(model_opts, Mapping):
             thinking_val = model_opts.get('thinking')
         return cls(
-            id=str(raw.get('id') or ''),
+            id=str(raw.get('id') or raw.get('proposal_id') or ''),
             payload=raw.get('payload'),
             provenance=_freeze_map(raw.get('provenance')) if raw.get('provenance') is not None else None,
             model_options=_freeze_map(model_opts) if model_opts is not None else None,
             base_chance_id=raw.get('base_chance_id'),
             model=model_val,
             thinking=thinking_val,
+            rule_name=raw.get('rule_name'),
         )
 
 
@@ -1023,6 +1055,34 @@ class MatchResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SiblingOutput:
+    branch_id: str
+    proposal_id: str
+    provenance: Mapping[str, Any] | None
+    status: BranchStatusKind | str | None
+    is_finished: bool
+    output_text: str
+    source_truncated: bool
+    preview_truncated: bool
+    truncated: bool
+
+    @classmethod
+    def _from_raw(cls, raw: Mapping[str, Any]) -> SiblingOutput:
+        source, preview, truncated = _truncation_flags(raw)
+        return cls(
+            branch_id=str(raw['branch_id']),
+            proposal_id=str(raw['proposal_id']),
+            provenance=_freeze_map(raw['provenance']) if raw.get('provenance') is not None else None,
+            status=_enum_opt(BranchStatusKind, raw.get('status')),
+            is_finished=bool(raw.get('is_finished')),
+            output_text=str(raw.get('output_text') or ''),
+            source_truncated=source,
+            preview_truncated=preview,
+            truncated=truncated,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateFacts:
     branch: BranchView
     yielded: bool
@@ -1048,6 +1108,7 @@ class CandidateFacts:
     claimed_targets: tuple[str, ...] = ()
     sibling_reusable_tools: tuple[Mapping[str, Any], ...] = ()
     session_reusable_tools: tuple[Mapping[str, Any], ...] = ()
+    sibling_outputs: tuple[SiblingOutput, ...] = ()
 
     @classmethod
     def _from_raw(cls, raw: Any) -> CandidateFacts:
@@ -1079,6 +1140,7 @@ class CandidateFacts:
             claimed_targets=tuple(raw.get('claimed_targets') or ()),
             sibling_reusable_tools=tuple(_freeze_map(tool) for tool in (raw.get('sibling_reusable_tools') or ())),
             session_reusable_tools=tuple(_freeze_map(tool) for tool in (raw.get('session_reusable_tools') or ())),
+            sibling_outputs=tuple(SiblingOutput._from_raw(item) for item in (raw.get('sibling_outputs') or ())),
         )
 
 
@@ -1093,7 +1155,7 @@ def _disposition_from_raw(raw: Any) -> Disposition | None:
     if intent == 'Promote':
         return Promote(notification=raw.get('notification'))
     if intent == 'Discard':
-        return Discard()
+        return Discard(notification=raw.get('notification'))
     if intent == 'Wait':
         return Wait()
     results = tuple(
@@ -1101,6 +1163,8 @@ def _disposition_from_raw(raw: Any) -> Disposition | None:
             id=str(item['id']),
             notification=str(item['notification']),
             files=tuple(item['files']) if 'files' in item and item['files'] is not None else None,
+            include_assistant_text=bool(item.get('include_assistant_text', False)),
+            include_thinking=bool(item.get('include_thinking', False)),
         )
         for item in (raw.get('results') or ())
     )
@@ -1119,7 +1183,9 @@ def _disposition_from_raw(raw: Any) -> Disposition | None:
             candidate_policy_state=_freeze_map(raw.get('candidate_policy_state')) or None,
             survive_promotion=raw.get('survive_promotion', False), authority_results=tuple(
                 DeliveredResult(id=str(item['id']), notification=str(item['notification']),
-                    files=tuple(item['files']) if item.get('files') is not None else None)
+                    files=tuple(item['files']) if item.get('files') is not None else None,
+                    include_assistant_text=bool(item.get('include_assistant_text', False)),
+                    include_thinking=bool(item.get('include_thinking', False)))
                 for item in (raw.get('authority_results') or ())))
     if intent == 'Salvage':
         mo_raw = raw.get('model_output')
@@ -1269,16 +1335,21 @@ class InFlightContent:
     text: str
     toolcall: str
     truncated: bool
+    source_truncated: bool = False
+    preview_truncated: bool = False
 
     @classmethod
     def _from_raw(cls, raw: Any) -> InFlightContent | None:
         if raw is None or isinstance(raw, InFlightContent):
             return raw
+        source_truncated, preview_truncated, truncated = _truncation_flags(raw)
         return cls(
             thinking=str(raw.get('thinking') or ''),
             text=str(raw.get('text') or ''),
             toolcall=str(raw.get('toolcall') or ''),
-            truncated=bool(raw.get('truncated', False)),
+            truncated=truncated,
+            source_truncated=source_truncated,
+            preview_truncated=preview_truncated,
         )
 
 
@@ -1324,6 +1395,8 @@ class TaskEndMeta:
     workspace: str
     runtime: Mapping[str, Any] | None
     policy_name: str | None
+    authority_actions_truncated: bool = False
+    speculations_truncated: bool = False
 
     @classmethod
     def _from_raw(cls, raw: Any) -> TaskEndMeta:
@@ -1334,6 +1407,8 @@ class TaskEndMeta:
             workspace=str(raw.get('workspace') or ''),
             runtime=_freeze_map(raw.get('runtime')) if raw.get('runtime') is not None else None,
             policy_name=raw.get('policy_name'),
+            authority_actions_truncated=bool(raw.get('authority_actions_truncated', False)),
+            speculations_truncated=bool(raw.get('speculations_truncated', False)),
         )
 
 
@@ -1369,6 +1444,10 @@ class ForkTrigger:
 
 
 class Admit:
+    @staticmethod
+    def admit_and_recheck(ms: int) -> dict[str, Any]:
+        return {'admit': True, 'recheck_after_ms': ms}
+
     @staticmethod
     def recheck(ms: int) -> dict[str, Any]:
         return {'admit': False, 'recheck_after_ms': ms}
@@ -1535,11 +1614,17 @@ class DeliveredResult:
     id: str
     notification: str
     files: Sequence[str] | None = None
+    include_assistant_text: bool = False
+    include_thinking: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {'id': self.id, 'notification': self.notification}
         if self.files is not None:
             out['files'] = list(self.files)
+        if self.include_assistant_text:
+            out['include_assistant_text'] = True
+        if self.include_thinking:
+            out['include_thinking'] = True
         return out
 
 
@@ -1561,6 +1646,7 @@ class ToolReuse:
     target_action_id: str = ''
     arguments: Mapping[str, Any] | None = None
     output_position: str | None = None
+    derived_output: str | Mapping[str, Any] | None = None
 
     @classmethod
     def _from_raw(cls, item: Mapping[str, Any]) -> ToolReuse:
@@ -1569,6 +1655,7 @@ class ToolReuse:
             target_action_id=str(item['target_action_id']),
             arguments=_freeze_map(item['arguments']) if item.get('arguments') is not None else None,
             output_position=item.get('output_position'),
+            derived_output=item.get('derived_output'),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1577,6 +1664,8 @@ class ToolReuse:
             out['arguments'] = dict(self.arguments)
         if self.output_position is not None:
             out['output_position'] = self.output_position
+        if self.derived_output is not None:
+            out['derived_output'] = self.derived_output
         return out
 
 
@@ -1658,8 +1747,13 @@ class Yield:
 
 @dataclass(frozen=True, slots=True)
 class Discard:
+    notification: str | None = None
+
     def to_dict(self) -> dict[str, Any]:
-        return {'intent': 'Discard'}
+        out = {'intent': 'Discard'}
+        if self.notification is not None:
+            out['notification'] = self.notification
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -1702,6 +1796,7 @@ _UNPACKERS: dict[str, Any] = {
     'history': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
     'authority_suffix': lambda val: AuthoritySuffix._from_raw(val),
     'candidate_results': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
+    'session_reusable_tools': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
     'scheduling': lambda val: SchedulingView._from_raw(val),
     'resource_counters': lambda val: ResourceCounters._from_raw(val),
     'result_facts': lambda val: ResultFacts._from_raw(val),
@@ -1737,5 +1832,9 @@ def _unpack_param(decision: str, name: str, data: Mapping[str, Any]) -> Any:
     if decision == 'dispose' and name == 'candidates':
         top_pw = data.get('deferred_fork_post_writes')
         return _LazySeq(val or (), lambda raw: DisposeCandidate._from_raw(raw, top_pw))
+    if decision == 'on_task_end' and name == 'speculations':
+        # Keep these rows as dictionaries for callbacks that read prediction or
+        # disposition by key. Older payloads did not carry a proposal list.
+        return [{'proposals': [], **row} for row in (val or ())]
     unpack = _UNPACKERS.get(name)
     return unpack(val) if unpack is not None else val

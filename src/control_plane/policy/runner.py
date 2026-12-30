@@ -179,6 +179,7 @@ class Capabilities:
     def _call(self, capability, request):
         if not self.active or self.owner != threading.get_ident():
             raise PermissionError('Policy capability expired')
+        request = dict(request)
         send({'type': 'capability', 'request_id': self.request_id,
               'capability': capability, 'request': request})
         reply = self.replies.get()
@@ -191,8 +192,11 @@ class Capabilities:
     def model_complete(self, request):
         return self._call('model_complete', request)
 
-    def record_read(self, key):
-        return self._call('record_read', {'key': key})
+    def model_embed(self, request):
+        return self._call('model_embed', request)
+
+    def record_read(self, key, scope='latest'):
+        return self._call('record_read', {'key': key, 'scope': scope})
 
     def record_write(self, key, value):
         json_value(value)
@@ -201,8 +205,8 @@ class Capabilities:
     def record_delete(self, key):
         return self._call('record_delete', {'key': key})
 
-    def record_list(self, prefix=None):
-        return self._call('record_list', {'prefix': prefix})
+    def record_list(self, prefix=None, scope='all'):
+        return self._call('record_list', {'prefix': prefix, 'scope': scope})
 
 
 def main():

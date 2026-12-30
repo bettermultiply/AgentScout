@@ -88,6 +88,7 @@ impl SpeculativeTree {
                 thinking,
                 text,
                 toolcall,
+                source_truncated,
                 timestamp_ms,
             } => self.handle_action_progress(
                 &task_id,
@@ -103,6 +104,7 @@ impl SpeculativeTree {
                     thinking,
                     text,
                     toolcall,
+                    source_truncated,
                     updated_at_ms: timestamp_ms,
                 },
             ),
@@ -250,6 +252,13 @@ impl SpeculativeTree {
         let (role, discarded) = {
             let branch = self.branch_mut(branch_id)?;
             branch.usage_totals.add_assign(&delta);
+            let usage_totals = usage.as_object().filter(|fields| !fields.is_empty()).map(|_| delta.clone());
+            if let Some(fact) = action_id.as_ref().and_then(|id| branch.action_facts.get_mut(id))
+                && let Some(reported) = &usage_totals
+                && fact.usage.as_ref().is_none_or(|current| reported.output_tokens >= current.output_tokens)
+            {
+                fact.usage = Some(reported.clone());
+            }
             branch.model_usage.push(ModelUsageFact {
                 action_id,
                 model,
@@ -257,6 +266,7 @@ impl SpeculativeTree {
                 finished_at_ms,
                 duration_ms,
                 tokens_used,
+                usage: usage_totals,
                 cost: usage["cost"]["total"].as_f64().filter(|c| c.is_finite()),
             });
             (branch.role, branch.status.is_discarded())
@@ -483,7 +493,24 @@ impl SpeculativeTree {
                 }
             }
         }
+        let usage = (action_kind == ActionKind::ModelInference).then(|| {
+            let reported = result["usage"].as_object().filter(|fields| !fields.is_empty())
+                .map(|_| UsageTotals::from_raw(&result["usage"]))
+                .or_else(|| branch.model_usage.iter().rev().find(|usage| usage.action_id.as_deref() == Some(&action_id))?.usage.clone());
+            let partial_output = branch.active_actions.get(&action_id)
+                .and_then(|action| action.progress.as_ref()?.output_tokens);
+            match (reported, partial_output) {
+                (Some(mut usage), Some(output)) if status == ActionStatus::Cancelled && usage.output_tokens == 0 => {
+                    usage.output_tokens = output;
+                    usage.total_tokens = usage.total_tokens.saturating_add(output);
+                    Some(usage)
+                }
+                (None, Some(output)) => Some(UsageTotals::from_raw(&serde_json::json!({"output":output}))),
+                (reported, _) => reported,
+            }
+        }).flatten();
         let fact = ActionFinishedFact {
+            usage,
             action_id: action_id.clone(), action_kind, status, timestamp_ms, started_at_ms,
             result: Some(result.clone()), evidence: evidence.clone(), tool_calls,
         };
@@ -771,9 +798,22 @@ impl SpeculativeTree {
                 .into_iter()
                 .flatten()
             {
-                content.truncate(content.floor_char_boundary(MAX_PARTIAL_BYTES));
+                let end = content.floor_char_boundary(MAX_PARTIAL_BYTES);
+                progress.source_truncated |= end < content.len();
+                content.truncate(end);
+            }
+            if action.progress.as_ref() == Some(&progress) {
+                return Ok(vec![]);
             }
             action.progress = Some(progress);
+            if action_kind == ActionKind::ModelInference
+                && self.authority_branch_id.as_deref() == Some(branch_id)
+                && !self.rebalance_disabled
+                && (self.branches.values().any(BranchRecord::is_rebalanceable_active)
+                    || self.branches.values().any(|branch| matches!(branch.status, BranchStatus::Blocked(BlockedReason::Rebalanced))))
+            {
+                self.rebalance_epoch = None;
+            }
         }
         Ok(vec![])
     }
@@ -1139,10 +1179,16 @@ impl SpeculativeTree {
                         }
                     }
                 }
+                let lazy_chance_id = self.lazy_tool_reuse_chance(&old)
+                    .filter(|chance| reuse.iter().any(|mapping| chance.tool_calls.iter().any(|call| call["id"] == mapping.target_action_id)))
+                    .map(|chance| chance.chance_id.clone());
                 if let Some(delivered) = yielded {
+                    let mut actions = ControlActions::default();
+                    if let Some(chance_id) = lazy_chance_id.as_deref() {
+                        self.authorize_authority(chance_id, &mut actions)?;
+                    }
                     self.change_status(branch_id, previous_status, "Candidate continues after Yield")?;
                     let chance_id = self.branch(branch_id)?.chance_id.clone().unwrap();
-                    let mut actions = ControlActions::default();
                     self.apply_partial_delivery(branch_id, &chance_id, &delivered, true, false, &mut actions)?;
                     if !self.is_stopping() {
                         actions.commands.extend([self.make_cancel_acceptance(&old)?, self.make_cancel_acceptance(branch_id)?]);
@@ -1153,10 +1199,10 @@ impl SpeculativeTree {
                     return Ok(actions.commands);
                 }
                 if part {
+                    let mut commands = Vec::new();
                     if let Some(model_output) = model_output
                         && let Some(chance_id) = self.branch(branch_id)?.chance_id.clone()
                     {
-                        let mut commands = Vec::new();
                         let mut record = serde_json::json!({
                             "branch_id": branch_id, "validation_id": validation_id,
                             "disposition": "Salvage", "promote_command_id": command_id,
@@ -1184,10 +1230,11 @@ impl SpeculativeTree {
                         }
                     }
                     self.queue_disposition_settlement(branch_id, accepted, "Salvage")?;
-                    // This Promote already applied the salvaged notification and files.
-                    // Release the target before the salvaged candidate's discard and
-                    // cleanup, which can outlast the transfer by seconds.
-                    let mut commands = Vec::new();
+                    if let Some(chance_id) = lazy_chance_id.as_deref() {
+                        let mut authority_actions = ControlActions::default();
+                        self.authorize_authority(chance_id, &mut authority_actions)?;
+                        commands.extend(authority_actions.commands);
+                    }
                     if !self.is_stopping() {
                         commands.push(self.make_cancel_acceptance(&old)?);
                     }
@@ -1541,7 +1588,7 @@ impl SpeculativeTree {
 }
 
 #[cfg(test)]
-mod delivery_tests {
+pub(super) mod delivery_tests {
     use super::*;
     use serde_json::json;
 
@@ -1551,6 +1598,56 @@ mod delivery_tests {
             unreachable!()
         };
         branch_id
+    }
+
+    #[test]
+    fn new_authority_stream_progress_wakes_rebalance_and_preserves_partial_usage() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        let candidate = candidate(&mut tree, "prior");
+        let branch = tree.branch_mut(&candidate).unwrap();
+        branch.status = BranchStatus::Running;
+        branch.execution_state.agent = AgentExecutionState::Running;
+        let run = tree.execution_id().to_owned();
+        tree.handle_action_started(&run, "authority", "model".into(), ActionKind::ModelInference,
+            "model".into(), None, json!({}), 1).unwrap();
+        let progress = InFlightProgress { text: Some("partial answer".into()), output_tokens: Some(3), ..Default::default() };
+        for (disabled, expected) in [(true, Some(4)), (false, Some(4))] {
+            tree.rebalance_disabled = disabled;
+            tree.rebalance_epoch = Some(4);
+            tree.handle_action_progress(&run, "authority", "model", ActionKind::ModelInference, progress.clone()).unwrap();
+            assert_eq!(tree.rebalance_epoch, expected);
+        }
+        tree.handle_action_progress(&run, "authority", "model", ActionKind::ModelInference,
+            InFlightProgress { output_chars: 14, ..progress }).unwrap();
+        assert_eq!(tree.rebalance_epoch, None);
+        let actions = tree.progress(&crate::protocol::contract::RuntimeCapabilities::default()).unwrap();
+        assert!(actions.operations.iter().any(|(_, op)| matches!(op, ControlOperation::Rebalance)));
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: run, branch_id: "authority".into(), action_id: "model".into(),
+            action_kind: ActionKind::ModelInference, status: ActionStatus::Cancelled,
+            result: json!({}), evidence: None, timestamp_ms: 12,
+        }).unwrap();
+        let usage = tree.branches["authority"].action_facts["model"].usage.as_ref().unwrap();
+        assert_eq!(usage.output_tokens, 3);
+    }
+
+    #[test]
+    fn authority_stream_progress_wakes_rebalance_with_only_paused_candidates() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        let candidate = candidate(&mut tree, "prior");
+        tree.branch_mut(&candidate).unwrap().status = BranchStatus::Blocked(BlockedReason::Rebalanced);
+        assert!(!tree.branches.values().any(BranchRecord::is_rebalanceable_active));
+        let run = tree.execution_id().to_owned();
+        tree.handle_action_started(&run, "authority", "model".into(), ActionKind::ModelInference,
+            "model".into(), None, json!({}), 1).unwrap();
+        tree.rebalance_epoch = Some(tree.epoch);
+        tree.handle_action_progress(&run, "authority", "model", ActionKind::ModelInference,
+            InFlightProgress { text: Some("partial answer".into()), ..Default::default() }).unwrap();
+        assert_eq!(tree.rebalance_epoch, None);
+        let actions = tree.progress(&crate::protocol::contract::RuntimeCapabilities::default()).unwrap();
+        assert!(actions.operations.iter().any(|(_, op)| matches!(op, ControlOperation::Rebalance)));
     }
 
     #[test]
@@ -1569,6 +1666,7 @@ mod delivery_tests {
         candidate_state.yielded = true;
         candidate_state.execution_state.agent = AgentExecutionState::Running;
         tree.branch_mut("authority").unwrap().action_facts.insert("inference".into(), ActionFinishedFact {
+            usage: None,
             action_id: "inference".into(), action_kind: ActionKind::ModelInference,
             status: ActionStatus::Succeeded, timestamp_ms: 150, started_at_ms: None,
             result: Some(json!({"content":[{"type":"text", "text":"Not a tool result"}]})),
@@ -1580,6 +1678,7 @@ mod delivery_tests {
             ("bash-1", "bash", json!({"command":"git status --short"}), ActionStatus::Failed),
         ] {
             tree.branch_mut("authority").unwrap().action_facts.insert(id.into(), ActionFinishedFact {
+                usage: None,
                 action_id: id.into(), action_kind: ActionKind::ToolExecution,
                 status, timestamp_ms: 200, started_at_ms: None,
                 result: Some(json!({"tool_name":tool,"arguments":arguments,"content":"complete result"})),
@@ -1589,7 +1688,7 @@ mod delivery_tests {
         assert!(tree.candidate_due(&branch));
         let options = YieldOptions {
             authority_results: ["read-1", "bash-1", "not-completed", "inference"].into_iter().map(|id| NotifiedResult {
-                id:id.into(), files:Vec::new(), notification:"Authority result".into(),
+                id:id.into(), files:Vec::new(), notification:"Authority result".into(), include_assistant_text: false, include_thinking: false,
             }).collect(),
             ..Default::default()
         };
@@ -1693,7 +1792,7 @@ mod delivery_tests {
                 assert!(tree.candidate_due(&sibling));
                 let mut actions = ControlActions::default();
                 let part = PartialDisposition { results: vec![NotifiedResult {
-                    id: "observation".into(), notification: "Read-only observation".into(), files: vec![],
+                    id: "observation".into(), notification: "Read-only observation".into(), files: vec![], include_assistant_text: false, include_thinking: false,
                 }], ..Default::default() };
                 assert!(tree.apply_partial_delivery(&sibling, &old_chance, &part, true, true, &mut actions).unwrap());
                 assert!(matches!(actions.commands.as_slice(), [AgentCommand::ResolvePending { branch_id, .. }] if branch_id == &winner));
@@ -1797,7 +1896,7 @@ mod delivery_tests {
         tree.create_authority("authority", "").unwrap();
         let sibling = candidate(&mut tree, "fallback-model");
         let winner = candidate(&mut tree, "fallback-model");
-        let part = PartialDisposition { results: vec![NotifiedResult { id: "remaining".into(), files: vec![], notification: "new".into() }],
+        let part = PartialDisposition { results: vec![NotifiedResult { id: "remaining".into(), files: vec![], notification: "new".into(), include_assistant_text: false, include_thinking: false }],
             reuse: None, model_output: None };
         tree.pending_post_promote.insert(winner.clone(), vec![PostPromoteFollowup {
             branch_id: sibling.clone(), part: part.clone(), validation_id: 17,
@@ -1827,6 +1926,7 @@ mod delivery_tests {
             record.yielded = true;
             for &id in actions {
                 record.action_facts.insert(id.into(), ActionFinishedFact {
+                    usage: None,
                     action_id: id.into(), action_kind: ActionKind::ToolExecution,
                     status: ActionStatus::Succeeded, timestamp_ms: 1, started_at_ms: None,
                     result: Some(json!({"tool_name":"bash"})), evidence: None, tool_calls: None,
@@ -1926,9 +2026,10 @@ mod delivery_tests {
         branch.yielded = true;
         assert!(tree.pending_candidates().contains(&other));
         tree.session_reusable_tools.push_back(SessionReusableTool {
+            started_at_ms: None,
             branch_id: donor.clone(), action_id: "a".into(), tool_name: "bash".into(),
             arguments: json!({"command":"pytest"}), exit_code: Some(0), is_error: false,
-            output_text: "ok".into(), truncated: false,
+            output_text: "ok".into(), source_truncated: false, preview_truncated: false, truncated: false,
             action_reads: json!({"paths":["/work/a"],"truncated":true}),
             read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(), reads_incomplete: true,
         });
@@ -2040,14 +2141,16 @@ mod delivery_tests {
             let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
             tree.create_authority("authority", "").unwrap();
             tree.session_reusable_tools.push_back(SessionReusableTool {
+                started_at_ms: None,
                 branch_id: "old".into(), action_id: "test".into(), tool_name: "bash".into(),
                 arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: String::new(),
-                truncated: false, action_reads: Value::Null, read_paths: BTreeSet::from(["/work/a".into()]),
+                source_truncated: false, preview_truncated: false, truncated: false, action_reads: Value::Null, read_paths: BTreeSet::from(["/work/a".into()]),
                 read_dirs: BTreeSet::new(), reads_incomplete: false,
             });
             let mut evidence = json!({"action_writes":{"paths":["/work/a"],"truncated":true}});
             if let Some(flag) = flag { evidence["workspace_unchanged"] = flag; }
             tree.branch_mut("authority").unwrap().action_facts.insert("stash".into(), ActionFinishedFact {
+                usage: None,
                 action_id: "stash".into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
                 timestamp_ms: 20, started_at_ms: None, result: None, tool_calls: None, evidence: Some(evidence),
             });
@@ -2060,9 +2163,10 @@ mod delivery_tests {
     fn session_cache_evicts_intersecting_writes_but_keeps_disjoint_writes() {
         let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
         tree.session_reusable_tools.push_back(SessionReusableTool {
+            started_at_ms: None,
             branch_id: "old".into(), action_id: "a".into(), tool_name: "bash".into(),
             arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: "".into(),
-            truncated: false, action_reads: json!({}),
+            source_truncated: false, preview_truncated: false, truncated: false, action_reads: json!({}),
             read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(), reads_incomplete: false,
         });
         tree.create_authority("authority", "").unwrap();
@@ -2079,12 +2183,149 @@ mod delivery_tests {
             (overlap, "/work/a", vec![]),
         ] {
             tree.branch_mut(&donor).unwrap().action_facts.insert(path.into(), ActionFinishedFact {
+                usage: None,
                 action_id: path.into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
                 timestamp_ms: 20, started_at_ms: None, result: None, tool_calls: None,
                 evidence: Some(json!({"action_writes":{"paths":[path],"truncated":false}})),
             });
             tree.change_authority(&donor).unwrap();
             assert_eq!(tree.session_reusable_tools.iter().map(|tool| tool.action_id.as_str()).collect::<Vec<_>>(), retained);
+        }
+    }
+
+    pub(crate) fn lazy_tool_reuse_tree() -> (SpeculativeTree, String) {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        let model_chance = tree.admit_chance("authority", "model", "model", None, json!({}), None, Some(1)).unwrap();
+        let AgentCommand::StartCandidate { branch_id: winner, .. } = tree.create_candidate(&model_chance, None, &json!({"kind":"predicted_tool_calls"})).unwrap() else { unreachable!() };
+        {
+            let branch = tree.branch_mut(&winner).unwrap();
+            branch.status = BranchStatus::Finished;
+            branch.execution_state.agent = AgentExecutionState::Stopped;
+            branch.yielded = true;
+            branch.environment_id = Some("winner-env".into());
+            branch.action_facts.insert("source".into(), ActionFinishedFact {
+                usage: None, action_id: "source".into(), action_kind: ActionKind::ToolExecution,
+                status: ActionStatus::Succeeded, timestamp_ms: 2, started_at_ms: None,
+                result: Some(json!({"tool_name":"bash", "content":"source result"})), evidence: None, tool_calls: None,
+            });
+        }
+        let model = tree.chance_mut(&model_chance).unwrap();
+        model.speculation_kind = Some(ActionKind::ModelInference);
+        model.authority = AuthorityState::Arrived;
+        model.authority_outcome = Some(json!({"tool_calls": []}));
+        tree.register_action("authority", "target".into(), ActionRecord {
+            action_kind: ActionKind::ToolExecution, name: "bash".into(), parent_action_id: None,
+            arguments: Some(json!({})), started_at_ms: None, progress: None,
+        }).unwrap();
+        let lazy = tree.admit_chance("authority", "target", "bash", None, json!({}), None, Some(3)).unwrap();
+        assert_eq!(tree.chance(&lazy).unwrap().authority, AuthorityState::NotRequested);
+        let boundary = tree.tool_reuse_boundary(tree.branch(&winner).unwrap()).unwrap();
+        assert_eq!(boundary.0, "target");
+        assert_eq!(boundary.1[0]["id"], "target");
+        assert!(tree.cross_boundary_tool_reuse_due(tree.branch(&winner).unwrap()));
+        (tree, winner)
+    }
+
+    #[test]
+    fn progress_matches_yielded_candidate_at_lazy_tool_boundary() {
+        let (mut tree, winner) = lazy_tool_reuse_tree();
+        assert!(tree.pending_tool_reuse.is_none());
+
+        let actions = tree.progress(&crate::protocol::contract::RuntimeCapabilities::default()).unwrap();
+
+        assert!(actions.operations.iter().any(|(_, operation)| matches!(operation,
+            ControlOperation::Match(branch_id) if branch_id == &winner)));
+    }
+
+    #[test]
+    fn empty_yield_does_not_dispose_again_at_the_same_lazy_boundary() {
+        let (mut tree, winner) = lazy_tool_reuse_tree();
+        let caps = crate::protocol::contract::RuntimeCapabilities::default();
+        let match_id = tree.progress(&caps).unwrap().operations.into_iter().find_map(|(id, op)|
+            matches!(op, ControlOperation::Match(branch) if branch == winner).then_some(id)).unwrap();
+        let matched = serde_json::from_value(json!({"verdict":"incompatible"})).unwrap();
+        tree.complete_work(match_id, Ok(ControlResult::Match(matched))).unwrap();
+        let dispose_id = tree.progress(&caps).unwrap().operations.into_iter().find_map(|(id, op)|
+            matches!(op, ControlOperation::Dispose(parent, branches) if parent == "authority" && branches == [winner.clone()]).then_some(id)).unwrap();
+        let outcome = BranchDispositionOutcome { branch_id: winner.clone(), outcome: ValidationOutcome {
+            compatible: false, verdict: "incompatible".into(), validated_at_ms: None, validation_duration_ms: None,
+            intent: DispositionIntent::Yield(PartialDisposition::default(), YieldOptions::default()),
+            audit: None, policy_error: None,
+        }};
+        tree.complete_work(dispose_id, Ok(ControlResult::Dispositions(vec![outcome]))).unwrap();
+        assert!(tree.lazy_tool_reuse_chance("authority").unwrap().lazy_evaluated_candidates.contains(&winner));
+        assert!(!tree.cross_boundary_tool_reuse_due(tree.branch(&winner).unwrap()));
+        assert!(!tree.progress(&caps).unwrap().operations.iter().any(|(_, op)|
+            matches!(op, ControlOperation::Match(branch) if branch == &winner)
+            || matches!(op, ControlOperation::Dispose(_, branches) if branches.contains(&winner))));
+    }
+
+    #[test]
+    fn lazy_tool_boundary_releases_pending_tool_after_salvage_reuse() {
+        assert_lazy_tool_reuse_releases_pending_tool(false);
+    }
+
+    #[test]
+    fn lazy_tool_boundary_releases_pending_tool_after_yield_reuse() {
+        assert_lazy_tool_reuse_releases_pending_tool(true);
+    }
+
+    fn assert_lazy_tool_reuse_releases_pending_tool(yielded: bool) {
+        let (mut tree, winner) = lazy_tool_reuse_tree();
+        let reuse: ToolReuse = serde_json::from_value(json!({
+            "sources":[{"action_id":"source"}], "target_action_id":"target",
+            "model_action_id":"target", "derived_output":"reused output"
+        })).unwrap();
+        let part = PartialDisposition { results: vec![], reuse: Some(vec![reuse.clone()]), model_output: None };
+        let outcome = BranchDispositionOutcome { branch_id: winner.clone(), outcome: ValidationOutcome {
+            compatible: false, verdict: "incompatible".into(), validated_at_ms: None, validation_duration_ms: None,
+            intent: if yielded { DispositionIntent::Yield(part.clone(), YieldOptions::default()) } else { DispositionIntent::Salvage(part.clone()) },
+            audit: None, policy_error: None,
+        }};
+        let mut actions = ControlActions::default();
+        tree.schedule(ControlOperation::Dispose("authority".into(), vec![winner.clone()]), &mut actions);
+        let (work_id, _) = actions.operations.pop().unwrap();
+        let actions = tree.complete_work(work_id, Ok(ControlResult::Dispositions(vec![outcome]))).unwrap();
+        assert_eq!(tree.pending_acceptance.as_ref().map(|pending| &pending.branch_id), Some(&winner));
+        assert!(actions.commands.iter().any(|command| matches!(command,
+            AgentCommand::PrepareAcceptance { branch_id, reuse_tool_result: Some(mappings), .. }
+                if branch_id == &winner && mappings[0]["target_action_id"] == "target")));
+        tree.pending_acceptance.as_mut().unwrap().stage = AcceptanceStage::Committing {
+            outcome: Acceptance::PartResults { results: vec![] }, kept_source_environment: false,
+            previous_status: BranchStatus::Finished, accepted: !yielded, yielded: yielded.then_some(part),
+            reuse: vec![reuse], model_output: None, validation_id: work_id, yield_options: YieldOptions::default(),
+        };
+        let commands = tree.apply_command_result(&winner, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
+        assert!(commands.iter().any(|command| matches!(command,
+            AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
+                if branch_id == "authority" && operation_id == "target" && outcome["phase"] == "execute")));
+    }
+
+    #[test]
+    fn unrelated_reuse_does_not_release_a_lazy_tool() {
+        for yielded in [false, true] {
+            let (mut tree, winner) = lazy_tool_reuse_tree();
+            let reuse = serde_json::from_value(json!({
+                "sources":[{"action_id":"source"}], "target_action_id":"other-target",
+                "model_action_id":"other-model", "derived_output":"reused output"
+            })).unwrap();
+            // The adapter acknowledged reuse at a different boundary.
+            tree.pending_acceptance = Some(PendingAcceptance {
+                branch_id: winner.clone(), interrupted: false, reuse_source_branches: BTreeSet::new(),
+                stage: AcceptanceStage::Committing {
+                    outcome: Acceptance::PartResults { results: vec![] }, kept_source_environment: false,
+                    previous_status: BranchStatus::Finished, accepted: !yielded,
+                    yielded: yielded.then(PartialDisposition::default), reuse: vec![reuse],
+                    model_output: None, validation_id: 1, yield_options: YieldOptions::default(),
+                },
+            });
+            let commands = tree.apply_command_result(&winner, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
+            assert!(!commands.iter().any(|command| matches!(command,
+                AgentCommand::ResolvePending { branch_id, operation_id, .. }
+                    if branch_id == "authority" && operation_id == "target")), "yielded={yielded}");
+            assert_eq!(tree.lazy_tool_reuse_chance("authority").unwrap().authority, AuthorityState::NotRequested);
         }
     }
 
