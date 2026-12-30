@@ -25,6 +25,7 @@ export type ToolReuseMapping = {
     model_action_id?: string;
     arguments?: unknown;
     output_position?: 'before' | 'after' | 'pipe';
+    derived_output?: string | {text: string; is_error?: boolean; exit_code?: number};
 };
 
 export function reusedToolText(content: readonly { type: string; text?: string }[]): string {

@@ -24,7 +24,7 @@ import {environmentTools} from './tools.ts';
 import {withWorkspaceFingerprint, workspaceFingerprintCommand, workspaceFingerprintOutput} from './workspace-fingerprint.ts';
 import { Interaction } from './interaction.ts';
 import { RetainedToolResults } from './retained-tool-results.ts';
-import { packReuseSources, reuseSourceIds, type ToolReuse } from './tool-reuse.ts';
+import { prepareReusedToolResult as prepareToolReuse, reuseSourceIds, type ToolReuse } from './tool-reuse.ts';
 
 const root = process.env.ASCOUT_PI_ROOT;
 if (!root) throw Error('ASCOUT_PI_ROOT is required');
@@ -349,6 +349,7 @@ async function stopSession(branch) {
         await report({message:'adapter_capability_gap',branch_id:branch,capability:'notification',status:'failed',reason:String(error)})
             .catch(() => {});
     }
+    pendingToolNames.delete(branch);
     session?.dispose();sessions.delete(branch);modelActions.delete(branch);
     transcriptScans.delete(branch);
     transcriptQueues.delete(branch);
@@ -434,6 +435,7 @@ let authority = tree.authority;
 const host = createHost({socketPath, agentId, taskId, serviceName: 'ascout-pi'});
 const {ascProxy, access, report, finishActions, toolContext} = host;
 const {gate, actions} = access;
+const pendingToolNames = new Map<string, Map<string, string>>();
 const key = (branch, operation) => JSON.stringify([branch,operation]);
 const text = value => typeof value==='string'?value:JSON.stringify(value);
 
@@ -715,6 +717,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     const toolNames = [];
     const toolNamesByIndex = new Map();
     const content = {thinking: '', text: '', toolcall: ''};
+    let sourceTruncated = false;
     let outputChars = 0;
     let lastReportAt = 0;
     let lastReportedChars = 0;
@@ -749,10 +752,13 @@ async function beforeModelInference(branch, modelValue, context, signal) {
         }
         const delta = typeof event.delta === 'string' ? event.delta : '';
         outputChars += delta.length;
-        const appended = (separator + delta).slice(0, MAX_PARTIAL_CHARS - content[phase].length);
+        const chunk = separator + delta;
+        const appended = chunk.slice(0, MAX_PARTIAL_CHARS - content[phase].length);
+        const newlyTruncated = !sourceTruncated && appended.length < chunk.length;
+        sourceTruncated ||= newlyTruncated;
         content[phase] += appended;
         const now = Date.now();
-        if (phaseChanged || newToolName || ((delta || appended)
+        if (phaseChanged || newToolName || newlyTruncated || ((delta || appended)
             && (now - lastReportAt >= MIN_INTERVAL_MS || outputChars - lastReportedChars >= MIN_CHAR_DELTA))) {
             lastReportAt = now;
             lastReportedChars = outputChars;
@@ -764,11 +770,13 @@ async function beforeModelInference(branch, modelValue, context, signal) {
                 action_kind: 'model_inference',
                 output_chars: outputChars,
                 approx_tokens: Math.ceil(outputChars / 4),
+                output_tokens: event.partial?.usage?.output || undefined,
                 phase,
                 tool_names: [...toolNames],
                 thinking: content.thinking || undefined,
                 text: content.text || undefined,
                 toolcall: content.toolcall || undefined,
+                source_truncated: sourceTruncated,
                 timestamp_ms: now,
             });
         }
@@ -833,9 +841,12 @@ function ensureToolWrapped(tool) {
 
 function install(session,branch) {
     const before=session.agent.beforeToolCall, after=session.agent.afterToolCall;
+    const toolNames = new Map<string, string>();
+    pendingToolNames.set(branch, toolNames);
     session.agent.beforeToolCall=async(context,signal)=>{
         if(cancelled.has(branch))throw Error('Tool cancelled');
         const hookKey=key(branch,context.toolCall.id);
+        toolNames.set(context.toolCall.id, context.toolCall.name);
         try {
         await gate.waitUntilClear(branch, signal, 'tool', ['rebalanced', 'extent_reached', 'effect_gate']);
         await ascProxy.ensureEnvironment(branch, signal);
@@ -894,6 +905,8 @@ function install(session,branch) {
             simulatedTools.delete(hookKey);
             pendingForkTriggers.delete(hookKey);
             throw error;
+        } finally {
+            toolNames.delete(context.toolCall.id);
         }
     };
     session.agent.afterToolCall=async(context,signal)=>{
@@ -971,7 +984,7 @@ function install(session,branch) {
                         || (branch === authority && tool_calls.some(call => retainedToolResults.hasTool(call.name))));
                     if (arbitration_waiting) gate.block(branch, 'result_arbitration', action.action_id);
                     const evidence = {tool_calls, arbitration_waiting, ...(action.reusedModelOutput ? {reused_model_output: true} : {})};
-                    void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status,result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence,timestamp_ms:Date.now()});
+                    void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status,result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`,usage:event.message.usage},evidence,timestamp_ms:Date.now()});
                 }
                 const started_at_ms=Number.isFinite(event.message.timestamp)?event.message.timestamp:(action?.started_at_ms??Date.now());
                 const duration_ms=Number.isFinite(event.message.durationMs)?event.message.durationMs:Math.max(0,Date.now()-started_at_ms);
@@ -1005,7 +1018,8 @@ async function runCheckpointTools(session, branch, assistant) {
     }
 }
 
-function partialMessages(source, id) {
+function partialMessages(source, id, options = {}) {
+    const {include_assistant_text = false, include_thinking = false} = options;
     const checkpoint = checkpoints.get(key(source,id));
     const history = sessions.get(source)?.messages ?? [];
     const tool = history.findLast(message => message.role === 'toolResult' && message.toolCallId === id)
@@ -1014,7 +1028,12 @@ function partialMessages(source, id) {
         const assistant = history.findLast(message => message.role === 'assistant'
             && message.content.some(part => part.type === 'toolCall' && part.id === id));
         const call = assistant?.content.find(part => part.type === 'toolCall' && part.id === id);
-        if (call) return structuredClone([{...assistant, content:[call]}, tool]);
+        if (call) {
+            const retained = assistant.content.filter(part =>
+                part === call || (include_assistant_text && part.type === 'text')
+                    || (include_thinking && part.type === 'thinking'));
+            return structuredClone([{...assistant, content:retained}, tool]);
+        }
     }
     const assistant = checkpoint?.assistant;
     const content = assistant?.content.filter(part => part.type === 'text');
@@ -1030,7 +1049,7 @@ function appendPartialResults(parent, command?, source?) {
             .filter(item => item.branch_id === source).map(item => item.action_id));
         for (const item of command.results ?? []) {
             if (!reused.has(item.id)) queue.push({id:item.id, notification:item.notification,
-                messages:partialMessages(source, item.id), commandId:command.command_id, source});
+                messages:partialMessages(source, item.id, item), commandId:command.command_id, source});
         }
         if (command.notification !== undefined) queue.push({notification:command.notification, commandId:command.command_id});
     }
@@ -1069,33 +1088,12 @@ function reusedToolResult(branch: string, action: string): ToolResultMessage | u
 
 function prepareReusedToolResult(branch: string, parent: string, mapping: ToolReuse, commandId: string) {
     const {target_action_id, model_action_id} = mapping;
-    const target = checkpoints.get(key(parent, model_action_id))?.assistant?.content.find(
+    const checkpointTarget = checkpoints.get(key(parent, model_action_id))?.assistant?.content.find(
         part => part.type === 'toolCall' && part.id === target_action_id);
-    if (!gate.has(parent, 'result_arbitration', model_action_id) || !target
-        || (mapping.output_position === 'pipe' && (target.type !== 'toolCall' || target.name !== 'bash'))) {
-        throw Error('Accepted tool result pairing unavailable');
-    }
-    const ids = reuseSourceIds(branch, mapping);
-    const sources = ids.map(id => {
-        const result = reusedToolResult(id.branch_id, id.action_id);
-        if (!result || (mapping.output_position === 'before' && result.isError)) {
-            throw Error('Accepted tool result pairing unavailable');
-        }
-        return {...id, result};
+    return prepareToolReuse(branch, parent, mapping, commandId, {
+        actions, toolNames: pendingToolNames.get(parent), checkpointTarget,
+        arbitrating: gate.has(parent, 'result_arbitration', model_action_id), result: reusedToolResult,
     });
-    const remainder = mapping.arguments ? mapping : undefined;
-    if (!mapping.arguments && ids.length === 1) {
-        return {source: {...structuredClone(sources[0].result), toolCallId: target_action_id}, remainder,
-            origin: {command_id:commandId, sources:ids}};
-    }
-    // Snapshot into the Authority cache before acknowledging Promote: donors can now be released.
-    const packed = packReuseSources(sources);
-    const {timestamp} = sources[0].result;
-    const source: ToolResultMessage | undefined = packed === undefined ? undefined : {
-        role:'toolResult', toolCallId:target_action_id, toolName:target.name, timestamp,
-        content:[{type:'text', text:packed}], isError:sources.some(item => item.result.isError),
-    };
-    return {source, packed, remainder, origin: {command_id:commandId, sources:ids}};
 }
 
 async function runBuiltIn(session, branch, name, argument) {
@@ -1666,11 +1664,20 @@ async function handle(command) {
         default:throw Error(`Unknown command ${command.command}`);
     }
 }
+function resolvePolicyModel(provider: string, modelId: string) {
+    const registered = modelRuntime.getModel(provider, modelId);
+    if (registered !== undefined) return registered;
+    const resolved = resolveCliModel({ cliModel: `${provider}/${modelId}`, cliThinking: thinkingLevel, modelRuntime });
+    if (resolved.error || resolved.model?.provider !== provider || resolved.model.id !== modelId) return;
+    // Pi can synthesize an exact ID for any unknown model. Only reuse it if Pi is already configured to run it.
+    if (resolved.warning) return model?.provider === provider && model.id === modelId ? model : undefined;
+    return resolved.model;
+}
 const driver: ProductDriver = {
     async models(required) {
         return required.filter(id => {
             const slash = id.indexOf('/');
-            return modelRuntime.getModel(id.slice(0, slash), id.slice(slash + 1)) !== undefined;
+            return slash > 0 && resolvePolicyModel(id.slice(0, slash), id.slice(slash + 1)) !== undefined;
         });
     },
     async replayEffect(branch, operation, name, args, signal) {
@@ -1683,7 +1690,7 @@ const driver: ProductDriver = {
         if (result?.isError) throw Error('Host tool reported a replay error');
     },
     async completeModel(request, signal) {
-        const model = modelRuntime.getModel(request.provider, request.model);
+        const model = resolvePolicyModel(request.provider, request.model);
         if (!model) throw Error('Policy model unavailable');
         const result = await modelRuntime.complete(model,
             {messages: [{role: 'user', content: request.prompt, timestamp: Date.now()}]},
