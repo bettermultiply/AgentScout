@@ -608,7 +608,7 @@ def guest_export(folder):
     for name in ('adapter.log', *LIFECYCLE_MARKERS):
         if (folder/name).is_file():
             shutil.copyfile(folder/name, export/name)
-    for name in ('control.log', 'native_pi.log', 'native_pi.jsonl', 'acceptance.log', 'metrics.json', 'acceptance_exit'):
+    for name in ('control.log', 'native_pi.log', 'native_pi.jsonl', 'workspace.diff', 'acceptance.log', 'metrics.json', 'acceptance_exit'):
         path = out/name
         if path.is_file() and not path.is_symlink():
             shutil.copyfile(path, export/name)
@@ -705,7 +705,7 @@ if [[ -f {tmp}/run.tar ]]; then
     tar -C {tmp}/run -xf {tmp}/run.tar
     rm {tmp}/run.tar
 fi''')
-    names = ('metrics.json', 'acceptance_exit', 'adapter.log', 'native_pi.log', 'native_pi.jsonl', *LIFECYCLE_MARKERS,
+    names = ('metrics.json', 'acceptance_exit', 'workspace.diff', 'adapter.log', 'native_pi.log', 'native_pi.jsonl', *LIFECYCLE_MARKERS,
              'control.log', 'acceptance.log', 'agent.log', 'ascout.log')
     archive_paths = {name: name for name in names}
     archive_paths.update({
