@@ -309,6 +309,9 @@ impl SpeculativeTree {
                 | BranchStatus::Finished
                 | BranchStatus::Blocked(_)
         ) {
+            if branch.progress.blocked_action.as_ref().is_some_and(|a| a.reason != reason) {
+                branch.progress.blocked_action = None;
+            }
             branch.execution_state.agent = AgentExecutionState::Stopped;
             self.change_status(
                 branch_id,
@@ -328,6 +331,7 @@ impl SpeculativeTree {
                 | BranchStatus::Finished
                 | BranchStatus::Blocked(_)
         ) {
+            branch.progress.blocked_action = None;
             branch.execution_state.agent = AgentExecutionState::Running;
             if matches!(branch.status, BranchStatus::Blocked(_)) {
                 self.change_status(branch_id, BranchStatus::Running, "Block released")?;
@@ -439,6 +443,9 @@ impl SpeculativeTree {
             .then(|| self.isolated_mounts.clone());
         let branch = self.branch_mut(&branch_id)?;
         branch.progress.pending_hooks.remove(&action_id);
+        if branch.progress.blocked_action.as_ref().is_some_and(|a| a.action_id == action_id) {
+            branch.progress.blocked_action = None;
+        }
         if let Some(action) = branch.active_actions.get(&action_id) {
             use serde_json::json;
             let progress = &mut branch.progress;
@@ -839,6 +846,11 @@ impl SpeculativeTree {
             {
                 branch.progress.close_round();
             }
+        }
+        if let Ok(branch) = self.branch_mut(branch_id)
+            && branch.progress.blocked_action.as_ref().is_some_and(|a| a.action_id == action_id)
+        {
+            branch.progress.blocked_action = None;
         }
         let result = self.register_action(branch_id, action_id, ActionRecord {
             action_kind, name, parent_action_id, arguments: Some(arguments), started_at_ms: Some(timestamp_ms), progress: None,
@@ -1385,6 +1397,7 @@ impl SpeculativeTree {
         self.change_authority(branch_id)?;
         self.change_status(branch_id, BranchStatus::Promoted, "Agent promotion applied")?;
         let branch = self.branch_mut(branch_id)?;
+        branch.progress.blocked_action = None;
         if branch.execution_state.agent == AgentExecutionState::Stopped {
             branch.execution_state.agent = AgentExecutionState::Running;
         }

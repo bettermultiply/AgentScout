@@ -1692,9 +1692,13 @@ const driver: ProductDriver = {
     async completeModel(request, signal) {
         const model = resolvePolicyModel(request.provider, request.model);
         if (!model) throw Error('Policy model unavailable');
-        const result = await modelRuntime.complete(model,
-            {messages: [{role: 'user', content: request.prompt, timestamp: Date.now()}]},
-            {signal, maxTokens: request.max_tokens, maxRetries: 0});
+        const message = {messages: [{role: 'user', content: request.prompt, timestamp: Date.now()}]};
+        const result = request.thinking && typeof modelRuntime.completeSimple === 'function'
+            ? await modelRuntime.completeSimple(model, message, {
+                signal, maxTokens: request.max_tokens, maxRetries: 0,
+                ...(request.thinking !== 'off' ? {reasoning: request.thinking} : {}),
+            })
+            : await modelRuntime.complete(model, message, {signal, maxTokens: request.max_tokens, maxRetries: 0});
         recordPolicyModelUsage(result.usage);
         const text = (result.stopReason === 'stop' || result.stopReason === 'length')
             ? result.content.filter(part => part.type === 'text').map(part => part.text).join('')

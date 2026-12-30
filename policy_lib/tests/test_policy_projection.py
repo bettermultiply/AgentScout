@@ -2,8 +2,28 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from ascout_policy import Admit, SiblingOutput, ToolRecord
+from ascout_policy import Admit, BlockedAction, BlockedReason, SiblingOutput, ToolRecord
 from ascout_policy.schema import BranchStatusKind, CandidateFacts, _unpack_param
+
+
+def test_match_blocked_action_is_typed_read_only_and_optional():
+    assert CandidateFacts._from_raw({}).blocked_action is None
+    candidate = CandidateFacts._from_raw({'blocked_action': {
+        'action_id': 'edit-1', 'action_kind': 'tool_execution',
+        'tool_name': 'edit', 'name': 'edit',
+        'arguments': {'path': 'a.py', 'edits': [{'oldText': 'x', 'newText': 'y'}]},
+        'reason': 'effect_gate', 'detail': 'specagent_pending_strong_review',
+    }})
+    blocked = candidate.blocked_action
+    assert isinstance(blocked, BlockedAction)
+    assert blocked.action_id == 'edit-1'
+    assert blocked.tool_name == 'edit'
+    assert blocked.reason is BlockedReason.EFFECT_GATE
+    assert blocked.arguments['path'] == 'a.py'
+    with pytest.raises(FrozenInstanceError):
+        blocked.tool_name = 'read'
+    with pytest.raises(TypeError):
+        blocked.arguments['path'] = 'b.py'
 
 
 def test_match_sibling_outputs_are_typed_read_only_and_optional():

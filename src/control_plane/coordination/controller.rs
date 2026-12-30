@@ -2529,12 +2529,29 @@ fn match_facts(
             "usage_totals": record.usage_totals,
         })
     });
+    let blocked_action = branch.and_then(|record| {
+        let blocked = record.progress.blocked_action.as_ref()?;
+        (record.status == BranchStatus::Blocked(blocked.reason)
+            && record.progress.pending_hooks.contains(&blocked.action_id))
+        .then(|| {
+            json!({
+                "action_id": blocked.action_id,
+                "action_kind": blocked.action_kind,
+                "tool_name": (blocked.action_kind == ActionKind::ToolExecution).then_some(blocked.name.as_str()),
+                "name": blocked.name,
+                "arguments": blocked.arguments,
+                "reason": blocked.reason,
+                "detail": blocked.detail,
+            })
+        })
+    });
     json!({
         "branch": branch_view,
         "yielded": branch.is_some_and(|branch| branch.yielded),
         "yielded_action_ids": branch.map(|branch| &branch.yielded_action_ids),
         "reused_source_actions": branch.map(|branch| &branch.reused_source_actions),
         "active_tools": active_tools(tree, branch_id),
+        "blocked_action": blocked_action,
         "action_id": selected_action_id,
         "action_kind": fact.map(|item| item.action_kind),
         "status": fact.map(|item| item.status),
@@ -3112,6 +3129,118 @@ dispose: dispose
             assert_eq!(chance["parent_branch_id"], "root");
             assert_eq!(chance["assumption_depth"], 0);
         }
+    }
+
+    #[test]
+    fn effect_gate_blocked_action_is_exposed_to_match_without_leaking_unrelated_actions() {
+        use crate::control_plane::gateway::agent::protocol::AgentMessage;
+        let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/policy/specagent/policy.yaml")).unwrap();
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.set_execution_id("task-effect-gate".into()).unwrap();
+        tree.create_authority("root", "/workspace").unwrap();
+        let chance_id = tree.admit_chance("root", "model-1", "model", Some("specagent".into()), json!({}), None, Some(10)).unwrap();
+        tree.chance_mut(&chance_id).unwrap().speculation_kind = Some(ActionKind::ModelInference);
+        let AgentCommand::StartCandidate { branch_id: candidate, .. } = tree
+            .create_candidate(&chance_id, None, &json!({"provenance": {"source": "draft_model"}}))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: candidate.clone() }).unwrap();
+
+        let run_before_action = |tree: &mut SpeculativeTree, action_id: &str, name: &str, arguments: Value, outcome: BeforeActionOutcome| {
+            let actions = tree.before_action(BeforeActionRequest {
+                task_id: "task-effect-gate".into(),
+                policy_digest: None,
+                branch_id: candidate.clone(),
+                action_id: action_id.into(),
+                name: name.into(),
+                action_kind: ActionKind::ToolExecution,
+                arguments,
+                checkpoint: None,
+                workspace: Some("/workspace".into()),
+                collect_yield: false,
+                admit: false,
+                timestamp_ms: 20,
+            }).unwrap();
+            let (work_id, _) = actions.operations.into_iter().next().unwrap();
+            tree.complete_work(work_id, Ok(ControlResult::BeforeAction(outcome))).unwrap();
+        };
+
+        // 1. An allowed and finished read-only tool must NOT appear as blocked_action.
+        run_before_action(&mut tree, "read-1", "read", json!({"path": "a.py"}), BeforeActionOutcome::Allow);
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-effect-gate".into(),
+            branch_id: candidate.clone(),
+            action_id: "read-1".into(),
+            action_kind: ActionKind::ToolExecution,
+            name: "read".into(),
+            arguments: json!({"path": "a.py"}),
+            parent_action_id: None,
+            checkpoint: None,
+            timestamp_ms: 21,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-effect-gate".into(),
+            branch_id: candidate.clone(),
+            action_id: "read-1".into(),
+            action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded,
+            timestamp_ms: 22,
+            result: json!({"tool_name": "read", "arguments": {"path": "a.py"}, "content": "hello"}),
+            evidence: None,
+        }).unwrap();
+
+        // 2. A denied tool must NOT appear as blocked_action.
+        run_before_action(
+            &mut tree,
+            "deny-1",
+            "bash",
+            json!({"command": "rm -rf /"}),
+            BeforeActionOutcome::Deny { reason: "forbidden".into() },
+        );
+        let DispatchedOperation::Match(before_block) =
+            SpeculationCoordinator::prepare_match_work(&tree, &policy, &candidate, 30).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(before_block.matching.input.data["context"]["candidate"]["blocked_action"], Value::Null);
+
+        // 3. A tool suspended at EffectGate IS exposed to match() with exact metadata.
+        let edit_args = json!({"path": "a.py", "edits": [{"oldText": "hello", "newText": "world"}]});
+        run_before_action(
+            &mut tree,
+            "edit-1",
+            "edit",
+            edit_args.clone(),
+            BeforeActionOutcome::Suspend {
+                reason: BlockedReason::EffectGate,
+                detail: Some("specagent_pending_strong_review".into()),
+            },
+        );
+        let DispatchedOperation::Match(while_blocked) =
+            SpeculationCoordinator::prepare_match_work(&tree, &policy, &candidate, 40).unwrap()
+        else {
+            unreachable!()
+        };
+        let blocked = &while_blocked.matching.input.data["context"]["candidate"]["blocked_action"];
+        assert_eq!(blocked["action_id"], "edit-1");
+        assert_eq!(blocked["action_kind"], "tool_execution");
+        assert_eq!(blocked["tool_name"], "edit");
+        assert_eq!(blocked["name"], "edit");
+        assert_eq!(blocked["arguments"], edit_args);
+        assert_eq!(blocked["reason"], "effect_gate");
+        assert_eq!(blocked["detail"], "specagent_pending_strong_review");
+
+        // 4. Resuming the branch clears blocked_action so stale actions never leak.
+        tree.handle_message(AgentMessage::BranchResumed { branch_id: candidate.clone() }).unwrap();
+        let DispatchedOperation::Match(after_resume) =
+            SpeculationCoordinator::prepare_match_work(&tree, &policy, &candidate, 50).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(after_resume.matching.input.data["context"]["candidate"]["blocked_action"], Value::Null);
     }
 
     #[test]

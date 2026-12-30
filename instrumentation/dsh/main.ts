@@ -503,6 +503,7 @@ const driver: ProductDriver = {
         let finished = false;
         let usage: Record<string, unknown> | undefined;
         for await (const chunk of llm.stream({provider, model: request.model, maxTokens: request.max_tokens, signal,
+            ...(request.thinking && request.thinking !== 'off' ? {reasoningEffort: request.thinking} : {}),
             messages: [{role: 'user', content: [{type: 'text', text: request.prompt}]}]})) {
             if (chunk.type === 'text-delta') text += chunk.text;
             if (chunk.type === 'usage') {

@@ -597,6 +597,8 @@ pub enum AgentWireMessage {
         model: String,
         prompt: String,
         max_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
         timeout_ms: u64,
         trace_context: Option<crate::telemetry::Carrier>,
     },

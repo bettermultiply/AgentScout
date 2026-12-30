@@ -17,7 +17,7 @@ type Event = Record<string, unknown> & {
 };
 type SessionReference = { file: string; id: string; cwd: string };
 
-export type ModelCompleteRequest = { provider: string; model: string; prompt: string; max_tokens: number };
+export type ModelCompleteRequest = { provider: string; model: string; prompt: string; max_tokens: number; thinking?: string };
 
 export interface ProductDriver {
     models(required: readonly string[]): Promise<string[]>;
@@ -255,10 +255,11 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                     continue;
                 }
                 if (wire.kind === 'model_complete') {
-                    const {request_id, provider, model, prompt, max_tokens, timeout_ms} = wire.payload;
+                    const {request_id, provider, model, prompt, max_tokens, thinking, timeout_ms} = wire.payload;
                     if (!Number.isSafeInteger(request_id) || request_id <= 0 || typeof provider !== 'string'
                         || typeof model !== 'string' || typeof prompt !== 'string' || Buffer.byteLength(prompt) > 2_097_152
-                        || !Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > 1024
+                        || !Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > 4096
+                        || (thinking !== undefined && (typeof thinking !== 'string' || !thinking.trim()))
                         || !Number.isSafeInteger(timeout_ms) || timeout_ms < 1 || timeout_ms > 300000) {
                         throw Error('Invalid Policy model request');
                     }
