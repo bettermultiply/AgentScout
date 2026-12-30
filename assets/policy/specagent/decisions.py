@@ -158,6 +158,11 @@ def match(candidate: ap.CandidateFacts, candidate_results: Sequence[ap.ToolRecor
         verdict = {'accepted_steps': 0, 'reason': f'Invalid verifier verdict: {exc}', 'replacement_action': None}
     verdict['strong_review'] = True
     verdict['policy_config'] = dict(config)
+    if 0 < verdict['accepted_steps'] < n:
+        salvageable = [ap.SalvageableResult(id=str(item.action_id), files=())
+                       for item in tool_results[:verdict['accepted_steps']]
+                       if getattr(item, 'action_id', None)]
+        return ap.Match.incompatible(verdict, salvageable_results=salvageable)
     return ap.Match.compatible(verdict) if n > 0 and verdict['accepted_steps'] == n else ap.Match.incompatible(verdict)
 
 
@@ -167,7 +172,7 @@ def _prefix(cand: ap.DisposeCandidate, j: int) -> list[ap.DeliveredResult]:
     for item in records[:j]:
         action_id = str(getattr(item, 'action_id', '') or '')
         if action_id:
-            out.append(ap.DeliveredResult(id=action_id, notification='', files=()))
+            out.append(ap.DeliveredResult(id=action_id, notification=f'SpecAgent accepted step: {_tool_name(item)}', files=()))
     return out
 
 
@@ -197,16 +202,37 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
         elif j == 0:
             output[cand.branch_id] = ap.Discard(notification=reason)
         else:
-            results.append(ap.DeliveredResult(id='specagent:repair_reason', notification=reason, files=()))
-            output[cand.branch_id] = ap.Salvage(results=results, model_output=None)
+            if results:
+                last = results[-1]
+                results[-1] = ap.DeliveredResult(id=last.id, notification=f'{last.notification} {reason}'.strip(), files=last.files)
+                output[cand.branch_id] = ap.Salvage(results=results, model_output=None)
+            else:
+                output[cand.branch_id] = ap.Discard(notification=reason)
     return ap.Dispose(output)
 
 
 def on_task_end(task: Any, authority_actions: Sequence[Any], speculations: Sequence[Any], meta: Any, capabilities: ap.Capabilities) -> None:
-    accepted = sum(1 for item in speculations if isinstance(item, Mapping) and item.get('accepted_steps') is not None)
-    reviews = sum(1 for item in speculations if isinstance(item, Mapping) and item.get('strong_review'))
-    repairs = sum(1 for item in speculations if isinstance(item, Mapping) and item.get('repair'))
+    settlements = getattr(task, 'settlements', None)
+    if settlements is None and isinstance(task, Mapping):
+        settlements = task.get('settlements', ())
+    rows = settlements if isinstance(settlements, Sequence) and not isinstance(settlements, (str, bytes, Mapping)) else ()
+    counts = {'Promote': 0, 'Salvage': 0, 'Discard': 0}
+    rules: dict[str, int] = {}
+    for item in rows:
+        kind = item.get('kind') if isinstance(item, Mapping) else type(item).__name__
+        if kind in counts:
+            counts[kind] += 1
+        rule = item.get('rule_name') if isinstance(item, Mapping) else getattr(item, 'rule_name', None)
+        if rule:
+            rules[str(rule)] = rules.get(str(rule), 0) + 1
+    if not rows:  # compatibility with the old test summary format
+        accepted = sum(1 for item in speculations if isinstance(item, Mapping) and item.get('accepted_steps') is not None)
+        reviews = sum(1 for item in speculations if isinstance(item, Mapping) and item.get('strong_review'))
+        repairs = sum(1 for item in speculations if isinstance(item, Mapping) and item.get('repair'))
+    else:
+        accepted, reviews, repairs = counts['Promote'], sum(counts.values()), counts['Salvage']
     capabilities.record_write('specagent/latest', {
         'accepted_steps': accepted, 'review_calls': reviews, 'repair_calls': repairs,
+        'settlements': counts, 'rules': rules,
         'acceptance_rate': accepted / reviews if reviews else 0.0,
     })

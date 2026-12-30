@@ -21,7 +21,8 @@ def effect(effect: ap.EffectAction) -> ap.Effect:
 
 def admit(op: ap.AdmitOp, in_flight_inference: ap.InFlightInference | None = None,
           policy_config: Mapping[str, Any] | None = None,
-          policy_state: ap.PolicyState | None = None) -> bool | dict[str, Any] | ap.WithState:
+          policy_state: ap.PolicyState | None = None,
+          in_flight_content: ap.InFlightContent | None = None) -> bool | dict[str, Any] | ap.WithState:
     if op.kind == 'tool_execution':
         return _allows_tool(op.name, op.arguments)
     if op.kind != 'model_inference' or not op.action_id:
@@ -33,7 +34,11 @@ def admit(op: ap.AdmitOp, in_flight_inference: ap.InFlightInference | None = Non
     index = sum(point <= approx for point in _GRID) - 1
     if index <= previous:
         return ap.Admit.recheck(recheck_ms) if previous < len(_GRID) - 1 else False
+    if not in_flight_content or not any((in_flight_content.text, in_flight_content.thinking, in_flight_content.toolcall)):
+        return ap.Admit.recheck(recheck_ms)
     grid[op.action_id] = index
+    grid[op.action_id] = index
+    grid = dict(list(grid.items())[-64:])
     result = True if index == len(_GRID) - 1 else ap.Admit.admit_and_recheck(recheck_ms)
     return ap.WithState(result, {'swan_grid': grid})
 

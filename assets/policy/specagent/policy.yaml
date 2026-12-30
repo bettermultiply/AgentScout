@@ -1,3 +1,5 @@
+# Default Strong review model placeholder; run_live.py rewrites it with --model.
+# Change it for standalone deployments to a locally available strong model.
 version: 1
 language: python
 files: [decisions.py]

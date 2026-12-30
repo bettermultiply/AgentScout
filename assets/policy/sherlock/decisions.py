@@ -66,15 +66,23 @@ def _winner(cfg: Mapping[str, Any]) -> tuple[Mapping[str, Any], list[float], lis
     return validators[max(range(len(validators)), key=lambda i: (utilities[i], -i))], utilities, advantages
 
 
-def predict(chance: ap.ChanceInfo, policy_config: Mapping[str, Any]) -> ap.PredictBatch:
+def predict(chance: ap.ChanceInfo, history: ap.History, policy_config: Mapping[str, Any]) -> ap.PredictBatch:
     verifier, utilities, advantages = _winner(policy_config)
+    original = ''
+    for entry in reversed(history or ()):
+        text = getattr(entry, 'output_text', None) or getattr(entry, 'content', None)
+        if isinstance(text, str) and text:
+            original = text
+            break
+    if not original:
+        original = str(getattr(chance, 'original_output', '') or '')
     model = str(verifier.get('model') or policy_config.get('default_verifier_model', 'deepseek/deepseek-flash'))
     name = str(verifier.get('name') or 'verifier')
     return ap.PredictBatch([
         ap.Proposal(
             model=model,
             thinking=str(policy_config.get('verifier_thinking', 'low')),
-            provenance=ap.Provenance('sherlock', 'verifier', extra={'verifier': name, 'utilities': utilities, 'advantages': advantages, 'original_output': str(getattr(chance, 'original_output', '') or '')}),
+            provenance=ap.Provenance('sherlock', 'verifier', extra={'verifier': name, 'utilities': utilities, 'advantages': advantages, 'original_output': original}),
             candidate_guidance=(
                 'Verify the previous step output. Return ONLY a raw JSON object: '
                 '{"verdict":"success"|"fail","revised_output":""}. Do not wrap in markdown.'
@@ -161,7 +169,7 @@ def _candidate_text(candidate: ap.CandidateFacts, candidate_results: Sequence[ap
 def match(proposal: ap.ProposalView, candidate: ap.CandidateFacts, policy_config: Mapping[str, Any] | None = None,
           policy_state: ap.PolicyState | None = None) -> ap.Match | ap.WithState[ap.Match]:
     label = proposal.label
-    op_key = str(candidate.branch.execution_position.get('operation_id') or '')
+    op_key = str(getattr(candidate.branch, 'chance_id', None) or candidate.branch.execution_position.get('operation_id') or '')
     verdicts = (policy_state or {}).get('sherlock.verdicts', {})
     if label == 'verifier':
         verdict, revised = _verdict(_candidate_text(candidate))

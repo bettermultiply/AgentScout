@@ -18,6 +18,9 @@ rules:
       include:
         - {kind: model_inference, max_depth: 1}
         - {kind: tool, max_depth: 1}
+      function: admit
+      policy_config:
+        readonly_tools: [read, grep, glob, ls, search, get, list, fetch_readonly, get_order_details, search_flights, click]
     launch: eager
     predict:
       function: predict

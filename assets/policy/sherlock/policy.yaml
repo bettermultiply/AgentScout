@@ -3,11 +3,6 @@ language: python
 files: [decisions.py]
 requires:
   models: [deepseek/deepseek-flash]
-policy_model_grant:
-  decisions: [predict]
-  models: [deepseek/deepseek-flash]
-  max_requests: 1
-  timeout_ms: 10000
 select:
   max_active_candidates: 2
 rebalance: false
@@ -22,6 +17,7 @@ rules:
     launch: lazy
     predict:
       function: predict
+      history: {mode: transcript_tail, max_entries: 8}
       policy_config:
         lambda: 1.0
         budget: 0.05

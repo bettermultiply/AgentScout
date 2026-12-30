@@ -21,7 +21,7 @@ rules:
   - name: tool_runahead
     admit:
       include:
-        - {kind: tool, name: bash, max_depth: 1}
+        - {kind: tool, name: bash, max_depth: 6}
         - {kind: tool, name: read, max_depth: 6}
       function: admit_tool_runahead
       policy_config:

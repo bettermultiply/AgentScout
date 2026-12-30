@@ -88,9 +88,13 @@ def select_weighted(
 
 
 def admit_tool_runahead(op: ap.AdmitOp, branch: ap.BranchView, policy_config: Mapping[str, Any]) -> bool:
-    if op.name != 'bash' or (branch.assumption_depth == 0 and _dispatch_weight(op.name, op.arguments) < 5):
+    if op.name not in ('bash', 'read'):
         return False
     if branch.assumption_depth >= policy_config['chain_depth']:
+        return False
+    if op.name == 'read':
+        return branch.assumption_depth > 0 and _speculatable_key(op.name, op.arguments) is not None
+    if branch.assumption_depth == 0 and _dispatch_weight(op.name, op.arguments) < 5:
         return False
     return _speculatable_key(op.name, op.arguments) is not None or (
         isinstance(op.arguments.get('command'), str)
@@ -238,10 +242,11 @@ def match_runahead(
     if not tools and not observation_draft and len(candidate.tool_calls) == 1:
         target = calls[0]
         drafted = candidate.tool_calls[0]
-        key = _read_key(target.get('name'), target.get('arguments'))
+        key = _read_key(target.get('name'), target.get('arguments'), workspace)
+        drafted_key = _read_key(drafted.get('name'), drafted.get('arguments'), workspace)
         details['wait_for_read'] = (
             bool(target.get('id')) and target['id'] not in authority.claimed_targets
-            and key is not None and key == _read_key(drafted.get('name'), drafted.get('arguments'))
+            and key is not None and key == drafted_key
         )
     if len(tools) != 1 or candidate.active_tools:
         return ap.Match.incompatible(details)
@@ -257,10 +262,10 @@ def match_runahead(
     aid = source.action_id
     reads = next((entry for entry in action_reads.by_action if entry.action_id == aid), None)
     if key[0] == 'read':
-        dep_ok = (not reads.dirs and set(reads.published_paths) == {normpath(join(workspace, key[1][0]))}
+        dep_ok = (reads is not None and not reads.dirs and set(reads.published_paths) == {normpath(join(workspace, key[1][0]))}
                   and not reads.unpublished_paths)
     else:
-        dep_ok = not reads.unpublished_paths
+        dep_ok = reads is not None and not reads.unpublished_paths
     v_dep = (
         not action_reads.truncated and reads is not None and not reads.truncated
         and dep_ok and action_freshness.is_fresh(aid)

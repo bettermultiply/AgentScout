@@ -139,6 +139,7 @@ def admit_tool(op, history, runtime, policy_state, model_usage, tool_latency, in
 
 def admit_model(history, in_flight_inference, in_flight_content, policy_state, model_usage,
                 tool_latency, inference_load, capabilities, workspace='', policy_config=None):
+    config = settings(capabilities, policy_config)
     elapsed = in_flight_inference.elapsed_ms if in_flight_inference is not None else 0
     names = in_flight_inference.tool_names if in_flight_inference is not None else ()
     if names and names != ('read',) and not (len(names) == 1 and names[0] == 'bash'):
@@ -147,8 +148,8 @@ def admit_model(history, in_flight_inference, in_flight_content, policy_state, m
                         elapsed / 1000, policy_config)
     if passes(estimate) and predict_read_call(history, in_flight_inference, in_flight_content, workspace) is not None:
         return True
-    if elapsed < CONFIG['max_recheck_ms'] and not (killed(CONFIG, model_usage) or policy_state.get('cost_aware.slo_killed')):
-        return ap.Admit.recheck(CONFIG['recheck_ms'])
+    if elapsed < config['max_recheck_ms'] and not (killed(config, model_usage) or policy_state.get('cost_aware.slo_killed')):
+        return ap.Admit.recheck(config['recheck_ms'])
     return False
 
 
@@ -330,8 +331,9 @@ def match_prediction(proposal, authority, candidate, candidate_results, action_f
                 if expected is not None and ((CONFIG.get('allow_readonly_bash') and entry.tool_name == expected['name']) or entry.tool_name == 'read') and entry.status == ap.ActionStatus.SUCCEEDED:
                     if not action_freshness.is_fresh(entry.action_id):
                         return ap.Match.incompatible({'reason': 'stale_tool_result'})
-                    if expected is not None and expected['arguments'] == entry.arguments:
-
+                    observed_args = {'offset': 1, **entry.arguments}
+                    expected_args = {'offset': 1, **expected['arguments']}
+                    if expected['name'] == entry.tool_name and expected_args == observed_args:
                         reuse.append(ap.ToolReuse([ap.ToolReuseSource(entry.action_id)], target))
                         break
     verdict = (ap.Match.compatible(details, reusable_tools=reuse) if result else ap.Match.incompatible(details))

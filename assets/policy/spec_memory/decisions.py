@@ -4,7 +4,7 @@ import json, math, re
 from collections.abc import Mapping, Sequence
 from typing import Any
 import ascout_policy as ap
-from ascout_policy.guards import is_readonly_bash
+from ascout_policy.guards import bash_commands, is_readonly_bash
 
 MEMORY_KEY = 'spec_memory.json'
 DEFAULT_READONLY = frozenset({'read','grep','glob','ls','search','get','list','fetch_readonly'})
@@ -17,6 +17,44 @@ def _plain(v: Any) -> Any:
 
 def _action(t: Any, args: Any) -> dict[str,Any]:
     return {'type': str(t or ''), 'args': _plain(args if isinstance(args,Mapping) else {})}
+
+def _action_type(tool: Any, args: Any) -> str:
+    if tool != 'bash':
+        return str(tool or '')
+    fallback = 'bash'
+    for words in bash_commands(args.get('command') if isinstance(args, Mapping) else None):
+        if not words:
+            continue
+        binary, *operands = words
+        binary = binary.rsplit('/', 1)[-1]
+        if binary == 'cd':
+            fallback = 'bash:cd'
+            continue
+        if binary == 'env':
+            continue
+        if binary == 'git':
+            operands = iter(operands)
+            for arg in operands:
+                if arg in ('-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix'):
+                    next(operands, None)
+                elif not arg.startswith('-'):
+                    return f'bash:git_{arg}' if re.fullmatch(r'[A-Za-z0-9_-]+', arg) else 'bash:git'
+            return 'bash:git'
+        if binary in ('python', 'python3'):
+            return 'bash:pytest' if ('-m', 'pytest') in zip(operands, operands[1:]) else 'bash:python'
+        if binary in ('rg', 'grep', 'egrep', 'fgrep'):
+            return 'bash:grep'
+        return f'bash:{binary}' if re.fullmatch(r'[A-Za-z0-9_-]+', binary) else 'bash'
+    return fallback
+
+
+def _first_action_type(actions: Any) -> str:
+    if isinstance(actions, Sequence) and actions and isinstance(actions[0], Mapping):
+        action = actions[0]
+        return _action_type(action.get('tool_name') or action.get('name') or action.get('type'),
+                            action.get('arguments', action.get('args')))
+    return ''
+
 
 def _same(a: Mapping[str,Any], b: Mapping[str,Any]) -> bool:
     return str(a.get('type','')) == str(b.get('type','')) and _plain(a.get('args',{})) == _plain(b.get('args',{}))
@@ -108,6 +146,7 @@ def _prompt(history: ap.History, memory: Mapping[str,Any], cap: ap.Capabilities|
     elif action_kind == 'tool_execution':
         lines.append('At this tool boundary, predict the exact observation text returned by the tool.')
     lines.append('Schema: {mode:"type1"|"type2"|"type3", type:string, args:object, observation:string}.')
+    lines.append('For bash sub-types like bash:grep or bash:git_diff, output {"type":"bash","args":{"command":"..."}}.')
     lines += ['Predict only actions permitted by the read-only whitelist. Use abstract action schemas and real paths only. ONLY use real file paths and symbols observed in Task/Context or retrieved examples; return {} if unsure.','Task:\n'+task,'Current context:\n'+current]
     for i,(score,ep) in enumerate(_retrieved(history,memory,cap,int(config.get('top_k',3)),config),1):
         lines += [f'--- Example {i} (similarity: {score:.2f}) ---',f'Situation: {ep.get("context","")}',f'Agent actions: {ep.get("actions",[])}',f'Argument sources: {ep.get("arg_sources",{})}',f'Outcome: {ep.get("outcome","")}',f'Takeaway: {ep.get("lesson","")}']
@@ -146,7 +185,10 @@ def predict(chance: ap.ChanceInfo, history: ap.History, policy_state: ap.PolicyS
     candidates=value.get('candidates') if isinstance(value.get('candidates'),list) else [value]
     for item in candidates:
         if not isinstance(item,Mapping): continue
-        typ=str(item.get('type') or ''); args=item.get('args') if isinstance(item.get('args'),Mapping) else {}; sig=json.dumps([typ,_plain(args)],sort_keys=True)
+        typ=str(item.get('type') or '')
+        if typ.startswith('bash:'):
+            typ = 'bash'
+        args=item.get('args') if isinstance(item.get('args'),Mapping) else {}; sig=json.dumps([typ,_plain(args)],sort_keys=True)
         if typ and _is_readonly(typ,policy_config,args) and sig not in seen and len(proposals)<k:
             seen.add(sig)
             if chance.action_kind == 'tool_execution':
@@ -159,6 +201,12 @@ def predict(chance: ap.ChanceInfo, history: ap.History, policy_state: ap.PolicyS
             proposals.append(ap.Proposal(payload=payload, provenance=ap.Provenance('spec_memory', forced_kind)))
     return ap.WithState(ap.PredictBatch(proposals) if proposals else ap.Abstain('no safe exact prediction'),{'spec_memory':{'prompt':prompt,'predicted':_plain(value)}})
 
+def admit(op: ap.AdmitOp, policy_config: Mapping[str,Any]) -> bool:
+    if op.kind == 'model_inference':
+        return True
+    if op.kind == 'tool_execution':
+        return _is_readonly(op.name, policy_config, op.arguments)
+    return False
 def effect(effect: ap.EffectAction, policy_config: Mapping[str,Any]) -> ap.Effect:
     return ap.Effect.allow('spec_memory readonly whitelist') if _is_readonly(str(effect.tool or ''),policy_config,effect.arguments) else ap.Effect.block('spec_memory readonly whitelist')
 
@@ -214,24 +262,34 @@ def dispose(candidates: Sequence[ap.DisposeCandidate]) -> ap.Dispose:
 def on_task_end(task: ap.TaskSummary, authority_actions: Sequence[Mapping[str,Any]], speculations: Sequence[Mapping[str,Any]], meta: ap.TaskEndMeta, capabilities: ap.Capabilities|None) -> None:
     delta=_empty(); acts=[_action(a.get('tool_name') or a.get('name') or a.get('kind') or a.get('type'),a.get('arguments',a.get('args'))) for a in authority_actions if isinstance(a,Mapping)]; success=str(task.outcome).lower() in {'success','succeeded','passed','ok'}
     for left,right in zip(acts,acts[1:]):
-        row=delta['transitions'].setdefault(left['type']+'->'+right['type'],{'n_plus':0,'n_minus':0,'arg_sig':[]}); row['n_plus' if success else 'n_minus']+=1; row['arg_sig']=sorted(set(row['arg_sig'])|set(right['args']))
+        key = '->'.join(_action_type(a['type'], a['args']) for a in (left, right))
+        row=delta['transitions'].setdefault(key,{'n_plus':0,'n_minus':0,'arg_sig':[]}); row['n_plus' if success else 'n_minus']+=1; row['arg_sig']=sorted(set(row['arg_sig'])|set(right['args']))
     obs=' '.join(str(a.get('output_text','')) for a in authority_actions[-3:] if isinstance(a,Mapping))[:4000]; prompts=task.user_task.prompts
     delta['episodes'].append({'context':' '.join(prompts) or meta.workspace,'actions':acts,'observation':obs,'arg_sources':_arg_sources(acts,obs,prompts),'outcome':'success' if success else 'failure','lesson':'successful trajectory' if success else 'review failed trajectory'})
     for s in speculations:
         if not isinstance(s,Mapping): continue
         proposals=s.get('proposals') or ([s.get('prediction')] if s.get('prediction') else [])
-        rr=s.get('real_result'); actual=s.get('actual_action_type') or (rr.get('type') if isinstance(rr,Mapping) else None) or (rr.get('action_type') if isinstance(rr,Mapping) else None)
-        if not actual and isinstance(s.get('authority_actions'),Sequence) and s['authority_actions']: actual=s['authority_actions'][0].get('name') or s['authority_actions'][0].get('type')
-        confused=set()
+        rr = s.get('real_result')
+        rr = rr if isinstance(rr, Mapping) else {}
+        actual = (_first_action_type(s.get('tool_calls')) or _first_action_type(rr.get('tool_calls'))
+                  or _first_action_type(s.get('authority_actions')) or s.get('actual_action_type')
+                  or rr.get('type') or rr.get('action_type'))
+        predictions = []
         for p in proposals:
-            payload=p.get('payload',p) if isinstance(p,Mapping) else {}
-            calls=payload.get('tool_calls') if isinstance(payload,Mapping) else None
-            pred=(calls[0].get('name') if isinstance(calls,list) and calls and isinstance(calls[0],Mapping) else None) or (p.get('type') or p.get('action_type') if isinstance(p,Mapping) else None)
-            if pred and actual and str(pred)!=str(actual):
+            if not isinstance(p, Mapping):
+                continue
+            payload = p.get('payload', p)
+            calls = payload.get('tool_calls') if isinstance(payload, Mapping) else None
+            pred = _first_action_type(calls) or p.get('type') or p.get('action_type')
+            if pred:
+                predictions.append(pred)
+        if not predictions and s.get('predicted_action_type'):
+            predictions.append(s['predicted_action_type'])
+        confused = set()
+        for pred in predictions:
+            if actual and str(pred) != str(actual):
                 delta['miss_episodes'].append({'predicted':pred,'actual':actual,'context':' '.join(prompts) or meta.workspace})
                 confused.add(f'{pred}|{actual}')
-        pred=s.get('predicted_action_type')
-        if pred and actual and str(pred)!=str(actual): confused.add(f'{pred}|{actual}')
         for key in sorted(confused): delta['confusions'][key]=delta['confusions'].get(key,0)+1
     if capabilities is not None:
         try: capabilities.record_write(MEMORY_KEY,_plain(delta))

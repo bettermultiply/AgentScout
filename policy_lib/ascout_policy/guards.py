@@ -220,14 +220,37 @@ def is_readonly_bash(command: str | None) -> bool:
         if name == 'git':
             if not operands or operands[0] not in git_readonly:
                 return False
-            if operands[0] == 'branch' and any(arg in ('-d', '-D', '-m', '-M', '-f') for arg in operands[1:]):
+            subcommand = operands[0]
+            args = operands[1:]
+            if any(arg == '--output' or arg.startswith('--output=') for arg in args):
                 return False
+            if subcommand == 'branch':
+                allowed = {
+                    '--list', '-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose',
+                    '--show-current', '--no-color', '--contains', '--no-contains', '--merged',
+                    '--no-merged', '--points-at',
+                }
+                for arg in args:
+                    if arg in allowed or arg.startswith(('--color=', '--format=', '--sort=')):
+                        continue
+                    if arg.startswith('-'):
+                        return False
+                    return False
         elif name == 'find':
-            if any(arg in ('-delete', '-exec', '-execdir', '-ok', '-okdir') for arg in operands):
+            if any(arg in ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fls', '-fprint', '-fprint0', '-fprintf') for arg in operands):
                 return False
         elif name in ('sed', 'sort'):
             if name == 'sed' and '-n' not in operands:
                 return False
+            if name == 'sed':
+                scripts = [arg for arg in operands if not arg.startswith('-')]
+                for script in scripts:
+                    # Reject sed write, read, and shell execution commands, including
+                    # substitution flags such as s///w and address commands like 1e.
+                    if re.search(r'(?:^|[;}]|/|[0-9])\s*[wWerR](?:\s|$|/)', script):
+                        return False
+                    if re.search(r'(^|/)s?[^/]*/[^/]*/[gipI]*[wWerR]', script):
+                        return False
             short, long = ('i', '--in-place') if name == 'sed' else ('o', '--output')
             # GNU tools also accept unambiguous abbreviations of long options.
             for arg in operands:

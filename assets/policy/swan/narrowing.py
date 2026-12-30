@@ -136,6 +136,10 @@ def command_region(tool: str, args: Mapping[str, Any], *, workspace: str = '') -
     if tool == 'pytest':
         c = str(a.get('command', '')).split()
         return {'target': c[-1] if c else ''}
+    if tool == 'read' and workspace and isinstance(a.get('path'), str):
+        prefix = workspace.rstrip('/') + '/'
+        if a['path'].startswith(prefix):
+            a['path'] = a['path'][len(prefix):]
     if tool == 'read' and 'line_range' not in a and ('offset' in a or 'limit' in a):
         start = int(a.get('offset', 1))
         limit = int(a.get('limit', 10**9))
