@@ -1341,12 +1341,11 @@ impl SpeculationCoordinator {
             candidate_facts["sibling_reusable_tools"] = json!(sources);
             candidate_facts["session_reusable_tools"] = session_tool_facts(tree);
         }
-        let active_tool_batch = tree.pending_tool_reuse.as_ref()
-            .filter(|pending| branch.yielded && parent == Some(pending.parent_branch_id.as_str()));
-        let authority_action = active_tool_batch.map_or(operation_id, |pending| pending.model_action_id.as_str());
-        let reuse_outcome = active_tool_batch.map(|pending| {
-            let id = &pending.model_action_id;
-            let calls = &pending.tool_calls;
+        let active_tool_batch = tree.tool_reuse_boundary(branch)
+            .filter(|_| branch.yielded)
+            .map(|(model_action_id, tool_calls)| (model_action_id, tool_calls));
+        let authority_action = active_tool_batch.map_or(operation_id, |(id, _)| id);
+        let reuse_outcome = active_tool_batch.map(|(id, calls)| {
             let mut current = parent.and_then(|parent| tree.branches.get(parent))
                 .and_then(|parent| parent.action_facts.get(id))
                 .and_then(|fact| fact.result.as_ref()).and_then(Value::as_object)
@@ -1359,10 +1358,10 @@ impl SpeculationCoordinator {
         let current_chance = chance.filter(|chance| parent == Some(chance.parent_branch_id.as_str()));
         let policy_outcome = reuse_outcome.as_ref().unwrap_or(if current_chance.is_some() { outcome } else { &Value::Null });
         let mut authority_facts = match_facts(tree, parent, authority_action, Some(policy_outcome), None);
-        if let Some(pending) = active_tool_batch {
-            authority_facts["tool_calls"] = json!(pending.tool_calls);
-            authority_facts["claimed_targets"] = json!(pending.tool_calls.iter().filter_map(|call| call["id"].as_str())
-                .filter(|target| !tree.tool_reuse_target_available(&pending.model_action_id, target)).collect::<Vec<_>>());
+        if let Some((model_action_id, tool_calls)) = active_tool_batch {
+            authority_facts["tool_calls"] = json!(tool_calls);
+            authority_facts["claimed_targets"] = json!(tool_calls.iter().filter_map(|call| call["id"].as_str())
+                .filter(|target| !tree.tool_reuse_target_available(model_action_id, target)).collect::<Vec<_>>());
         } else if current_chance.is_none() {
             authority_facts["tool_calls"] = json!([]);
         }
@@ -2028,6 +2027,7 @@ impl SpeculationCoordinator {
                 {
                     DispositionIntent::Wait
                 }
+                DispositionIntent::Discard { notification } => DispositionIntent::Discard { notification },
                 _ => DispositionIntent::Discard { notification: None },
             };
         }

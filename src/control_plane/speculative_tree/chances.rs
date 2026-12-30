@@ -83,6 +83,7 @@ impl SpeculativeTree {
                 deferred_fork_env_id: None,
                 deferred_forked: false,
                 wait: Some(ChanceWait { requested_at }),
+                lazy_evaluated_candidates: BTreeSet::new(),
                 timing: ChanceTiming::admitted(std::time::Instant::now()),
             },
         );

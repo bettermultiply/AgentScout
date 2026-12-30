@@ -180,6 +180,10 @@ pub(super) struct DeliveredResultOutput {
     #[serde(default)]
     pub files: Option<Vec<String>>,
     pub notification: String,
+    #[serde(default)]
+    pub include_assistant_text: bool,
+    #[serde(default)]
+    pub include_thinking: bool,
 }
 
 use crate::control_plane::speculative_tree::ToolReuse as ToolReuseOutput;
@@ -463,7 +467,9 @@ fn results_within_ceiling(
     sub.iter().all(|r| {
         sup.iter()
             .find(|sr| sr.id == r.id)
-            .is_some_and(|sr| files_within_ceiling(&r.files, &sr.files))
+            .is_some_and(|sr| files_within_ceiling(&r.files, &sr.files)
+                && (!r.include_assistant_text || sr.include_assistant_text)
+                && (!r.include_thinking || sr.include_thinking))
     })
 }
 
@@ -534,7 +540,11 @@ fn validate_entry_against_match_and_lifecycle(
     ));
 
     match disp {
-        DispositionOutput::Discard { .. } => {}
+        DispositionOutput::Discard { notification } => {
+            if notification.as_deref().is_some_and(|s| !nonblank_str(s)) {
+                return Err(());
+            }
+        }
         DispositionOutput::Wait if !is_finished => {}
         DispositionOutput::Wait => return Err(()),
         DispositionOutput::Promote { notification } => {

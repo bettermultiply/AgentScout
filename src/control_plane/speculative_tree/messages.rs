@@ -809,7 +809,8 @@ impl SpeculativeTree {
             if action_kind == ActionKind::ModelInference
                 && self.authority_branch_id.as_deref() == Some(branch_id)
                 && !self.rebalance_disabled
-                && self.branches.values().any(BranchRecord::is_rebalanceable_active)
+                && (self.branches.values().any(BranchRecord::is_rebalanceable_active)
+                    || self.branches.values().any(|branch| matches!(branch.status, BranchStatus::Blocked(BlockedReason::Rebalanced))))
             {
                 self.rebalance_epoch = None;
             }
@@ -1179,9 +1180,16 @@ impl SpeculativeTree {
                     }
                 }
                 if let Some(delivered) = yielded {
+                    let mut actions = ControlActions::default();
+                    if !reuse.is_empty()
+                        && let Some(chance_id) = self.lazy_tool_reuse_chance(&old).filter(|chance| reuse.iter().any(|mapping| chance.tool_calls.iter().any(|call| call["id"] == mapping.target_action_id))).map(|chance| chance.chance_id.clone())
+                    {
+                        let mut authority_actions = ControlActions::default();
+                        self.authorize_authority(&chance_id, &mut authority_actions)?;
+                        actions.commands.extend(authority_actions.commands);
+                    }
                     self.change_status(branch_id, previous_status, "Candidate continues after Yield")?;
                     let chance_id = self.branch(branch_id)?.chance_id.clone().unwrap();
-                    let mut actions = ControlActions::default();
                     self.apply_partial_delivery(branch_id, &chance_id, &delivered, true, false, &mut actions)?;
                     if !self.is_stopping() {
                         actions.commands.extend([self.make_cancel_acceptance(&old)?, self.make_cancel_acceptance(branch_id)?]);

@@ -35,7 +35,10 @@ pub(super) fn access(dir: Option<&Path>, run_id: Option<&str>, operation: &str, 
     let run_id = run_id.unwrap_or("default");
     let listing = operation == "record_list";
     let scope = request["scope"].as_str().unwrap_or(if listing { "all" } else { "latest" });
-    if !matches!(scope, "run" | "latest" | "all") {
+    if listing && !matches!(scope, "run" | "all") {
+        return Err(invalid("invalid record scope"));
+    }
+    if !listing && !matches!(scope, "run" | "latest" | "all") {
         return Err(invalid("invalid record scope"));
     }
     let prefix = if listing && !request["prefix"].is_null() {
@@ -104,7 +107,13 @@ pub(super) fn access(dir: Option<&Path>, run_id: Option<&str>, operation: &str, 
     }
 
     let result = match operation {
-        "record_delete" => Value::Bool(current.remove(key).is_some()),
+        "record_delete" => {
+            let existed = current.remove(key).is_some();
+            if !existed && !path.exists() {
+                return Ok(Value::Bool(false));
+            }
+            Value::Bool(existed)
+        },
         "record_write" => {
             current.insert(key.to_owned(), request["value"].clone());
             Value::Null

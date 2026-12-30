@@ -35,6 +35,7 @@ def parser():
     live.add_argument('--parallel', type=int, default=1)
     live.add_argument('--policy', default='coding')
     live.add_argument('--policy-dir', type=Path, help='replace the selected policy with this directory')
+    live.add_argument('--policy-state', help='persist policy records in this server-side namespace')
     live.add_argument('--model', default='zai/glm-5.4')
     live.add_argument('--spec-model', default='zai/glm-5.3-flash')
     live.add_argument('--timeout', type=float, default=900)

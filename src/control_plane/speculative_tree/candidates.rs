@@ -465,7 +465,9 @@ impl SpeculativeTree {
             && candidate.is_pending_candidate()
             && candidate.is_decidable()
             && candidate.yielded
-            && pending.is_none_or(|pending| !pending.evaluated_candidates.contains(&candidate.branch_id))
+            && pending.as_ref().is_none_or(|pending| !pending.evaluated_candidates.contains(&candidate.branch_id))
+            && (pending.is_some() || self.lazy_tool_reuse_chance(parent)
+                .is_none_or(|chance| !chance.lazy_evaluated_candidates.contains(&candidate.branch_id)))
             && calls.iter().any(|call| call["id"].as_str().is_some_and(|id| {
                 pending.is_none_or(|pending| pending.model_action_id != model_action_id || !pending.claimed_targets.contains(id))
             }))

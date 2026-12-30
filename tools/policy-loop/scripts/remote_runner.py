@@ -32,6 +32,8 @@ BINARIES = ('ascout-control-plane', 'ascout-runtime-adapter', 'ascout-fs-holder'
 FILTERS = ('instance', 'model', 'spec_model', 'tag', 'run_id')
 MODEL = '__ASCOUT_RECORDED_MODEL__'
 PI_FILES = ('auth.json', 'models.json')
+NAME_PATTERN = r'[A-Za-z0-9][A-Za-z0-9_.-]*'
+POLICY_STATE_MOUNT = Path('/data/policy_state')
 
 
 def command(argv, *, data=None, stdin=None, output=False, check=True):
@@ -447,6 +449,13 @@ def guest_live(folder):
     share = home/'.local/share/ascout'
     share.mkdir(parents=True)
     (share/'instrumentation').symlink_to(folder/'instrumentation')
+    if spec.get('policy_state'):
+        policy_state_in = folder/'policy_state_in'
+        if policy_state_in.is_dir() and not policy_state_in.is_symlink():
+            def ignore_nonregular(directory, names):
+                paths = (Path(directory)/name for name in names)
+                return [p.name for p in paths if p.is_symlink() or not (p.is_dir() or p.is_file())]
+            shutil.copytree(policy_state_in, share/'policy_state', ignore=ignore_nonregular)
     runtime_state = Path(PI_STATE_DIR)
     runtime_state.mkdir()
     os.chown(runtime_state, uid, gid)
@@ -602,9 +611,62 @@ def guest_export(folder):
         if ((run/'events.jsonl').is_file() and not (run/'events.jsonl').is_symlink()
                 and (run/'policy_evidence').is_dir() and not (run/'policy_evidence').is_symlink()):
             (export/'run').symlink_to(run)
+        state = run.parent/'policy_state'
+        if state.is_dir() and not state.is_symlink():
+            for policy in state.iterdir():
+                source = policy/'runs'/f'{run_id}.json'
+                if (re.fullmatch(NAME_PATTERN, policy.name) and not policy.is_symlink()
+                        and not source.parent.is_symlink() and not source.is_symlink()
+                        and source.is_file() and source.resolve().is_relative_to(folder.resolve())):
+                    dest = export/'policy_state'/source.relative_to(state)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, dest)
 
 
-def collect_live(host, name, target, label, local):
+# Executed on the corpus host under its lock. Never extract guest-provided paths directly.
+ARCHIVE_POLICY_STATE = r'''import os, re, shutil, sys, tarfile, tempfile
+from pathlib import Path
+
+archive, state = map(Path, sys.argv[1:3])
+run_file, pattern = sys.argv[3:]
+if archive.is_symlink() or not archive.is_file():
+    raise ValueError('invalid policy state archive')
+if state.is_symlink() or state.parent.is_symlink() or not state.is_dir():
+    raise ValueError('invalid policy state directory')
+with tarfile.open(archive, 'r:') as stream, tempfile.TemporaryDirectory(dir=state) as temp:
+    pending = {}
+    seen = set()
+    for member in stream:
+        parts = tuple(member.name.removeprefix('./').rstrip('/').split('/'))
+        if (not parts or any(part in ('', '.', '..') for part in parts)
+                or member.issym() or member.islnk() or member.isdev()):
+            raise ValueError(f'invalid policy state entry: {member.name!r}')
+        if parts in seen:
+            raise ValueError(f'duplicate policy state entry: {member.name!r}')
+        seen.add(parts)
+        if member.isdir() and parts == ('.',):
+            continue
+        valid = re.fullmatch(pattern, parts[0]) and (len(parts) == 1 or parts[1] == 'runs')
+        if valid and member.isdir() and len(parts) <= 2:
+            continue
+        if not (valid and len(parts) == 3 and parts[2] == run_file and member.isfile()):
+            raise ValueError(f'unexpected policy state entry: {member.name!r}')
+        destination = state.joinpath(*parts)
+        if (destination.is_symlink() or destination.parent.is_symlink()
+                or destination.parent.parent.is_symlink()
+                or (destination.exists() and not destination.is_file())):
+            raise ValueError(f'invalid policy state destination: {destination}')
+        staged = Path(temp)/str(len(pending))
+        with stream.extractfile(member) as source, staged.open('xb') as output:
+            shutil.copyfileobj(source, output)
+        pending[destination] = staged
+    for destination, staged in pending.items():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(staged, destination)
+'''
+
+
+def collect_live(host, name, target, label, local, policy_state=None):
     # Keep the full recording in the server corpus and return the two audit ledgers locally.
     area = BASE/'corpus'
     tmp = BASE/'tmp'/label
@@ -613,6 +675,9 @@ python3 tools/policy-loop/scripts/remote_runner.py export {target}
 if [[ -L export/run ]]; then
     tar -C export/run -cf export/run.tar .
     rm export/run
+fi
+if [[ -d export/policy_state ]]; then
+    tar -C export/policy_state -cf export/policy_state.tar . && rm -rf export/policy_state
 fi
 tar -C export -cf - .''', work_dir=target)
     host.run(f'''umask 077
@@ -656,6 +721,18 @@ tar -cf - --files-from /dev/null "${{files[@]}}"''', output=True).stdout
     run = area/'runs'/run_id
     experiment = area/'experiments'/label
     metrics['run_dir'] = str(run)
+    state_write = ''
+    state_dir = None
+    if policy_state and not metrics.get('smoke_no_model'):
+        if not re.fullmatch(NAME_PATTERN, policy_state):
+            raise ValueError(f'invalid --policy-state name: {policy_state!r}')
+        state_dir = area/'policy_state'/policy_state
+        state_argv = shlex.join(['python3', '-', str(tmp/'policy_state.tar'), str(state_dir),
+                                 f'{run_id}.json', NAME_PATTERN])
+        state_write = f'''if [[ -e {tmp}/policy_state.tar || -L {tmp}/policy_state.tar ]]; then
+{state_argv} <<'PYTHON'
+{ARCHIVE_POLICY_STATE}PYTHON
+fi'''
     host.run(f'''umask 077
 test -s {tmp}/run/events.jsonl
 test -d {tmp}/run/policy_evidence
@@ -665,6 +742,7 @@ cat >{tmp}/experiment/metrics.json
 exec 9>{BASE}/.corpus-lock
 flock 9
 test ! -e {run} && test ! -e {experiment}
+{state_write}
 mv -T {tmp}/run {run}
 if ! mv -T {tmp}/experiment {experiment}; then
     mv -T {run} {tmp}/run
@@ -675,16 +753,22 @@ test -s {experiment}/metrics.json && test -s {experiment}/acceptance_exit''',
              data=json.dumps(metrics).encode())
     corpus.dump(local/'metrics.json', metrics)
     host.run(f'rm -rf {tmp}')
-    return {'run_dir': str(run), 'experiment': str(experiment), 'run_id': run_id}
+    result = {'run_dir': str(run), 'experiment': str(experiment), 'run_id': run_id}
+    if state_dir is not None:
+        result['policy_state_dir'] = str(state_dir)
+    return result
 
 
 def run_live(host, args):
     if args.parallel < 1 or not 0 < args.timeout < float('inf'):
         raise ValueError('--parallel and --timeout must be positive and finite')
-    if any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', instance) for instance in args.instances):
+    if any(not re.fullmatch(NAME_PATTERN, instance) for instance in args.instances):
         raise ValueError('invalid instance name')
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', args.policy):
+    if not re.fullmatch(NAME_PATTERN, args.policy):
         raise ValueError(f'invalid policy name: {args.policy!r}')
+    policy_state = args.policy_state
+    if policy_state and not re.fullmatch(NAME_PATTERN, policy_state):
+        raise ValueError(f'invalid --policy-state name: {policy_state!r}')
     policy_dir = args.policy_dir if args.policy_dir is not None else corpus.ROOT/'assets/policy'/args.policy
     if not policy_dir.is_dir():
         raise ValueError(f'policy directory does not exist: {policy_dir}')
@@ -694,6 +778,10 @@ def run_live(host, args):
         agent = Path.home()/'.pi/agent'
         credentials = {name: (agent/name).read_text() for name in PI_FILES if (agent/name).is_file()}
     binary = build(host)['path']
+    mounts = ()
+    if policy_state:
+        state_dir = BASE/'corpus/policy_state'/policy_state
+        host.run(f'umask 077\ntest ! -L {state_dir.parent}\ntest ! -L {state_dir}\nmkdir -p {state_dir}')
 
     def one(instance):
         started = monotonic()
@@ -719,12 +807,15 @@ def run_live(host, args):
                     shutil.copytree(policy_dir, destination, ignore=ignored, symlinks=True)
                 corpus.dump(staging/'live.json', dict(instance=instance, label=label, remote=host.alias,
                             smoke=args.smoke_no_model, policy=args.policy, model=args.model,
-                            spec_model=args.spec_model, timeout=args.timeout))
+                            spec_model=args.spec_model, timeout=args.timeout, policy_state=policy_state))
                 (staging/'live.json').chmod(0o644)
                 active = True
-                host.up(label, 8, 16384, 'off', work='none', offline=args.smoke_no_model)
+                host.up(label, 8, 16384, 'off', work='none', mounts=mounts, offline=args.smoke_no_model)
                 (staging/'.instance').write_text(label+'\n')
                 upload(host, label, staging, target)
+                if policy_state:
+                    receiver = host.host_exec(label, ['tar', '--no-same-owner', '-C', f'{target}/policy_state_in', '-xf', '-'])
+                    host.run(f'mkdir -p {target}/policy_state_in && tar -C {state_dir} -cf - . | {receiver}')
                 receiver = host.host_exec(label, ['tar', '--no-same-owner', '-C', target, '-xf', '-'])
                 host.run(f'tar -C {binary} -cf - {" ".join(BINARIES)} | {receiver}')
                 # End-to-end SSH from this client, not a shell or temporary file on the host.
@@ -746,7 +837,8 @@ def run_live(host, args):
                 ])
                 host.exec_script(label, lifecycle_check, work_dir=target)
                 accept_live(host, label, target, instance)
-                result.update(collect_live(host, label, target, label, local))
+                result.update(collect_live(host, label, target, label, local,
+                                           policy_state=policy_state if not args.smoke_no_model else None))
                 result.update({name.replace('-', '_'): (local/name).is_file() for name in LIFECYCLE_MARKERS})
                 complete = all((local/name).is_file() for name in LIFECYCLE_MARKERS) and 'run_id' in result
                 if complete:

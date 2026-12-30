@@ -1911,8 +1911,15 @@ impl SpeculativeTree {
         let cross_boundary = self.cross_boundary_tool_reuse_due(branch);
         let cross_boundary_salvage = cross_boundary && matches!(&intent,
             DispositionIntent::Salvage(part) if part.reuse.as_deref().is_some_and(|reuse| self.valid_tool_reuse(branch, reuse)));
-        if cross_boundary && let Some(pending) = &mut self.pending_tool_reuse {
-            pending.evaluated_candidates.insert(candidate.clone());
+        if cross_boundary {
+            if let Some(pending) = &mut self.pending_tool_reuse {
+                pending.evaluated_candidates.insert(candidate.clone());
+            } else if let Some(parent) = self.chance_parent(branch)
+                && let Some(chance_id) = self.lazy_tool_reuse_chance(parent).map(|chance| chance.chance_id.clone())
+                && let Some(chance) = self.chances.get_mut(&chance_id)
+            {
+                chance.lazy_evaluated_candidates.insert(candidate.clone());
+            }
         }
         let branch = self.branch(&candidate)?;
         let yielded = branch.yielded;

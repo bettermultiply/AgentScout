@@ -434,6 +434,7 @@ let authority = tree.authority;
 const host = createHost({socketPath, agentId, taskId, serviceName: 'ascout-pi'});
 const {ascProxy, access, report, finishActions, toolContext} = host;
 const {gate, actions} = access;
+const pendingToolNames = new Map();
 const key = (branch, operation) => JSON.stringify([branch,operation]);
 const text = value => typeof value==='string'?value:JSON.stringify(value);
 
@@ -842,6 +843,7 @@ function install(session,branch) {
     session.agent.beforeToolCall=async(context,signal)=>{
         if(cancelled.has(branch))throw Error('Tool cancelled');
         const hookKey=key(branch,context.toolCall.id);
+        pendingToolNames.set(hookKey, context.toolCall.name);
         try {
         await gate.waitUntilClear(branch, signal, 'tool', ['rebalanced', 'extent_reached', 'effect_gate']);
         await ascProxy.ensureEnvironment(branch, signal);
@@ -1082,12 +1084,13 @@ function reusedToolResult(branch: string, action: string): ToolResultMessage | u
 function prepareReusedToolResult(branch: string, parent: string, mapping: ToolReuse, commandId: string) {
     const {target_action_id, model_action_id} = mapping;
     const pendingTool = actions.find(parent, 'tool_execution');
+    const pendingToolName = pendingTool === undefined ? undefined : pendingToolNames.get(key(parent, pendingTool));
     const target = checkpoints.get(key(parent, model_action_id))?.assistant?.content.find(
         part => part.type === 'toolCall' && part.id === target_action_id)
-        ?? (pendingTool?.id === target_action_id
-            ? {type:'toolCall' as const, id:target_action_id, name:pendingTool.name}
+        ?? (pendingTool === target_action_id
+            ? {type:'toolCall' as const, id:target_action_id, name:pendingToolName}
             : undefined);
-    if ((!gate.has(parent, 'result_arbitration', model_action_id) && pendingTool?.id !== target_action_id) || !target
+    if ((!gate.has(parent, 'result_arbitration', model_action_id) && pendingTool !== target_action_id) || !target
         || (mapping.output_position === 'pipe' && (target.type !== 'toolCall' || target.name !== 'bash'))) {
         throw Error('Accepted tool result pairing unavailable');
     }

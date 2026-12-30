@@ -127,9 +127,8 @@ impl PolicyEngine {
                 let model = request["model"]
                     .as_str()
                     .ok_or_else(|| invalid("invalid model"))?;
-                let prompt = request["prompt"]
-                    .as_str()
-                    .ok_or_else(|| invalid("invalid prompt"))?;
+                let input = request["input"].as_str().or_else(|| request["prompt"].as_str())
+                    .ok_or_else(|| invalid("invalid input"))?;
                 let tokens = request["max_tokens"].as_u64().unwrap_or(0);
                 if grant.requests == 0 {
                     return Err(invalid("Policy request budget exhausted"));
@@ -137,7 +136,7 @@ impl PolicyEngine {
                 if std::time::Instant::now() >= deadline {
                     return Err(invalid("Policy deadline exceeded"));
                 }
-                if prompt.len() > grant.max_prompt_bytes.unwrap_or(128 * 1024) {
+                if input.len() > grant.max_prompt_bytes.unwrap_or(128 * 1024) {
                     return Err(invalid("Policy prompt exceeds configured limit"));
                 }
                 let embedding = operation == "model_embed";

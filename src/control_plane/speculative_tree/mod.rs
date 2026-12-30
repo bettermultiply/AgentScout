@@ -514,6 +514,8 @@ pub struct ChanceRecord {
     pub(crate) deferred_forked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wait: Option<ChanceWait>,
+    #[serde(default)]
+    pub(crate) lazy_evaluated_candidates: BTreeSet<String>,
     #[serde(skip)]
     pub(crate) timing: ChanceTiming,
 }

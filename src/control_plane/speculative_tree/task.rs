@@ -577,6 +577,7 @@ mod tests {
             deferred_fork_env_id: None,
             deferred_forked: false,
             wait: None,
+            lazy_evaluated_candidates: BTreeSet::new(),
             timing: Default::default(),
         };
         chance.proposals = (0..2_000).map(|index| super::ProposalRecord {
