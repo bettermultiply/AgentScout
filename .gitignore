@@ -19,6 +19,9 @@ node_modules/
 !/assets/policy/sherlock/
 !/assets/policy/cost_aware/
 !/assets/policy/specagent/
+!/assets/policy/specagent_ascout/
+!/assets/policy/tomasullm_ascout/
+!/assets/policy/composed_ascout/
 !/assets/policy/spec_memory/
 !/assets/policy/paste/
 !/assets/policy/spec_actions/

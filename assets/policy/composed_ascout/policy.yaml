@@ -1,0 +1,113 @@
+# (TomasuLLM + SpecAgent)+AScout: Composes lazy COW SpecAgent (Rule 1) and eager
+# TomasuLLM run-ahead (Rule 2) in one unified policy with shared select/rebalance
+# scheduling and top-level global.dispose monotonic cross-rule coordination.
+version: 1
+language: python
+files: [decisions.py, specagent_cow.py, tomasullm_runahead.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
+requires:
+  models: [deepseek/deepseek-flash]
+  runtime_features: [branch_environment]
+policy_model_grant:
+  decisions: [predict, match]
+  models: [deepseek/deepseek-flash, zai-coding-cn/glm-5.4]
+  max_requests: 1
+  timeout_ms: 60000
+  max_prompt_bytes: 524288
+
+select:
+  function: select_composed
+  max_active_candidates: 6
+  policy_config:
+    max_active_candidates: 6
+    max_select_batch: 4
+
+rebalance:
+  function: rebalance_composed
+  policy_config:
+    max_active_candidates: 6
+
+dispose:
+  function: global_dispose
+  policy_config:
+    max_batch_chars: 8000
+
+rules:
+  - name: specagent_cow
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      function: specagent_admit
+    launch: lazy
+    predict:
+      draft:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        provenance: {source: draft_model, label: specagent_cow}
+        candidate_guidance: >-
+          You are drafting inside an isolated copy-on-write workspace for up to 8 tool steps.
+          All workspace tools (read, grep, glob, ls, edit, write, and workspace bash commands
+          including targeted tests such as pytest) execute safely inside your isolated overlay.
+          Advance the user task normally: inspect files, apply clean edits, and run targeted
+          verification. External network or out-of-workspace effects are held automatically.
+    extent:
+      function: specagent_extent
+      max_steps: 8
+    effect:
+      function: specagent_effect
+      fs_write: allow
+    match:
+      function: specagent_match
+      history: {mode: transcript_tail, max_entries: 64}
+      action_io_scope: since_chance
+      policy_config:
+        max_steps: 8
+        verifier_model: zai-coding-cn/glm-5.4
+        verifier_thinking: "low"
+        verifier_max_tokens: 2048
+        hold_final_answer: true
+    dispose: specagent_dispose
+
+  - name: tomasullm_runahead
+    admit:
+      include:
+        - {kind: tool, name: bash, max_depth: 3}
+      function: runahead_admit
+      policy_config:
+        chain_depth: 3
+    launch: eager
+    predict:
+      function: runahead_predict
+      history: {mode: transcript_tail, max_entries: 16}
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: low
+      policy_config:
+        max_live_candidates: 6
+        obs_drafter_model: deepseek/deepseek-flash
+    extent:
+      function: runahead_extent
+      max_steps: 2
+    effect:
+      function: runahead_effect
+      fs_write: allow
+    match:
+      function: runahead_match
+      outcome: tool_output
+      session_tool_reuse: true
+      history: {mode: transcript_tail, max_entries: 16}
+      action_io_scope: since_chance
+      policy_config:
+        max_batch_chars: 8000
+    dispose:
+      function: runahead_dispose
+      policy_config:
+        max_batch_chars: 8000
+
+record: true
+on_task_end: on_task_end

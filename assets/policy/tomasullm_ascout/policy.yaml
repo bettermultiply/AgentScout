@@ -1,0 +1,104 @@
+# TomasuLLM+AScout: 100% main-agent parity (Promote = 0) upgraded with AScout's COW past edit
+# barriers, eBPF action_freshness/unchanged_overlaps, static verification coverage reuse,
+# eBPF action_writes-triggered static post-edit test run-ahead, deduplicated non-binary
+# observation Salvage, cross-turn session_reusable_tools, and active rebalance preemption.
+version: 1
+language: python
+files: [decisions.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
+requires:
+  models: [deepseek/deepseek-flash]
+  runtime_features: [branch_environment]
+policy_model_grant:
+  decisions: [predict]
+  models: [deepseek/deepseek-flash]
+  max_requests: 1
+  timeout_ms: 20000
+
+rebalance:
+  function: rebalance_runahead
+  policy_config:
+    max_active_candidates: 6
+
+select:
+  function: select_weighted
+  max_active_candidates: 6
+  policy_config:
+    max_active_candidates: 6
+    max_select_batch: 4
+
+rules:
+  - name: tool_runahead
+    admit:
+      include:
+        - {kind: tool, name: bash, max_depth: 4}
+      function: admit_tool_runahead
+      policy_config:
+        chain_depth: 4
+    launch: eager
+    predict:
+      function: predict_tool_runahead
+      history: {mode: transcript_tail, max_entries: 16}
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: low
+      policy_config:
+        max_live_candidates: 6
+        obs_drafter_model: deepseek/deepseek-flash
+    extent:
+      function: extent_runahead
+      max_steps: 2
+    effect:
+      # COW isolation permits workspace edits, writes, and build/test artifacts; external
+      # network and service-restart barriers are enforced in effect_runahead.
+      function: effect_runahead
+      fs_write: allow
+    match:
+      function: match_runahead
+      outcome: tool_output
+      history: {mode: transcript_tail, max_entries: 16}
+      action_io_scope: since_chance
+      policy_config:
+        max_batch_chars: 8000
+    dispose:
+      function: dispose_runahead
+      policy_config:
+        max_batch_chars: 8000
+
+  - name: model_action_draft
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      function: admit_model_draft
+    launch: eager
+    predict:
+      function: predict_model_action
+      history: {mode: transcript_tail, max_entries: 32}
+      action_io_scope: full
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: low
+      policy_config:
+        max_live_candidates: 6
+    extent:
+      function: extent_runahead
+      max_steps: 2
+    effect:
+      function: effect_runahead
+      fs_write: allow
+    match:
+      function: match_runahead
+      session_tool_reuse: true
+      history: {mode: transcript_tail, max_entries: 16}
+      action_io_scope: since_chance
+      policy_config:
+        max_batch_chars: 8000
+    dispose:
+      function: dispose_runahead
+      policy_config:
+        max_batch_chars: 8000
