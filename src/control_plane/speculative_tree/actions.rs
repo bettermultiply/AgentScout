@@ -2,6 +2,8 @@
 use super::*;
 use crate::control_plane::gateway::agent::protocol::BeforeActionRequest;
 
+const MAX_ADMIT_RECHECKS: u8 = 16;
+
 pub(super) fn record_delivery_target(record: &mut Value, commands: &[AgentCommand]) {
     if let Some((branch, action, command)) = commands.iter().find_map(|command| match command {
         AgentCommand::ResolvePending { branch_id, operation_id, command_id, outcome: Some(outcome), .. }
@@ -19,7 +21,7 @@ pub(super) fn record_delivery_target(record: &mut Value, commands: &[AgentComman
 pub enum BeforeActionOutcome {
     Allow,
     Simulate,
-    Admit { rule_name: String },
+    Admit { rule_name: String, #[serde(default)] recheck_after_ms: Option<u64> },
     AdmitDeferred { rule_name: String, trigger: crate::protocol::contract::ForkTrigger },
     Defer { recheck_after_ms: u64 },
     Suspend { reason: BlockedReason, detail: Option<String> },
@@ -28,7 +30,7 @@ pub enum BeforeActionOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MidInferenceAdmitOutcome {
-    Admit { rule_name: String },
+    Admit { rule_name: String, #[serde(default)] recheck_after_ms: Option<u64> },
     Defer { recheck_after_ms: u64 },
     GiveUp,
 }
@@ -72,7 +74,7 @@ pub struct ToolPending {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlOperation {
     EvaluateBeforeAction(BeforeActionRequest),
-    EvaluateMidInferenceAdmit(BeforeActionRequest),
+    EvaluateMidInferenceAdmit(BeforeActionRequest, u8, bool),
     Select(Vec<String>),
     Predict(ToolPending),
     Launch(ToolPending),
@@ -105,7 +107,7 @@ impl ControlOperation {
 
     pub fn branch(&self) -> Option<&str> {
         match self {
-            Self::EvaluateBeforeAction(request) | Self::EvaluateMidInferenceAdmit(request) => Some(&request.branch_id),
+            Self::EvaluateBeforeAction(request) | Self::EvaluateMidInferenceAdmit(request, ..) => Some(&request.branch_id),
             Self::Select(_) | Self::Rebalance | Self::DiscardDeferredFork(_) => None,
             Self::Predict(tool) | Self::Launch(tool) | Self::Mark(tool) => Some(&tool.branch_id),
             Self::ReleaseMark(branch, _) => Some(branch),
@@ -204,6 +206,8 @@ pub(super) struct ValidationVersions {
     reuse_claims: Option<usize>,
     #[serde(default)]
     reuse_pool: Option<u64>,
+    #[serde(default)]
+    sibling_outputs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,7 +536,7 @@ impl SpeculativeTree {
         };
         let reply = match outcome {
             BeforeActionOutcome::Allow => return self.release_authority(&branch_id, &action_id, None, actions),
-            BeforeActionOutcome::Admit { rule_name } => {
+            BeforeActionOutcome::Admit { rule_name, recheck_after_ms } => {
                 if branch.yielded || branch.status == BranchStatus::Promoting {
                     return self.release_authority(&branch_id, &action_id, None, actions);
                 }
@@ -543,6 +547,9 @@ impl SpeculativeTree {
                     action_kind, name: name.clone(), parent_action_id: None, arguments: None, started_at_ms: None, progress: None,
                 })?;
                 self.admit_chance(&branch_id, &action_id, &name, Some(rule_name), arguments, checkpoint, Some(timestamp_ms))?;
+                if let Some(delay) = recheck_after_ms.filter(|_| action_kind == ActionKind::ModelInference) {
+                    self.defer_admit(request_snapshot, delay, MAX_ADMIT_RECHECKS, true);
+                }
                 return Ok(());
             }
             BeforeActionOutcome::AdmitDeferred { rule_name, trigger } => {
@@ -581,13 +588,7 @@ impl SpeculativeTree {
                     self.register_action(&branch_id, action_id.clone(), ActionRecord {
                         action_kind, name: name.clone(), parent_action_id: None, arguments: Some(arguments), started_at_ms: None, progress: None,
                     })?;
-                    self.deferred_admits.insert(
-                        (branch_id.clone(), action_id.clone()),
-                        DeferredAdmit {
-                            request: request_snapshot,
-                            recheck_at_ms: now_ms().saturating_add(recheck_after_ms),
-                        },
-                    );
+                    self.defer_admit(request_snapshot, recheck_after_ms, MAX_ADMIT_RECHECKS, false);
                 }
                 return self.release_authority(&branch_id, &action_id, None, actions);
             }
@@ -608,18 +609,29 @@ impl SpeculativeTree {
         Ok(())
     }
 
-    fn recheck_eligible(&self, request: &BeforeActionRequest) -> bool {
-        !self.is_stopping() && self.branches.get(&request.branch_id).is_some_and(|branch| {
+    fn defer_admit(&mut self, request: BeforeActionRequest, delay: u64, remaining: u8, admitted: bool) {
+        if remaining != 0 && request.action_kind == ActionKind::ModelInference {
+            self.deferred_admits.insert(
+                (request.branch_id.clone(), request.action_id.clone()),
+                DeferredAdmit { request, recheck_at_ms: now_ms().saturating_add(delay), remaining, admitted },
+            );
+        }
+    }
+
+    pub(super) fn recheck_eligible(&self, request: &BeforeActionRequest, admitted: bool) -> bool {
+        request.action_kind == ActionKind::ModelInference && !self.is_stopping() && self.branches.get(&request.branch_id).is_some_and(|branch| {
             !branch.status.is_discarded() && !branch.yielded && branch.status != BranchStatus::Promoting
-                && branch.active_actions.contains_key(&request.action_id)
-        }) && !self.chances.values().any(|chance| {
+                && branch.active_actions.get(&request.action_id).is_some_and(|action| action.action_kind == ActionKind::ModelInference && action.started_at_ms.is_some())
+        }) && (admitted || !self.chances.values().any(|chance| {
             chance.parent_branch_id == request.branch_id && chance.operation_id == request.action_id
-        })
+        }))
     }
 
     fn complete_mid_inference_admit(
         &mut self,
         request: BeforeActionRequest,
+        remaining: u8,
+        admitted: bool,
         result: Result<ControlResult, String>,
         actions: &mut ControlActions,
     ) -> io::Result<()> {
@@ -638,26 +650,23 @@ impl SpeculativeTree {
             _ => unreachable!(),
         };
         match outcome {
-            MidInferenceAdmitOutcome::Admit { rule_name } => {
+            MidInferenceAdmitOutcome::Admit { rule_name, recheck_after_ms } => {
                 let chance_id = self.admit_chance(
                     &request.branch_id,
                     &request.action_id,
                     &request.name,
                     Some(rule_name),
-                    request.arguments,
-                    request.checkpoint,
+                    request.arguments.clone(),
+                    request.checkpoint.clone(),
                     Some(now_ms()),
                 )?;
                 self.change_authority_state(&chance_id, AuthorityState::Fetching)?;
+                if let Some(delay) = recheck_after_ms {
+                    self.defer_admit(request, delay, remaining.saturating_sub(1), true);
+                }
             }
             MidInferenceAdmitOutcome::Defer { recheck_after_ms } => {
-                self.deferred_admits.insert(
-                    (request.branch_id.clone(), request.action_id.clone()),
-                    DeferredAdmit {
-                        request,
-                        recheck_at_ms: now_ms().saturating_add(recheck_after_ms),
-                    },
-                );
+                self.defer_admit(request, recheck_after_ms, remaining.saturating_sub(1), admitted);
             }
             MidInferenceAdmitOutcome::GiveUp => {}
         }
@@ -759,10 +768,11 @@ impl SpeculativeTree {
             .iter()
             .filter(|((branch_id, action_id), deferred)| {
                 deferred.recheck_at_ms <= now
+                    && self.recheck_eligible(&deferred.request, deferred.admitted)
                     && !self.work_operations().any(|work| {
                         matches!(
                             work,
-                            ControlOperation::EvaluateMidInferenceAdmit(req)
+                            ControlOperation::EvaluateMidInferenceAdmit(req, ..)
                                 if req.branch_id == *branch_id && req.action_id == *action_id
                         )
                     })
@@ -771,18 +781,9 @@ impl SpeculativeTree {
             .collect();
         for key in due {
             let Some(deferred) = self.deferred_admits.remove(&key) else { continue };
-            let Ok(branch) = self.branch(&key.0) else { continue };
-            if branch.status.is_discarded()
-                || branch.yielded
-                || branch.status == BranchStatus::Promoting
-                || !branch.active_actions.contains_key(&key.1)
-                || self.chances.values().any(|chance| {
-                    chance.parent_branch_id == key.0 && chance.operation_id == key.1
-                })
-            {
-                continue;
-            }
-            self.schedule(ControlOperation::EvaluateMidInferenceAdmit(deferred.request), actions);
+            self.schedule(ControlOperation::EvaluateMidInferenceAdmit(
+                deferred.request, deferred.remaining, deferred.admitted,
+            ), actions);
         }
         Ok(())
     }
@@ -843,12 +844,24 @@ impl SpeculativeTree {
             });
             hash.finish()
         });
+        let sibling_outputs = {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hash = DefaultHasher::new();
+            self.sibling_outputs(candidate).for_each(|branch| {
+                (&branch.branch_id, branch.status.status_fields().0, self.is_candidate_finished(branch)).hash(&mut hash);
+                if let Some(fact) = self.candidate_model_fact(&branch.branch_id) {
+                    (&fact.action_id, fact.timestamp_ms).hash(&mut hash);
+                }
+            });
+            Some(hash.finish())
+        };
         Some(ValidationVersions {
             authority: self.authority_version,
             candidate: candidate.version,
             parent: parent.version,
             chance: chance.version,
             reuse_pool,
+            sibling_outputs,
             reuse_claims: self.pending_tool_reuse.as_ref()
                 .filter(|_| candidate.yielded && reuse_boundary)
                 .map(|pending| pending.claimed_targets.len()),
@@ -906,7 +919,7 @@ impl SpeculativeTree {
             self.discard_expired_validation(&work, &mut actions)?;
             return Ok(actions);
         }
-        if matches!(&work, ControlOperation::EvaluateMidInferenceAdmit(request) if !self.recheck_eligible(request)) {
+        if matches!(&work, ControlOperation::EvaluateMidInferenceAdmit(request, _, admitted) if !self.recheck_eligible(request, *admitted)) {
             return Ok(actions);
         }
         // Filter against the versions used for evaluation before applying its own writes.
@@ -929,7 +942,7 @@ impl SpeculativeTree {
         };
         match work {
             ControlOperation::EvaluateBeforeAction(request) => self.complete_before_action(request, result, &mut actions)?,
-            ControlOperation::EvaluateMidInferenceAdmit(request) => self.complete_mid_inference_admit(request, result, &mut actions)?,
+            ControlOperation::EvaluateMidInferenceAdmit(request, remaining, admitted) => self.complete_mid_inference_admit(request, remaining, admitted, result, &mut actions)?,
             ControlOperation::Select(ids) => {
                 self.complete_select(ids, result, &mut actions)?;
             }
@@ -1320,7 +1333,7 @@ impl SpeculativeTree {
             .copied().unwrap_or_default()
     }
 
-    fn authorize_authority(&mut self, id: &str, actions: &mut ControlActions) -> io::Result<()> {
+    pub(crate) fn authorize_authority(&mut self, id: &str, actions: &mut ControlActions) -> io::Result<()> {
         let chance = self.chance(id)?;
         if chance.authority != AuthorityState::NotRequested || !self.chance_waiting_live(chance) {
             return Ok(());
@@ -1860,7 +1873,7 @@ impl SpeculativeTree {
                         verdict: "incompatible".into(),
                         validated_at_ms: None,
                         validation_duration_ms: None,
-                        intent: DispositionIntent::Discard,
+                        intent: DispositionIntent::Discard { notification: None },
                         audit: None,
                         policy_error: None,
                     },
@@ -1884,21 +1897,29 @@ impl SpeculativeTree {
                 }
             }
             if matches!(&intent, DispositionIntent::Salvage(part) if part.results.is_empty() && part.model_output.is_none() && part.reuse.is_none()) {
-                intent = DispositionIntent::Discard;
+                intent = DispositionIntent::Discard { notification: None };
             }
         }
         let Some(chance_id) = branch.chance_id.clone() else {
             actions.settlement_partial = true;
             return Ok(());
         };
+        let branch = self.branch(&candidate)?;
         actions.settlement_applied = true;
         let proposal = self.branch_proposal(&candidate).cloned();
         let salvage = matches!(intent, DispositionIntent::Salvage(_));
         let cross_boundary = self.cross_boundary_tool_reuse_due(branch);
         let cross_boundary_salvage = cross_boundary && matches!(&intent,
             DispositionIntent::Salvage(part) if part.reuse.as_deref().is_some_and(|reuse| self.valid_tool_reuse(branch, reuse)));
-        if cross_boundary && let Some(pending) = &mut self.pending_tool_reuse {
-            pending.evaluated_candidates.insert(candidate.clone());
+        if cross_boundary {
+            if let Some(pending) = &mut self.pending_tool_reuse {
+                pending.evaluated_candidates.insert(candidate.clone());
+            } else if let Some(parent) = self.chance_parent(self.branch(&candidate)?)
+                && let Some(chance_id) = self.lazy_tool_reuse_chance(parent).map(|chance| chance.chance_id.clone())
+                && let Some(chance) = self.chances.get_mut(&chance_id)
+            {
+                chance.lazy_evaluated_candidates.insert(candidate.clone());
+            }
         }
         let branch = self.branch(&candidate)?;
         let yielded = branch.yielded;
@@ -1986,7 +2007,7 @@ impl SpeculativeTree {
             && !stopped
             && !preempted
             && !cross_boundary_salvage
-            && !matches!(intent, DispositionIntent::Promote { .. } | DispositionIntent::Discard)
+            && !matches!(intent, DispositionIntent::Promote { .. } | DispositionIntent::Discard { .. })
             && record.policy_error.is_none()
             && verdict != ValidationVerdict::Discard
         {
@@ -2057,12 +2078,12 @@ impl SpeculativeTree {
             return Ok(());
         }
         let branch = self.branch(&candidate)?;
-        let requested = match intent {
+        let requested = match &intent {
             // Reattachment changes arbitration, not the Runtime fork base or Pi history.
-            DispositionIntent::Promote { notification } => Some((AcceptanceKind::Full, notification)),
-            DispositionIntent::Salvage(part) if part.reuse.as_deref().is_none_or(|reuse| self.valid_tool_reuse(branch, reuse)) => Some((AcceptanceKind::Part(part), None)),
+            DispositionIntent::Promote { notification } => Some((AcceptanceKind::Full, notification.clone())),
+            DispositionIntent::Salvage(part) if part.reuse.as_deref().is_none_or(|reuse| self.valid_tool_reuse(branch, reuse)) => Some((AcceptanceKind::Part(part.clone()), None)),
             DispositionIntent::Salvage(_) => None,
-            DispositionIntent::Wait | DispositionIntent::Discard | DispositionIntent::Yield(..) => None,
+            DispositionIntent::Wait | DispositionIntent::Discard { .. } | DispositionIntent::Yield(..) => None,
         };
         let ancestor_unresolved = salvage && self.ancestor_assumptions_unresolved(branch);
         if let Some((kind, notification)) = requested
@@ -2083,6 +2104,16 @@ impl SpeculativeTree {
                 YieldOptions::default(),
                 actions,
             );
+        }
+        if let DispositionIntent::Discard { notification: Some(notification) } = &intent {
+            let part = PartialDisposition {
+                results: vec![NotifiedResult {
+                    id: format!("discard:{}", candidate), files: Vec::new(),
+                    notification: notification.clone(), include_assistant_text: false, include_thinking: false,
+                }],
+                ..Default::default()
+            };
+            let _ = self.apply_partial_delivery(&candidate, &chance_id, &part, false, true, actions)?;
         }
         self.discard_after_validation(
             &candidate,
@@ -2810,9 +2841,10 @@ impl SpeculativeTree {
                 if self.cross_boundary_tool_reuse_due(branch) {
                     // A same-boundary replacement still gets first refusal. After that,
                     // apply one verdict at a time so the next sees committed target IDs.
-                    let pending = self.pending_tool_reuse.as_ref().unwrap();
                     if !self.acceptance_busy()
-                        && !self.chances.values().any(|chance| pending.owns(chance) && self.chance_waiting_live(chance))
+                        && !self.pending_tool_reuse.as_ref().is_some_and(|pending| {
+                            self.chances.values().any(|chance| pending.owns(chance) && self.chance_waiting_live(chance))
+                        })
                         && !self.work_operations().any(|work| matches!(work, ControlOperation::Match(_) | ControlOperation::Dispose(_, _)))
                     {
                         if self.has_fresh_match(&candidate) {
@@ -2933,6 +2965,54 @@ mod cohort_tests {
     use super::*;
 
     #[test]
+    fn explicit_model_rechecks_create_ordered_chances_with_a_fixed_budget() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        let request: BeforeActionRequest = serde_json::from_value(json!({
+            "task_id": tree.execution_id(), "branch_id":"authority", "action_id":"model",
+            "action_kind":"model_inference", "name":"model", "timestamp_ms":1,
+        })).unwrap();
+        let decision = || Ok(ControlResult::BeforeAction(BeforeActionOutcome::Admit {
+            rule_name: "test".into(), recheck_after_ms: Some(0),
+        }));
+        let mut actions = ControlActions::default();
+        tree.complete_before_action(request.clone(), decision(), &mut actions).unwrap();
+        // Duplicate initial decisions do not create extra chances or replenish the timer.
+        tree.complete_before_action(request, decision(), &mut actions).unwrap();
+        let mut waiting = ControlActions::default();
+        tree.progress_deferred_admits(&mut waiting).unwrap();
+        assert!(waiting.operations.is_empty());
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: tree.execution_id().to_owned(), branch_id: "authority".into(), action_id: "model".into(),
+            action_kind: ActionKind::ModelInference, name: "model".into(), parent_action_id: None,
+            arguments: json!({}), checkpoint: None, timestamp_ms: 1,
+        }).unwrap();
+        for index in 1..=MAX_ADMIT_RECHECKS {
+            assert_eq!(tree.chances.len(), usize::from(index));
+            let mut actions = ControlActions::default();
+            tree.progress_deferred_admits(&mut actions).unwrap();
+            let [(work, ControlOperation::EvaluateMidInferenceAdmit(_, remaining, true))] = actions.operations.as_slice() else {
+                panic!("expected one continuation");
+            };
+            assert_eq!(*remaining, MAX_ADMIT_RECHECKS + 1 - index);
+            tree.complete_work(*work, Ok(ControlResult::MidInferenceAdmit(MidInferenceAdmitOutcome::Admit {
+                rule_name: "test".into(), recheck_after_ms: Some(0),
+            }))).unwrap();
+            let chance = tree.chance(&format!("chance-{}", index + 1)).unwrap();
+            assert_eq!(chance.operation_id, "model");
+            assert_eq!(chance.authority, AuthorityState::Fetching);
+        }
+        assert_eq!(tree.chances.len(), usize::from(MAX_ADMIT_RECHECKS) + 1);
+        assert!(tree.deferred_admits.is_empty());
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: tree.execution_id().to_owned(), branch_id: "authority".into(), action_id: "model".into(),
+            action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+            result: json!({"content":"actual"}), evidence: None, timestamp_ms: 2,
+        }).unwrap();
+        assert!(tree.chances.values().all(|chance| chance.authority == AuthorityState::Arrived));
+    }
+
+    #[test]
     fn deferred_fork_follows_environment_after_promotion() {
         use crate::protocol::contract::{ExecutionAccess, ExecutionIdentity, ForkTrigger};
 
@@ -3021,6 +3101,7 @@ mod cohort_tests {
         boundary.authority = AuthorityState::Arrived;
         boundary.authority_outcome = Some(json!({"tool_calls":[]}));
         tree.branch_mut("authority").unwrap().action_facts.insert("model".into(), ActionFinishedFact {
+            usage: None,
             action_id: "model".into(), action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
             timestamp_ms: 100, started_at_ms: None, result: Some(json!({})), evidence: None, tool_calls: None,
         });
@@ -3074,6 +3155,7 @@ mod cohort_tests {
         c.authority = AuthorityState::Arrived;
         c.authority_outcome = Some(json!({"tool_calls":[{"id":"target","name":"bash"}]}));
         tree.branch_mut(&salving).unwrap().action_facts.insert("source".into(), ActionFinishedFact {
+            usage: None,
             action_id: "source".into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
             timestamp_ms: 2, started_at_ms: None, result: Some(json!({"tool_name":"bash"})), evidence: None, tool_calls: None,
         });

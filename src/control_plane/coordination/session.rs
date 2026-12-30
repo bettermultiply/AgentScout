@@ -48,12 +48,17 @@ impl Prepared {
         if let Some(ended) = &ended {
             tree.reopen_execution(&run_id, ended.sequence)?;
         } else {
-            tree.set_execution_id(run_id)?;
+            tree.set_execution_id(run_id.clone())?;
         }
         let engine = PolicyEngine::default();
         let mut policy = engine.compile(&selected_policy)?;
         if let Some(saved_policy) = &saved_policy {
             policy.apply_parameters(saved_policy)?;
+        }
+        policy.set_run_id(&run_id);
+        if policy.record_dir().is_some_and(|dir| dir == policy.source().with_file_name(".state")) {
+            let name = policy.record(&selected_policy)?.name;
+            policy.set_record_dir(run_dir.parent().unwrap_or(Path::new(".")).join("policy_state").join(name));
         }
         let runtime_config = runtime_config.or_else(|| policy.runtime_config_path().map(Path::to_owned));
         let policy_record = policy.record(&selected_policy)?;

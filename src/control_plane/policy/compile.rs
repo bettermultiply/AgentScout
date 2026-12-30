@@ -663,8 +663,12 @@ fn effect_options(binding: Option<&Binding>) -> (Cow<'_, EffectOptions>, bool) {
 pub struct PolicyModelGrant {
     pub decisions: Vec<Decision>,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub embed_models: Vec<String>,
     pub max_requests: usize,
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub max_prompt_bytes: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -764,6 +768,8 @@ pub struct CompiledPolicy {
     pub(super) digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) record_dir: Option<PathBuf>,
+    #[serde(skip)]
+    pub(super) run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) policy_model_grant: Option<PolicyModelGrant>,
 }
@@ -972,6 +978,12 @@ impl CompiledPolicy {
     pub(crate) fn required_models(&self) -> &[String] {
         &self.requires.models
     }
+
+    pub(crate) fn set_run_id(&mut self, id: &str) { self.run_id = Some(super::record::safe_run_id(id)); }
+
+    pub fn set_record_dir(&mut self, dir: PathBuf) { self.record_dir = Some(dir); }
+
+    pub fn record_dir(&self) -> Option<&Path> { self.record_dir.as_deref() }
 
     pub fn policy_model_grant(&self) -> Option<&PolicyModelGrant> {
         self.policy_model_grant.as_ref()
@@ -1411,6 +1423,7 @@ impl PolicyEngine {
             requires: definition.requires,
             digest: String::new(),
             record_dir,
+            run_id: None,
             policy_model_grant: definition.policy_model_grant,
         };
         let mut slot = self.worker.lock().unwrap();

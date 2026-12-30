@@ -166,7 +166,10 @@ pub(super) enum DispositionOutput {
         #[serde(default)]
         candidate_policy_state: serde_json::Map<String, Value>,
     },
-    Discard,
+    Discard {
+        #[serde(default)]
+        notification: Option<String>,
+    },
     Wait,
 }
 
@@ -177,6 +180,10 @@ pub(super) struct DeliveredResultOutput {
     #[serde(default)]
     pub files: Option<Vec<String>>,
     pub notification: String,
+    #[serde(default)]
+    pub include_assistant_text: bool,
+    #[serde(default)]
+    pub include_thinking: bool,
 }
 
 use crate::control_plane::speculative_tree::ToolReuse as ToolReuseOutput;
@@ -274,7 +281,7 @@ pub(crate) fn validate_decision_result(
             let parsed: AdmitOutput = serde_json::from_value(result.clone()).map_err(|_| invalid_err())?;
             if let AdmitOutput::Structured(s) = parsed {
                 if s.recheck_after_ms.is_some() {
-                    require(!s.admit && s.fork_trigger.is_none(), "invalid or currently unsupported admit.check result")?;
+                    require(s.fork_trigger.is_none(), "invalid or currently unsupported admit.check result")?;
                 }
                 if let Some(trigger) = &s.fork_trigger {
                     require(
@@ -380,8 +387,8 @@ fn validate_tool_reuses(mappings: &[ToolReuseOutput]) -> bool {
         {
             return false;
         }
-        match (&mapping.arguments, mapping.output_position) {
-            (None, None) | (Some(_), Some(_)) => {}
+        match (&mapping.arguments, mapping.output_position, &mapping.derived_output) {
+            (None, None, None) | (Some(_), Some(_), None) | (None, None, Some(_)) => {}
             _ => return false,
         }
     }
@@ -460,7 +467,9 @@ fn results_within_ceiling(
     sub.iter().all(|r| {
         sup.iter()
             .find(|sr| sr.id == r.id)
-            .is_some_and(|sr| files_within_ceiling(&r.files, &sr.files))
+            .is_some_and(|sr| files_within_ceiling(&r.files, &sr.files)
+                && (!r.include_assistant_text || sr.include_assistant_text)
+                && (!r.include_thinking || sr.include_thinking))
     })
 }
 
@@ -480,7 +489,7 @@ fn reuses_within_ceiling(
 
 fn validate_monotonic_downgrade(local: &DispositionOutput, global: &DispositionOutput) -> bool {
     match (local, global) {
-        (_, DispositionOutput::Discard) => true,
+        (_, DispositionOutput::Discard { .. }) => true,
         (DispositionOutput::Wait, DispositionOutput::Wait) => true,
         (DispositionOutput::Promote { .. }, DispositionOutput::Promote { .. } | DispositionOutput::Salvage { .. }) => true,
         (
@@ -531,7 +540,11 @@ fn validate_entry_against_match_and_lifecycle(
     ));
 
     match disp {
-        DispositionOutput::Discard => {}
+        DispositionOutput::Discard { notification } => {
+            if notification.as_deref().is_some_and(|s| !nonblank_str(s)) {
+                return Err(());
+            }
+        }
         DispositionOutput::Wait if !is_finished => {}
         DispositionOutput::Wait => return Err(()),
         DispositionOutput::Promote { notification } => {
@@ -602,6 +615,40 @@ fn validate_partial_against_ceiling(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dispose_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn delivered_text_flags_are_allowed_but_global_dispose_cannot_enable_them() {
+        let delivered = json!({"id":"result", "files":[], "notification":"review",
+            "include_assistant_text":true, "include_thinking":true});
+        let mut data = json!({"candidates":[{"branch_id":"candidate", "is_finished":false,
+            "yielded":true, "match":{"verdict":"compatible", "salvageable_results":[delivered]}}]});
+        let global = json!({"candidate":{"intent":"Yield", "results":[delivered]}});
+        validate_decision_result(Decision::Dispose, &data, &global).unwrap();
+
+        for flag in ["include_assistant_text", "include_thinking"] {
+            let mut local = global["candidate"].clone();
+            local["results"][0][flag] = json!(false);
+            data["candidates"][0]["local_disposition"] = local.clone();
+            validate_decision_result(Decision::Dispose, &data, &json!({"candidate":local})).unwrap();
+            assert!(validate_decision_result(Decision::Dispose, &data, &global).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn discard_notification_must_not_be_blank() {
+        let data = json!({"candidates":[{"branch_id":"candidate", "is_finished":true,
+            "yielded":false, "match":{"verdict":"incompatible"}}]});
+        let validate = |notification| validate_decision_result(Decision::Dispose, &data,
+            &json!({"candidate":{"intent":"Discard", "notification":notification}}));
+        validate("reason").unwrap();
+        assert!(validate("   ").is_err());
+    }
 }
 
 fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {

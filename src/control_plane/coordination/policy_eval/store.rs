@@ -208,7 +208,7 @@ impl EvidenceWriter {
                     .collect(),
             },
             ControlOperation::EvaluateBeforeAction(request)
-            | ControlOperation::EvaluateMidInferenceAdmit(request) => {
+            | ControlOperation::EvaluateMidInferenceAdmit(request, ..) => {
                 let branch = tree.branches.get(&request.branch_id)?;
                 Settlement::Action {
                     boundary: ActionDecision::Admit,
@@ -217,7 +217,7 @@ impl EvidenceWriter {
                     role: branch.role,
                     depth: branch.assumption_set.len(),
                     rule: links(&request.branch_id).1,
-                    is_recheck: matches!(work, ControlOperation::EvaluateMidInferenceAdmit(_)),
+                    is_recheck: matches!(work, ControlOperation::EvaluateMidInferenceAdmit(..)),
                     prior_state: BTreeMap::new(),
                 }
             }

@@ -474,6 +474,8 @@ pub enum AgentMessage {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         toolcall: Option<String>,
+        #[serde(default)]
+        source_truncated: bool,
         timestamp_ms: u64,
     },
     ModelRequest {
