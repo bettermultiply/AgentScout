@@ -28,11 +28,10 @@ rules:
   - name: tool_runahead
     admit:
       include:
-        - {kind: tool, name: bash, max_depth: 4}
-        - {kind: tool, name: read, max_depth: 4}
+        - {kind: tool, name: bash, max_depth: 2}
       function: admit_tool_runahead
       policy_config:
-        chain_depth: 4
+        chain_depth: 2
     launch: eager
     predict:
       function: predict_tool_runahead
@@ -40,12 +39,16 @@ rules:
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
+        candidate_guidance: >-
+          Predict and invoke the single next tool call the main agent is most likely to issue next,
+          matching the repository's existing tool and command conventions (no extra flags, wrappers,
+          or redundant cd prefixes). Keep reasoning brief and do not run multi-step loops.
       policy_config:
         max_live_candidates: 3
         obs_drafter_model: deepseek/deepseek-flash
     extent:
       function: extent_runahead
-      max_steps: 4
+      max_steps: 2
     effect:
       # COW isolation permits workspace writes; external network barrier is enforced in
       # effect_runahead + match_runahead (YAML net_access: block would stall all candidate
@@ -69,6 +72,10 @@ rules:
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
+        candidate_guidance: >-
+          Predict and invoke the single next tool call the main agent is most likely to issue next,
+          matching the repository's existing tool and command conventions (no extra flags, wrappers,
+          or redundant cd prefixes). Keep reasoning brief and do not run multi-step loops.
       policy_config:
         max_live_candidates: 3
     extent:

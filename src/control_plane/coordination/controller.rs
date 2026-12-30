@@ -2478,8 +2478,10 @@ fn match_facts(
     let selected_result = result
         .filter(|value| !value.is_null())
         .or(fact_result);
-    let selected_evidence =
-        fact_evidence.or_else(|| branch_id.and_then(|id| tree.candidate_evidence(id)));
+    // Keep candidate/branch evidence scoped to this branch's own action fact; never fall
+    // back to chance.authority_evidence (which would leak authority.tool_calls into an
+    // in-flight candidate before its own model_inference finishes).
+    let selected_evidence = fact_evidence;
     let selected_tool_calls = fact
         .and_then(|item| item.tool_calls.as_ref())
         .or_else(|| selected_result.and_then(|item| item.get("tool_calls")))
@@ -3144,5 +3146,46 @@ dispose: dispose
             policy_span_result(Decision::Effect, &json!({"mode": "simulate"})).as_deref(),
             Some("simulate")
         );
+    }
+
+    #[test]
+    fn in_flight_candidate_match_facts_does_not_echo_authority_tool_calls() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("root", "").unwrap();
+        let chance_id = tree
+            .admit_chance("root", "model-1", "model", Some("model_action_draft".into()), json!({}), None, Some(1))
+            .unwrap();
+        tree.chance_mut(&chance_id).unwrap().speculation_kind = Some(ActionKind::ModelInference);
+        let proposal = json!({"provenance": {"source": "draft_model", "label": "model_action_draft"}});
+        let AgentCommand::StartCandidate { branch_id, .. } =
+            tree.create_candidate(&chance_id, Some("model_action_draft".into()), &proposal).unwrap()
+        else {
+            panic!("expected StartCandidate");
+        };
+        let authority_calls = json!([{
+            "id": "auth-call-1",
+            "name": "bash",
+            "arguments": {"command": "pytest tests/test_core.py"},
+        }]);
+        tree.record_authority_outcome(
+            &chance_id,
+            json!({"model_action_id": "model-1", "tool_calls": authority_calls}),
+            Some(json!({"tool_calls": authority_calls})),
+        )
+        .unwrap();
+
+        let branch = tree.branch(&branch_id).unwrap();
+        let proposal_rec = tree.branch_proposal(&branch_id).unwrap();
+        let (_, _, candidate_facts, ..) = build_candidate_facts_view(
+            &tree,
+            branch,
+            Some(&chance_id),
+            "model-1",
+            proposal_rec,
+            &[],
+        );
+        assert!(candidate_facts["tool_calls"].is_null(), "in-flight candidate must not echo authority tool_calls: {candidate_facts}");
+        assert!(candidate_facts["evidence"].is_null(), "in-flight candidate must not echo authority evidence: {candidate_facts}");
+        assert_eq!(candidate_facts["active_tools"], json!([]));
     }
 }

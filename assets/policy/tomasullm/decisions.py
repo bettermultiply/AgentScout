@@ -1,16 +1,17 @@
-"""TomasuLLM-Vanilla speculative execution policy for AScout.
+"""TomasuLLM-Vanilla speculative execution policy for AScout (arXiv:2609.38201v2 §3.6–§3.7, Table 9).
 
 Faithful baseline semantics:
-  - COW-isolated workspace execution (fs_write: allow) for read/edit/write/search/bash
-    with workspace_shell_boundary enforcement and a serial barrier on external network calls.
-  - Latency-weighted out-of-order scheduling (select_weighted).
-  - Two drafting pipelines:
-      * tool_runahead: drafts predicted tool observation and advances dependent step(s) in
-        an isolated COW branch; promotes strictly on exact/canonical observation match +
-        freshness, otherwise strictly discards (no partial salvage, no cross-turn Yield).
-      * model_action_draft: drafts the next tool call while authority reasons; reuses
-        strictly on exact tool name + canonical arguments match + freshness (or waits while
-        that exact tool call is in flight), otherwise strictly discards.
+  - Main-agent parity (Table 9): NEVER uses Promote to replace the main agent's own LLM turn.
+    The frontier model always decodes its own turn; TomasuLLM only pre-executes tool calls in
+    COW overlays and commits validated tool outputs + COW workspace write deltas via
+    Salvage(reuse_tool_result=..., results=...) when V_reuse = V_act & V_dep & V_record & V_effect holds.
+  - COW-isolated workspace execution (fs_write: allow) for read/edit/write/search/bash with
+    workspace_shell_boundary enforcement and a serial barrier on external network calls.
+  - Latency-weighted out-of-order scheduling (select_weighted) with high-latency gating
+    (_dispatch_weight >= 30) on tool_runahead so fast read/grep/sed calls do not pay obs_drafter cost.
+  - Strict wrapper canonicalization (V_act): strips redundant leading `cd <workspace> &&` and
+    collapses unquoted spaces/tabs while keeping exact command/flag/pipe identity (no pipe rewriting,
+    no partial salvage of diverged branches, no cross-turn Yield after mismatch).
 """
 from __future__ import annotations
 
@@ -46,10 +47,23 @@ EXTERNAL_BARRIER_BINARIES = frozenset({
     'docker', 'podman', 'kubectl', 'systemctl', 'service', 'reboot', 'shutdown',
 })
 _QUOTE_OR_SPACE_RE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<ws>[ \t]+)""")
+_LEADING_CD_RE = re.compile(
+    r"""^\s*cd\s+(?:'([^']+)'|"([^"]+)"|([^\s;&|]+))\s*&&\s*(.+)$""",
+    re.DOTALL,
+)
 
 
-def _normalize_shell_command(command: str) -> str:
+def _normalize_shell_command(command: str, workspace: str = '') -> str:
     stripped = command.strip()
+    if workspace:
+        ws = normpath(workspace)
+        match = _LEADING_CD_RE.match(stripped)
+        if match:
+            target = match.group(1) or match.group(2) or match.group(3)
+            if target in ('.', './', '$PWD', '${PWD}') or (
+                target.startswith('/') and '..' not in target.split('/') and normpath(target) == ws
+            ):
+                stripped = match.group(4).strip()
     if '<<' in stripped:
         return stripped
     return _QUOTE_OR_SPACE_RE.sub(lambda m: ' ' if m.group('ws') else m.group(0), stripped)
@@ -138,7 +152,7 @@ def _canonical_tool_key(tool: str | None, arguments: Any, workspace: str = '') -
         command = normalized.get('command')
         if not isinstance(command, str) or not command.strip():
             return None
-        normalized['command'] = _normalize_shell_command(command)
+        normalized['command'] = _normalize_shell_command(command, workspace)
     elif isinstance(normalized.get('path'), str):
         normalized['path'] = _normalize_workspace_path(normalized['path'], workspace)
     try:
@@ -163,7 +177,6 @@ def _dispatch_weight(tool: str | None, arguments: Mapping[str, Any]) -> int:
         if (
             binary in HIGH_LATENCY_BINARIES
             or words[0].endswith('/test')
-            or binary == 'test'
             or (binary in ('python', 'python3') and any(w in ('pytest', 'unittest') for w in head))
         ):
             weights.append(30)
@@ -203,17 +216,15 @@ def select_weighted(
 
 
 def admit_tool_runahead(op: ap.AdmitOp, branch: ap.BranchView, policy_config: Mapping[str, Any]) -> bool:
-    if op.name not in ('bash', 'read'):
+    if op.name != 'bash':
         return False
     if branch.assumption_depth >= policy_config['chain_depth']:
         return False
     if effect_runahead(ap.EffectAction(kind='tool_execution', tool=op.name, arguments=op.arguments)).mode is not ap.EffectMode.ALLOW:
         return False
-    if op.name == 'read':
-        return branch.assumption_depth > 0
-    if branch.assumption_depth == 0 and _dispatch_weight(op.name, op.arguments) < 5:
-        return False
-    return True
+    # Only speculate high-latency tools (pytest, bin/test, cargo, make, etc.) so fast
+    # shell commands never pay synchronous obs_drafter latency.
+    return _dispatch_weight(op.name, op.arguments) >= 30
 
 
 def admit_model_draft(branch: ap.BranchView) -> bool:
@@ -249,7 +260,7 @@ def predict_tool_runahead(
     provider, model = policy_config['obs_drafter_model'].split('/', 1)
     prompt = (
         'Predict the next model-visible tool observation. Return only a JSON object with '
-        '"text" (exact predicted tool text) and "is_error" (a boolean). Do not draft an action.\n'
+        '"text" (concise predicted tool output) and "is_error" (boolean pass/fail status). Do not draft an action.\n'
         f'Recent history:\n{chr(10).join(recent)}\n'
         f'In-flight {chance.tool_name}: {json.dumps(dict(chance.arguments), ensure_ascii=False)[:4096]}'
     )
@@ -291,9 +302,9 @@ def extent_runahead(
     semantic_facts: ap.SemanticFacts,
     result_facts: ap.ResultFacts,
 ) -> ap.Extent:
-    label = (semantic_facts.proposal_provenance or {}).get('label')
-    is_tool_runahead = label == TOOL_RUNAHEAD or semantic_facts.speculation_kind == 'tool_execution'
-    if not is_tool_runahead and result_facts.completed_tools:
+    # Stop after the first completed tool so both tool_runahead and model_action_draft
+    # pre-execute one candidate tool call for exact V_reuse settlement without drifting.
+    if result_facts.completed_tools:
         return ap.Extent.STOP
     if progress.phase is ap.Phase.MODEL_INFERENCE:
         return ap.Extent.CONTINUE
@@ -302,7 +313,7 @@ def extent_runahead(
     return ap.Extent.STOP
 
 
-def _canonical_text_observation(result: Any) -> tuple[bool, str] | None:
+def _observation_polarity(result: Any) -> bool | None:
     if not isinstance(result, Mapping):
         return None
     if result.get('source_truncated') or result.get('simulated'):
@@ -318,24 +329,7 @@ def _canonical_text_observation(result: Any) -> tuple[bool, str] | None:
         error = result['exit_code'] != 0
     else:
         return None
-    if type(error) is not bool:
-        return None
-    content = result.get('content')
-    if isinstance(content, str):
-        text = content
-    elif isinstance(content, list) and content:
-        parts: list[str] = []
-        for part in content:
-            if not isinstance(part, Mapping) or part.get('type') != 'text' or not isinstance(part.get('text'), str):
-                return None
-            parts.append(part['text'])
-        text = '\n'.join(parts)
-    else:
-        return None
-    normalized = '\n'.join(
-        line.rstrip() for line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n')
-    ).strip()
-    return error, normalized
+    return error if type(error) is bool else None
 
 
 def _is_tool_runahead(proposal: ap.ProposalView, candidate: ap.CandidateFacts) -> bool:
@@ -359,7 +353,15 @@ def _net_clean(evidence: Any) -> bool:
     return isinstance(net, Mapping) and net.get('truncated') is False and not net.get('accesses')
 
 
-def _match_tool_runahead(
+def _in_flight_call(candidate: ap.CandidateFacts) -> Mapping[str, Any] | None:
+    # Inspect candidate.active_tools ONLY (never fall back to candidate.tool_calls).
+    if len(candidate.active_tools) == 1:
+        active = candidate.active_tools[0]
+        return {'name': active.get('tool_name') or active.get('name'), 'arguments': active.get('arguments')}
+    return None
+
+
+def _park_tool_runahead(
     proposal: ap.ProposalView,
     candidate: ap.CandidateFacts,
     authority_outcome: Any,
@@ -369,68 +371,64 @@ def _match_tool_runahead(
     action_freshness: ap.ActionFreshness,
     authority_suffix: ap.AuthoritySuffix,
 ) -> ap.Match:
-    actual = _canonical_text_observation(authority_outcome)
-    predicted = _canonical_text_observation(proposal.payload)
-    v_pred = actual is not None and predicted is not None and actual == predicted
-    details: dict[str, Any] = {'mode': TOOL_RUNAHEAD, 'v_pred': v_pred}
+    """Boundary 1 of tool_runahead (slow tool finished; authority has not decoded next model turn yet).
 
+    TomasuLLM Table 9 never Promotes to replace the main agent's LLM turn. Instead, if the
+    predicted pass/fail polarity matches and candidate work is fresh, park once via Yield()
+    until authority's immediately next model_inference emits tool_calls for exact V_reuse.
+    Otherwise early-squash via Discard().
+    """
+    actual_err = _observation_polarity(authority_outcome)
+    pred_err = _observation_polarity(proposal.payload)
+    v_pred_polarity = actual_err is not None and pred_err is not None and actual_err == pred_err
+    details: dict[str, Any] = {
+        'mode': TOOL_RUNAHEAD,
+        'v_pred_polarity': v_pred_polarity,
+        'park_for_next_turn': False,
+    }
+    parent_writes = authority_suffix.action_writes
     if (
-        not v_pred
+        not v_pred_polarity
         or candidate.yielded
         or candidate.reattached
-        or not candidate.full_acceptance_eligible
         or authority_suffix.truncated
         or any(entry.get('kind') == 'tool_execution' for entry in authority_suffix.active_actions)
+        or (parent_writes is not None and parent_writes.truncated)
         or action_reads.truncated
         or action_writes.truncated
     ):
         return ap.Match.incompatible(details)
 
-    parent_writes = authority_suffix.action_writes
-    if parent_writes is not None and parent_writes.truncated:
-        return ap.Match.incompatible(details)
-
     tools = [entry for entry in candidate_results if entry.kind == 'tool_execution']
-    if not tools:
-        if parent_writes is not None and parent_writes.paths:
+    if tools:
+        if not action_freshness.available:
             return ap.Match.incompatible(details)
-        return ap.Match.compatible(details)
+        reads_by_id = {entry.action_id: entry for entry in action_reads.by_action}
+        writes_by_id = {entry.action_id: entry for entry in action_writes.by_action}
+        for entry in tools:
+            aid = entry.action_id
+            evidence = entry.evidence if isinstance(entry.evidence, Mapping) else {}
+            if (
+                not aid
+                or entry.source_truncated
+                or any(evidence.get(flag) for flag in ('simulated', 'source_truncated'))
+                or not _net_clean(evidence)
+                or not action_freshness.is_fresh(aid)
+                or action_freshness.has_waw_conflict(aid)
+            ):
+                return ap.Match.incompatible(details)
+            read_rec = reads_by_id.get(aid)
+            write_rec = writes_by_id.get(aid)
+            if (read_rec is not None and read_rec.truncated) or (write_rec is not None and write_rec.truncated):
+                return ap.Match.incompatible(details)
 
-    if not action_freshness.available:
-        return ap.Match.incompatible(details)
-
-    reads_by_id = {entry.action_id: entry for entry in action_reads.by_action}
-    writes_by_id = {entry.action_id: entry for entry in action_writes.by_action}
-    for entry in tools:
-        aid = entry.action_id
-        evidence = entry.evidence if isinstance(entry.evidence, Mapping) else {}
-        if (
-            not aid
-            or entry.source_truncated
-            or any(evidence.get(flag) for flag in ('simulated', 'source_truncated'))
-            or not _net_clean(evidence)
-            or not action_freshness.is_fresh(aid)
-            or action_freshness.has_waw_conflict(aid)
-        ):
-            return ap.Match.incompatible(details)
-        read_rec = reads_by_id.get(aid)
-        write_rec = writes_by_id.get(aid)
-        if (read_rec is not None and read_rec.truncated) or (write_rec is not None and write_rec.truncated):
-            return ap.Match.incompatible(details)
-
-    return ap.Match.compatible(details)
+    if tools or candidate.active_tools or candidate.branch.status is ap.BranchStatusKind.RUNNING:
+        details['park_for_next_turn'] = True
+    return ap.Match.incompatible(details)
 
 
-def _in_flight_call(candidate: ap.CandidateFacts) -> Mapping[str, Any] | None:
-    if len(candidate.active_tools) == 1:
-        active = candidate.active_tools[0]
-        return {'name': active.get('tool_name') or active.get('name'), 'arguments': active.get('arguments')}
-    if not candidate.active_tools and len(candidate.tool_calls) == 1:
-        return candidate.tool_calls[0]
-    return None
-
-
-def _match_model_action(
+def _match_tool_reuse(
+    mode: str,
     candidate: ap.CandidateFacts,
     authority: ap.CandidateFacts,
     candidate_results: Sequence[ap.ToolRecord],
@@ -440,10 +438,11 @@ def _match_model_action(
     authority_suffix: ap.AuthoritySuffix,
     workspace: str,
 ) -> ap.Match:
-    details: dict[str, Any] = {'mode': MODEL_ACTION_DRAFT, 'wait_for_tool': False}
+    """Strict V_reuse = V_act & V_dep & V_record & V_effect validation for exact tool commit."""
+    details: dict[str, Any] = {'mode': mode, 'wait_for_tool': False}
     parent_writes = authority_suffix.action_writes
     if (
-        candidate.yielded
+        (mode == MODEL_ACTION_DRAFT and candidate.yielded)
         or candidate.reattached
         or not candidate.tool_reuse_eligible
         or authority_suffix.truncated
@@ -544,8 +543,9 @@ def match_runahead(
     authority_suffix: ap.AuthoritySuffix,
     workspace: str,
 ) -> ap.Match:
-    if _is_tool_runahead(proposal, candidate):
-        return _match_tool_runahead(
+    is_tool_runahead = _is_tool_runahead(proposal, candidate)
+    if is_tool_runahead and not candidate.yielded and not candidate.tool_reuse_eligible:
+        return _park_tool_runahead(
             proposal,
             candidate,
             authority_outcome,
@@ -555,7 +555,8 @@ def match_runahead(
             action_freshness,
             authority_suffix,
         )
-    return _match_model_action(
+    return _match_tool_reuse(
+        TOOL_RUNAHEAD if is_tool_runahead else MODEL_ACTION_DRAFT,
         candidate,
         authority,
         candidate_results,
@@ -568,25 +569,14 @@ def match_runahead(
 
 
 def dispose_runahead(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+    # Main-agent parity (TomasuLLM Table 9): never Promote to replace the main agent's LLM turn.
     actions: dict[str, ap.Disposition] = {}
-    promoted = False
     claimed_targets: set[str] = set()
     for entry in candidates:
         details = entry.match.details or {}
         conflicted_ids = {
             aid for aid, writers in entry.action_writer_conflicts.items() if writers
         }
-        if (
-            entry.match.premise_compatible
-            and not promoted
-            and not entry.yielded
-            and entry.candidate.full_acceptance_eligible
-            and not conflicted_ids
-        ):
-            promoted = True
-            actions[entry.branch_id] = ap.Promote()
-            continue
-
         salvage_by_id = {result.id: result for result in entry.match.salvageable_results}
         reuses: list[ap.ToolReuse] = []
         delivered: list[ap.DeliveredResult] = []
@@ -602,10 +592,17 @@ def dispose_runahead(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
                 result = salvage_by_id.get(source.action_id)
                 if result is not None:
                     delivered.append(result)
-        if reuses and not promoted:
+        if reuses:
             actions[entry.branch_id] = ap.Salvage(results=delivered, reuse_tool_result=reuses)
-        elif details.get('wait_for_tool') and not entry.is_finished and not promoted:
+        elif details.get('wait_for_tool') and not entry.is_finished:
             actions[entry.branch_id] = ap.Wait()
+        elif (
+            details.get('park_for_next_turn')
+            and not entry.yielded
+            and not conflicted_ids
+            and (not entry.is_finished or bool(entry.candidate_results))
+        ):
+            actions[entry.branch_id] = ap.Yield()
         else:
             actions[entry.branch_id] = ap.Discard()
     return ap.Dispose(actions)
