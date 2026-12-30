@@ -1,6 +1,13 @@
 version: 1
 language: python
 files: [decisions.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
 requires:
   models: [deepseek/deepseek-flash]
   runtime_features: [branch_environment]
@@ -10,38 +17,42 @@ policy_model_grant:
   max_requests: 1
   timeout_ms: 20000
 
+rebalance: false
+
 select:
   function: select_weighted
-  max_active_candidates: 3
+  max_active_candidates: 6
   policy_config:
-    max_active_candidates: 3
-    max_select_batch: 2
+    max_active_candidates: 6
+    max_select_batch: 4
 
 rules:
   - name: tool_runahead
     admit:
       include:
-        - {kind: tool, name: bash, max_depth: 6}
-        - {kind: tool, name: read, max_depth: 6}
+        - {kind: tool, name: bash, max_depth: 4}
       function: admit_tool_runahead
       policy_config:
-        chain_depth: 6
+        chain_depth: 4
     launch: eager
     predict:
       function: predict_tool_runahead
-      history: {mode: transcript_tail, max_entries: 12}
+      history: {mode: transcript_tail, max_entries: 16}
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
       policy_config:
-        max_live_candidates: 3
+        max_live_candidates: 6
         obs_drafter_model: deepseek/deepseek-flash
     extent:
       function: extent_runahead
       max_steps: 2
     effect:
+      # COW isolation permits workspace build/test artifacts; drafted edit/write and external
+      # network barriers are enforced in effect_runahead + match_runahead (YAML net_access: block
+      # would stall all candidate tools on runtimes without eBPF net_intercept, e.g. 193).
       function: effect_runahead
-      fs_write: deny
+      fs_write: allow
     match:
       function: match_runahead
       outcome: tool_output
@@ -60,13 +71,13 @@ rules:
         model: deepseek/deepseek-flash
         thinking: low
       policy_config:
-        max_live_candidates: 3
+        max_live_candidates: 6
     extent:
       function: extent_runahead
       max_steps: 2
     effect:
       function: effect_runahead
-      fs_write: deny
+      fs_write: allow
     match:
       function: match_runahead
       action_io_scope: since_chance

@@ -105,11 +105,24 @@ impl SpeculativeTree {
         Ok(chance_id)
     }
 
-    fn proposal_for_reattach(&self, branch_id: &str, next: &str) -> Option<ProposalRecord> {
+    fn proposal_for_reattach(
+        &self,
+        branch_id: &str,
+        next: &str,
+        allow_tool_to_model: bool,
+    ) -> Option<ProposalRecord> {
         let branch = self.branches.get(branch_id)?;
         let old = self.chances.get(branch.chance_id.as_deref()?)?;
         let next = self.chances.get(next)?;
-        if matches!((old.speculation_kind, next.speculation_kind), (Some(old), Some(next)) if old != next) {
+        let compatible_kind = match (old.speculation_kind, next.speculation_kind) {
+            (Some(old_kind), Some(next_kind)) if old_kind != next_kind => {
+                allow_tool_to_model
+                    && old_kind == ActionKind::ToolExecution
+                    && next_kind == ActionKind::ModelInference
+            }
+            _ => true,
+        };
+        if !compatible_kind {
             return None;
         }
         let rule_name = self.branch_rule_name(branch_id);
@@ -122,6 +135,18 @@ impl SpeculativeTree {
         Some(proposal)
     }
 
+    fn has_undelivered_tool_facts(branch: &BranchRecord) -> bool {
+        branch.action_facts.values().any(|fact| {
+            fact.action_kind == ActionKind::ToolExecution
+                && matches!(
+                    fact.status,
+                    crate::control_plane::gateway::agent::protocol::ActionStatus::Succeeded
+                        | crate::control_plane::gateway::agent::protocol::ActionStatus::Failed
+                )
+                && !branch.yielded_action_ids.contains(&fact.action_id)
+        })
+    }
+
     fn reattach_yielded_candidates(&mut self, parent: &str, next: &str) -> io::Result<()> {
         let candidates: Vec<_> = self.pending_candidates().into_iter().filter(|id| {
             let branch = &self.branches[id];
@@ -132,7 +157,7 @@ impl SpeculativeTree {
                 && old_chance.is_none_or(|chance| chance.authority != AuthorityState::Fetching)
         }).collect();
         for id in candidates {
-            let Some(proposal) = self.proposal_for_reattach(&id, next) else {
+            let Some(proposal) = self.proposal_for_reattach(&id, next, false) else {
                 continue;
             };
             let old = self.branches[&id].chance_id.clone().unwrap();
@@ -166,10 +191,11 @@ impl SpeculativeTree {
             .into_iter()
             .filter(|id| {
                 let branch = &self.branches[id];
-                (branch.yielded || !branch.yielded_action_ids.is_empty())
+                !branch.yielded_action_ids.is_empty()
                     && branch.chance_id.as_deref() != Some(next)
                     && self.chance_parent(branch) == Some(authority)
                     && self.yield_candidate_stopped(branch)
+                    && !Self::has_undelivered_tool_facts(branch)
             })
             .collect();
         for b1_id in retired_parents {
@@ -190,9 +216,8 @@ impl SpeculativeTree {
                 .into_iter()
                 .filter(|id| self.chance_parent(&self.branches[id]) == Some(b1_id.as_str()))
                 .collect();
-            let mut reparented_any = false;
             for b2_id in children {
-                let Some(b2_proposal) = self.proposal_for_reattach(&b2_id, next) else {
+                let Some(b2_proposal) = self.proposal_for_reattach(&b2_id, next, true) else {
                     continue;
                 };
                 let c2_id = self.branches[&b2_id].chance_id.clone().unwrap();
@@ -239,10 +264,8 @@ impl SpeculativeTree {
                     DiscardedReason::NotSelected,
                     "Nested candidate reparented to authority Chance",
                 )?;
-                reparented_any = true;
             }
-            if reparented_any
-                && self.is_retired_yield_parent(&b1_id, Some(next))
+            if self.is_retired_yield_parent(&b1_id, Some(next))
                 && !self.retired_yield_parents.contains(&b1_id)
             {
                 self.retired_yield_parents.push(b1_id);
@@ -255,18 +278,12 @@ impl SpeculativeTree {
         let Some(branch) = self.branches.get(branch_id) else {
             return false;
         };
-        let has_undelivered = branch.action_facts.values().any(|fact| {
-            matches!(
-                fact.status,
-                crate::control_plane::gateway::agent::protocol::ActionStatus::Succeeded
-                    | crate::control_plane::gateway::agent::protocol::ActionStatus::Failed
-            ) && !branch.yielded_action_ids.contains(&fact.action_id)
-        });
+        let has_undelivered = Self::has_undelivered_tool_facts(branch);
         let has_live_children = self.branches.values().any(|child| {
             !child.status.is_discarded() && child.parent_branch_id.as_deref() == Some(branch_id)
         });
         branch.is_pending_candidate()
-            && (branch.yielded || !branch.yielded_action_ids.is_empty())
+            && !branch.yielded_action_ids.is_empty()
             && exclude_chance.is_none_or(|c| branch.chance_id.as_deref() != Some(c))
             && self.yield_candidate_stopped(branch)
             && !has_undelivered
@@ -868,5 +885,136 @@ mod tests {
         assert_eq!(tree.branches[&b1].rule_name.as_deref(), Some("model_explore"));
         assert_eq!(tree.branch_proposal(&b1).unwrap().rule_name.as_deref(), Some("model_explore"));
         assert_eq!(tree.chances[&c2].rule_name.as_deref(), Some("test_ahead"));
+    }
+
+    #[test]
+    fn reparent_nested_tool_runahead_child_onto_next_model_chance_and_retire_parent() {
+        let mut tree = SpeculativeTree::new("agent-1".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        tree.branch_mut("authority").unwrap().execution_state.turn_active = true;
+
+        // B1 is a model_action_draft candidate on C1 (ModelInference) that ran model-1 + tool T2.
+        let c1 = admit_model(&mut tree, "model-1");
+        let AgentCommand::StartCandidate { branch_id: b1, .. } = tree
+            .create_candidate(&c1, Some("model_action_draft".into()), &json!({"provenance": {"label": "model_action_draft"}}))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: b1.clone() }).unwrap();
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: tree.execution_id.clone(), branch_id: b1.clone(), action_id: "b1-model".into(),
+            action_kind: ActionKind::ModelInference, parent_action_id: None, name: "model".into(),
+            arguments: json!({}), checkpoint: None, timestamp_ms: 100,
+        }).unwrap();
+        finish_action(&mut tree, &b1, "b1-model", ActionKind::ModelInference, ActionStatus::Succeeded);
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: tree.execution_id.clone(), branch_id: b1.clone(), action_id: "t2".into(),
+            action_kind: ActionKind::ToolExecution, parent_action_id: None, name: "bash".into(),
+            arguments: json!({"command": "pytest tests/a.py"}), checkpoint: None, timestamp_ms: 110,
+        }).unwrap();
+
+        // Inside B1, T2 spawns nested tool_runahead C2 (ToolExecution) -> B2 (runs T3).
+        let c2 = tree.admit_chance(
+            &b1, "t2", "bash", Some("tool_runahead".into()),
+            json!({"command": "pytest tests/a.py"}), None, Some(110),
+        ).unwrap();
+        assert_eq!(tree.chance(&c2).unwrap().speculation_kind, Some(ActionKind::ToolExecution));
+        let AgentCommand::StartCandidate { branch_id: b2, .. } = tree
+            .create_candidate(&c2, Some("tool_runahead".into()), &json!({"payload": {"isError": false, "content": [{"type": "text", "text": "ok"}]}, "provenance": {"label": "tool_runahead"}}))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: b2.clone() }).unwrap();
+        assert_eq!(tree.branch(&b2).unwrap().assumption_set.len(), 2);
+
+        // T2 finishes inside B1, B2 parks via Yield(), and B1 stops at ExtentReached.
+        finish_action(&mut tree, &b1, "t2", ActionKind::ToolExecution, ActionStatus::Succeeded);
+        tree.branch_mut(&b2).unwrap().yielded = true;
+        tree.change_status(&b1, BranchStatus::Blocked(BlockedReason::ExtentReached), "ExtentReached").unwrap();
+
+        // Authority finishes model-1 and B1 commits T2 via Yield(reuse_tool_result=[t2]).
+        finish_action(&mut tree, "authority", "model-1", ActionKind::ModelInference, ActionStatus::Succeeded);
+        tree.branch_mut(&b1).unwrap().yielded = true;
+        tree.branch_mut(&b1).unwrap().yielded_action_ids.insert("t2".into());
+
+        // Authority starts model-2 (C_next: ModelInference) -> B2 must be adopted onto C_next and B1 retired!
+        let c_next = admit_model(&mut tree, "model-2");
+        let b2_rec = tree.branch(&b2).unwrap();
+        assert_eq!(b2_rec.parent_branch_id.as_deref(), Some("authority"));
+        assert_eq!(b2_rec.chance_id.as_deref(), Some(c_next.as_str()));
+        assert_eq!(b2_rec.rule_name.as_deref(), Some("tool_runahead"));
+        assert!(b2_rec.reattached && !b2_rec.yielded);
+        assert_eq!(b2_rec.assumption_set.len(), 1);
+        assert_eq!(b2_rec.assumption_set[0].chance_id, c_next);
+        assert!(tree.retired_yield_parents.contains(&b1));
+
+        // Even if B2 carries unclosed ancestor published writes, partial tool_reuse_boundary works!
+        tree.branch_mut(&b2).unwrap().unclosed_ancestor_writes.published.insert("/work/other.py".into());
+        tree.record_authority_outcome(
+            &c_next,
+            json!({"model_action_id": "model-2", "tool_calls": [{"id": "t3-target", "name": "bash", "arguments": {"command": "pytest tests/b.py"}}]}),
+            None,
+        ).unwrap();
+        assert!(tree.transfer_target(tree.branch(&b2).unwrap(), false).is_none());
+        assert_eq!(tree.transfer_target(tree.branch(&b2).unwrap(), true), Some("authority"));
+        assert!(tree.tool_reuse_boundary(tree.branch(&b2).unwrap()).is_some());
+
+        // sweep_chances cleanly discards retired parent B1 without harming adopted B2.
+        let mut actions = ControlActions::default();
+        tree.sweep_chances(&mut actions).unwrap();
+        assert_eq!(tree.branch(&b1).unwrap().status, BranchStatus::Discarded);
+        assert!(tree.branch(&b2).unwrap().status.is_live_candidate());
+    }
+
+    #[test]
+    fn boundary_one_parked_parent_does_not_prematurely_reparent_nested_child() {
+        let mut tree = SpeculativeTree::new("agent-1".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        tree.branch_mut("authority").unwrap().execution_state.turn_active = true;
+
+        // Authority runs slow tool T1 -> B1 (tool_runahead) runs T2 -> B2 (nested tool_runahead).
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: tree.execution_id.clone(), branch_id: "authority".into(), action_id: "t1".into(),
+            action_kind: ActionKind::ToolExecution, parent_action_id: None, name: "bash".into(),
+            arguments: json!({"command": "pytest tests/a.py"}), checkpoint: None, timestamp_ms: 90,
+        }).unwrap();
+        let c1 = tree.admit_chance("authority", "t1", "bash", Some("tool_runahead".into()), json!({}), None, Some(90)).unwrap();
+        let AgentCommand::StartCandidate { branch_id: b1, .. } = tree
+            .create_candidate(&c1, Some("tool_runahead".into()), &json!({"payload": {"isError": false, "content": [{"type": "text", "text": "ok"}]}}))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: b1.clone() }).unwrap();
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: tree.execution_id.clone(), branch_id: b1.clone(), action_id: "t2".into(),
+            action_kind: ActionKind::ToolExecution, parent_action_id: None, name: "bash".into(),
+            arguments: json!({"command": "pytest tests/b.py"}), checkpoint: None, timestamp_ms: 100,
+        }).unwrap();
+        let c2 = tree.admit_chance(&b1, "t2", "bash", Some("tool_runahead".into()), json!({}), None, Some(100)).unwrap();
+        let AgentCommand::StartCandidate { branch_id: b2, .. } = tree
+            .create_candidate(&c2, Some("tool_runahead".into()), &json!({"payload": {"isError": false, "content": [{"type": "text", "text": "ok"}]}}))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: b2.clone() }).unwrap();
+        finish_action(&mut tree, &b1, "t2", ActionKind::ToolExecution, ActionStatus::Succeeded);
+        tree.change_status(&b1, BranchStatus::Blocked(BlockedReason::ExtentReached), "ExtentReached").unwrap();
+
+        // T1 finishes; B1 parks at Boundary 1 via empty Yield() (T2 NOT delivered yet!).
+        finish_action(&mut tree, "authority", "t1", ActionKind::ToolExecution, ActionStatus::Succeeded);
+        tree.branch_mut(&b1).unwrap().yielded = true;
+
+        // Authority starts model-1 (M1): B2 MUST stay attached to B1 because B1 has not delivered T2 yet.
+        let _c_m1 = admit_model(&mut tree, "model-1");
+        assert_eq!(tree.branch(&b2).unwrap().parent_branch_id.as_deref(), Some(b1.as_str()));
+        assert_eq!(tree.branch(&b2).unwrap().chance_id.as_deref(), Some(c2.as_str()));
+        assert!(!tree.branch(&b2).unwrap().reattached);
+        assert!(tree.retired_yield_parents.is_empty());
     }
 }
