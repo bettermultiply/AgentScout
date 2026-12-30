@@ -131,10 +131,17 @@ def prepare(args, out):
 
     policy_dir = out / 'policy-staged'
     shutil.copytree(ROOT / 'assets/policy', policy_dir, ignore=shutil.ignore_patterns('__pycache__'))
+    policy_name = getattr(args, 'policy', None) or 'coding'
+    selected_policy_dir = (policy_dir / policy_name).resolve()
+    if selected_policy_dir.parent != policy_dir.resolve():
+        raise ValueError(f'invalid policy name: {policy_name!r}')
     if args.policy_dir is not None:
-        shutil.rmtree(policy_dir / 'coding')
-        shutil.copytree(args.policy_dir, policy_dir / 'coding', ignore=shutil.ignore_patterns('__pycache__'))
-    coding = policy_dir / 'coding/policy.yaml'
+        if selected_policy_dir.is_dir() and not selected_policy_dir.is_symlink():
+            shutil.rmtree(selected_policy_dir)
+        else:
+            selected_policy_dir.unlink(missing_ok=True)
+        shutil.copytree(args.policy_dir, selected_policy_dir, ignore=shutil.ignore_patterns('__pycache__'))
+    policy_file = selected_policy_dir / 'policy.yaml'
 
     def replace_model(value):
         if isinstance(value, dict):
@@ -145,8 +152,8 @@ def prepare(args, out):
             args.model if value == 'zai-coding-cn/glm-5.4' else value
         )
 
-    policy = replace_model(yaml.safe_load(coding.read_text()))
-    coding.write_text(yaml.safe_dump(policy, sort_keys=False))
+    policy = replace_model(yaml.safe_load(policy_file.read_text()))
+    policy_file.write_text(yaml.safe_dump(policy, sort_keys=False))
     prompt = (instance / 'problem_statement.txt').read_text().rstrip() + (
         '\n\nYou are at the repository root in a clean git checkout. The project test environment '
         'is on PATH, with PYTHONPATH configured for this checkout.\n')

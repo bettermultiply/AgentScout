@@ -1,6 +1,13 @@
 version: 1
 language: python
 files: [decisions.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
 requires:
   models: [deepseek/deepseek-flash]
   runtime_features: [branch_environment]
@@ -21,15 +28,15 @@ rules:
   - name: tool_runahead
     admit:
       include:
-        - {kind: tool, name: bash, max_depth: 6}
-        - {kind: tool, name: read, max_depth: 6}
+        - {kind: tool, name: bash, max_depth: 4}
+        - {kind: tool, name: read, max_depth: 4}
       function: admit_tool_runahead
       policy_config:
-        chain_depth: 6
+        chain_depth: 4
     launch: eager
     predict:
       function: predict_tool_runahead
-      history: {mode: transcript_tail, max_entries: 12}
+      history: {mode: transcript_tail, max_entries: 16}
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
@@ -38,10 +45,13 @@ rules:
         obs_drafter_model: deepseek/deepseek-flash
     extent:
       function: extent_runahead
-      max_steps: 2
+      max_steps: 4
     effect:
+      # COW isolation permits workspace writes; external network barrier is enforced in
+      # effect_runahead + match_runahead (YAML net_access: block would stall all candidate
+      # tools on runtimes without eBPF net_intercept, e.g. 193's unshare --net sandbox).
       function: effect_runahead
-      fs_write: deny
+      fs_write: allow
     match:
       function: match_runahead
       outcome: tool_output
@@ -66,7 +76,7 @@ rules:
       max_steps: 2
     effect:
       function: effect_runahead
-      fs_write: deny
+      fs_write: allow
     match:
       function: match_runahead
       action_io_scope: since_chance

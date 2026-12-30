@@ -1,60 +1,175 @@
-"""TomasuLLM-style drafting; only verified Pi workspace text reads can cross the frontier."""
+"""TomasuLLM-Vanilla speculative execution policy for AScout.
+
+Faithful baseline semantics:
+  - COW-isolated workspace execution (fs_write: allow) for read/edit/write/search/bash
+    with workspace_shell_boundary enforcement and a serial barrier on external network calls.
+  - Latency-weighted out-of-order scheduling (select_weighted).
+  - Two drafting pipelines:
+      * tool_runahead: drafts predicted tool observation and advances dependent step(s) in
+        an isolated COW branch; promotes strictly on exact/canonical observation match +
+        freshness, otherwise strictly discards (no partial salvage, no cross-turn Yield).
+      * model_action_draft: drafts the next tool call while authority reasons; reuses
+        strictly on exact tool name + canonical arguments match + freshness (or waits while
+        that exact tool call is in flight), otherwise strictly discards.
+"""
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
-from posixpath import join, normpath
+from posixpath import normpath
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.guards import bash_commands, is_readonly_bash, workspace_shell_boundary
+from ascout_policy.guards import (
+    bash_commands,
+    check_workspace_effect,
+    is_scratch_write,
+    workspace_shell_boundary,
+)
 
 TOOL_RUNAHEAD = 'tool_runahead'
 MODEL_ACTION_DRAFT = 'model_action_draft'
 
+WORKSPACE_TOOLS = frozenset({'read', 'edit', 'write', 'grep', 'glob', 'ls', 'bash'})
+HIGH_LATENCY_BINARIES = frozenset({
+    'pytest', 'py.test', 'tox', 'nox', 'cargo', 'make', 'cmake', 'ninja', 'bazel',
+    'gradle', 'gradlew', 'mvn', 'npm', 'pnpm', 'yarn', 'jest', 'vitest', 'go', 'ctest',
+})
+CHECK_BINARIES = frozenset({'mypy', 'pyright', 'ruff', 'flake8', 'eslint', 'tsc'})
+FAST_BINARIES = frozenset({'rg', 'grep', 'egrep', 'fgrep', 'find', 'cat', 'head', 'tail', 'ls', 'git', 'sed'})
+NETWORK_BINARIES = frozenset({
+    'curl', 'wget', 'ssh', 'scp', 'rsync', 'nc', 'ncat', 'telnet', 'ftp', 'sftp', 'socat',
+})
+NETWORK_GIT_SUBCOMMANDS = frozenset({'push', 'pull', 'fetch', 'clone'})
+EXTERNAL_BARRIER_BINARIES = frozenset({
+    'docker', 'podman', 'kubectl', 'systemctl', 'service', 'reboot', 'shutdown',
+})
+_QUOTE_OR_SPACE_RE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<ws>[ \t]+)""")
 
-def _read_key(tool: str | None, arguments: Any, workspace: str = '') -> tuple[str, int | None, int | None] | None:
-    if tool != 'read' or not isinstance(arguments, Mapping) or set(arguments) - {'path', 'offset', 'limit'}:
-        return None
-    path = arguments.get('path')
-    if isinstance(path, str) and path.startswith('/') and workspace:
+
+def _normalize_shell_command(command: str) -> str:
+    stripped = command.strip()
+    if '<<' in stripped:
+        return stripped
+    return _QUOTE_OR_SPACE_RE.sub(lambda m: ' ' if m.group('ws') else m.group(0), stripped)
+
+
+def _path_within_workspace(path: Any, workspace: str = '') -> bool:
+    if not isinstance(path, str) or not path or '\x00' in path or path.startswith('~'):
+        return False
+    if '..' in path.split('/'):
+        return False
+    if path.startswith('/'):
+        if not workspace:
+            return False
         ws = normpath(workspace)
         norm = normpath(path)
-        if norm.startswith(ws + '/') and '..' not in path.split('/'):
-            path = norm[len(ws) + 1:]
-    if (not isinstance(path, str) or '\x00' in path
-            or any(part in ('', '.', '..', '.git') for part in path.split('/'))
-            or path.startswith(('~', '@'))):
-        return None
-    for key, minimum in (('offset', 1), ('limit', 0)):
-        if key in arguments and (type(arguments[key]) is not int or arguments[key] < minimum):
-            return None
-    # Missing offset/limit is distinct from an explicit value. Do not rewrite shell or file paths.
-    return path, arguments.get('offset'), arguments.get('limit')
+        return norm == ws or norm.startswith(ws.rstrip('/') + '/')
+    return True
 
 
-def _speculatable_key(tool: str | None, arguments: Any, workspace: str = '') -> tuple[str, Any] | None:
-    read = _read_key(tool, arguments, workspace)
-    if read is not None:
-        return 'read', read
-    if tool == 'bash' and isinstance(arguments, Mapping) and set(arguments) == {'command'}:
-        command = arguments.get('command')
-        if is_readonly_bash(command):
-            return 'bash', ' '.join(command.split())
-    return None
-def _dispatch_weight(tool: str | None, arguments: Mapping[str, Any]) -> int:
-    if tool != 'bash':
-        return 1
-    weights = [5] if not arguments.get('command') else []
-    for words in bash_commands(arguments.get('command')):
+def _normalize_workspace_path(path: str, workspace: str = '') -> str:
+    if workspace and path.startswith('/') and '..' not in path.split('/'):
+        ws = normpath(workspace)
+        norm = normpath(path)
+        prefix = ws.rstrip('/') + '/'
+        if norm.startswith(prefix):
+            return norm[len(prefix):]
+    return path
+
+
+def _is_network_or_external_bash(command: str) -> str | None:
+    for words in bash_commands(command):
         if not words:
             continue
         binary = words[0].rsplit('/', 1)[-1]
-        if binary in ('pytest', 'tox', 'cargo', 'make', 'ninja', 'bazel', 'gradle', 'mvn'):
+        operands = words[1:]
+        if binary in NETWORK_BINARIES:
+            return 'network_access_barrier'
+        if binary == 'git':
+            sub = next((w for w in operands if not w.startswith('-')), '')
+            if sub in NETWORK_GIT_SUBCOMMANDS:
+                return 'network_access_barrier'
+        if binary in ('pip', 'pip3', 'uv') and any(w in ('install', 'download') for w in operands):
+            return 'network_access_barrier'
+        if binary == 'cargo' and 'publish' in operands:
+            return 'network_access_barrier'
+        if binary in EXTERNAL_BARRIER_BINARIES:
+            return 'external_effect_boundary'
+    return None
+
+
+def effect_runahead(effect: ap.EffectAction, workspace: str = '') -> ap.Effect:
+    if effect.domain == 'net_access' or effect.domain is not None:
+        return ap.Effect.block('network_access_barrier')
+    if effect.kind != 'tool_execution' or effect.tool not in WORKSPACE_TOOLS:
+        return ap.Effect.block('non_workspace_tool_barrier')
+
+    args = effect.arguments
+    if effect.tool != 'bash':
+        path = args.get('path')
+        if path is not None and not _path_within_workspace(path, workspace):
+            return ap.Effect.deny('outside_workspace_boundary')
+        guard = check_workspace_effect(effect)
+        return guard if guard.mode is not ap.EffectMode.ALLOW else ap.Effect.allow('cow_isolated_workspace_tool')
+
+    command = args.get('command')
+    if not isinstance(command, str) or not command.strip():
+        return ap.Effect.deny('invalid_bash_command')
+    if not workspace_shell_boundary(command):
+        return ap.Effect.deny('outside_workspace_boundary')
+    guard = check_workspace_effect(effect)
+    if guard.mode is not ap.EffectMode.ALLOW:
+        return guard
+    barrier = _is_network_or_external_bash(command)
+    if barrier is not None:
+        return ap.Effect.block(barrier)
+    return ap.Effect.allow('cow_isolated_workspace_tool')
+
+
+def _canonical_tool_key(tool: str | None, arguments: Any, workspace: str = '') -> tuple[str, str] | None:
+    if tool not in WORKSPACE_TOOLS or not isinstance(arguments, Mapping):
+        return None
+    if effect_runahead(ap.EffectAction(kind='tool_execution', tool=tool, arguments=arguments), workspace).mode is not ap.EffectMode.ALLOW:
+        return None
+    normalized = dict(arguments)
+    if tool == 'bash':
+        command = normalized.get('command')
+        if not isinstance(command, str) or not command.strip():
+            return None
+        normalized['command'] = _normalize_shell_command(command)
+    elif isinstance(normalized.get('path'), str):
+        normalized['path'] = _normalize_workspace_path(normalized['path'], workspace)
+    try:
+        encoded = json.dumps(normalized, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+    return tool, encoded
+
+
+def _dispatch_weight(tool: str | None, arguments: Mapping[str, Any]) -> int:
+    if tool != 'bash':
+        return 5 if tool in (None, 'model', 'model_inference') else 1
+    command = arguments.get('command')
+    if not isinstance(command, str) or not command.strip():
+        return 5
+    weights: list[int] = []
+    for words in bash_commands(command):
+        if not words:
+            continue
+        binary = words[0].rsplit('/', 1)[-1]
+        head = [w.rsplit('/', 1)[-1] for w in words[:4]]
+        if (
+            binary in HIGH_LATENCY_BINARIES
+            or words[0].endswith('/test')
+            or binary == 'test'
+            or (binary in ('python', 'python3') and any(w in ('pytest', 'unittest') for w in head))
+        ):
             weights.append(30)
-        elif binary in ('mypy', 'pyright', 'ruff', 'flake8', 'eslint', 'tsc'):
+        elif binary in CHECK_BINARIES or (binary in ('python', 'python3') and any(w in ('mypy', 'compileall') for w in head)):
             weights.append(3)
-        elif binary in ('rg', 'grep', 'find', 'cat', 'head', 'tail', 'ls', 'git', 'sed'):
+        elif binary in FAST_BINARIES:
             weights.append(1)
         else:
             weights.append(5)
@@ -66,13 +181,13 @@ def select_weighted(
     scheduling: ap.SchedulingView,
     policy_config: Mapping[str, Any],
 ) -> list[str]:
-    budget = min(policy_config['max_select_batch'],
-                 policy_config['max_active_candidates'] - scheduling.active_candidate_count)
+    budget = min(
+        policy_config['max_select_batch'],
+        policy_config['max_active_candidates'] - scheduling.active_candidate_count,
+    )
     if budget <= 0:
         return []
 
-    # Recompute from the bounded, chronologically ordered authority sample window;
-    # do not reapply last_ms on every controller epoch. These are priors, in ms.
     ema = {1: 250.0, 3: 750.0, 5: 1250.0, 30: 7500.0}
     for entry in scheduling.authority_recent_actions:
         start = entry.started_at_ms
@@ -92,25 +207,27 @@ def admit_tool_runahead(op: ap.AdmitOp, branch: ap.BranchView, policy_config: Ma
         return False
     if branch.assumption_depth >= policy_config['chain_depth']:
         return False
+    if effect_runahead(ap.EffectAction(kind='tool_execution', tool=op.name, arguments=op.arguments)).mode is not ap.EffectMode.ALLOW:
+        return False
     if op.name == 'read':
-        return branch.assumption_depth > 0 and _speculatable_key(op.name, op.arguments) is not None
+        return branch.assumption_depth > 0
     if branch.assumption_depth == 0 and _dispatch_weight(op.name, op.arguments) < 5:
         return False
-    return _speculatable_key(op.name, op.arguments) is not None or (
-        isinstance(op.arguments.get('command'), str)
-        and workspace_shell_boundary(op.arguments['command'])
-        and bool(op.arguments['command'].strip())
-    )
+    return True
 
 
 def admit_model_draft(branch: ap.BranchView) -> bool:
     return not branch.is_candidate and branch.assumption_depth == 0
 
 
-def _can_draft(runtime: ap.RuntimeView, active_branches: Sequence[ap.CandidateSummary], policy_config: Mapping[str, Any]) -> bool:
+def _can_draft(
+    runtime: ap.RuntimeView,
+    active_branches: Sequence[ap.CandidateSummary],
+    policy_config: Mapping[str, Any],
+) -> bool:
     protection = runtime.capabilities.get('effect_protection') or {}
     return (
-        all(protection.get(key) is True for key in ('fs_cow', 'fs_intercept'))
+        protection.get('fs_cow') is True
         and len(active_branches) < policy_config['max_live_candidates']
     )
 
@@ -125,8 +242,10 @@ def predict_tool_runahead(
 ) -> ap.PredictBatch | ap.Abstain:
     if capabilities is None or not _can_draft(runtime, active_branches, policy_config):
         return ap.Abstain('drafter_or_protected_slot_unavailable')
-    recent = [f'{entry.tool_name or entry.role or entry.kind}: {(entry.output_text or entry.content)[:300]}'
-              for entry in history]
+    recent = [
+        f'{entry.tool_name or entry.role or entry.kind}: {(entry.output_text or entry.content)[:300]}'
+        for entry in history
+    ]
     provider, model = policy_config['obs_drafter_model'].split('/', 1)
     prompt = (
         'Predict the next model-visible tool observation. Return only a JSON object with '
@@ -135,7 +254,12 @@ def predict_tool_runahead(
         f'In-flight {chance.tool_name}: {json.dumps(dict(chance.arguments), ensure_ascii=False)[:4096]}'
     )
     try:
-        response = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': prompt, 'max_tokens': 1024})
+        response = capabilities.model_complete({
+            'provider': provider,
+            'model': model,
+            'prompt': prompt,
+            'max_tokens': 1024,
+        })
         text = response['text']
         if isinstance(text, str):
             text = text.strip()
@@ -159,43 +283,253 @@ def predict_model_action(
 ) -> ap.PredictBatch | ap.Abstain:
     if not _can_draft(runtime, active_branches, policy_config):
         return ap.Abstain('protected_slot_unavailable')
-    # No payload: use the candidate model in the private environment to draft the action.
     return ap.PredictBatch([ap.Proposal(provenance=ap.Provenance(source='draft_model', label=MODEL_ACTION_DRAFT))])
 
 
-def extent_runahead(progress: ap.Progress, semantic_facts: ap.SemanticFacts, result_facts: ap.ResultFacts) -> ap.Extent:
-    # Stop at the first completed real tool. Pi may already have dispatched
-    # sibling calls from the same model batch; match rejects multi-tool evidence.
-    if not result_facts.completed_tools:
-        if progress.phase is ap.Phase.MODEL_INFERENCE:
-            return ap.Extent.CONTINUE
-        if progress.phase is ap.Phase.TOOL_EXECUTION and _speculatable_key(semantic_facts.next_action_name, semantic_facts.arguments):
-            return ap.Extent.CONTINUE
+def extent_runahead(
+    progress: ap.Progress,
+    semantic_facts: ap.SemanticFacts,
+    result_facts: ap.ResultFacts,
+) -> ap.Extent:
+    label = (semantic_facts.proposal_provenance or {}).get('label')
+    is_tool_runahead = label == TOOL_RUNAHEAD or semantic_facts.speculation_kind == 'tool_execution'
+    if not is_tool_runahead and result_facts.completed_tools:
+        return ap.Extent.STOP
+    if progress.phase is ap.Phase.MODEL_INFERENCE:
+        return ap.Extent.CONTINUE
+    if progress.phase is ap.Phase.TOOL_EXECUTION and semantic_facts.next_action_name in WORKSPACE_TOOLS:
+        return ap.Extent.CONTINUE
     return ap.Extent.STOP
 
 
-def effect_runahead(effect: ap.EffectAction, workspace: str = '') -> ap.Effect:
-    if effect.kind == 'tool_execution' and effect.domain is None and _speculatable_key(effect.tool, effect.arguments, workspace):
-        return ap.Effect.allow('workspace read or readonly bash')
-    return ap.Effect.deny('unverifiable_or_external_effect')
-
-
-def _text_observation(result: Any) -> tuple[bool, str] | None:
+def _canonical_text_observation(result: Any) -> tuple[bool, str] | None:
     if not isinstance(result, Mapping):
         return None
-    error = result.get('is_error', result.get('isError'))
-    content = result.get('content')
-    if type(error) is not bool or result.get('source_truncated') or result.get('simulated'):
-        return None
-    if not isinstance(content, list) or len(content) != 1:
-        return None
-    part = content[0]
-    if not isinstance(part, Mapping) or part.get('type') != 'text' or not isinstance(part.get('text'), str):
+    if result.get('source_truncated') or result.get('simulated'):
         return None
     details = result.get('details')
     if isinstance(details, Mapping) and details.get('source_truncated'):
         return None
-    return error, part['text']
+    if 'is_error' in result:
+        error = result['is_error']
+    elif 'isError' in result:
+        error = result['isError']
+    elif type(result.get('exit_code')) is int:
+        error = result['exit_code'] != 0
+    else:
+        return None
+    if type(error) is not bool:
+        return None
+    content = result.get('content')
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list) and content:
+        parts: list[str] = []
+        for part in content:
+            if not isinstance(part, Mapping) or part.get('type') != 'text' or not isinstance(part.get('text'), str):
+                return None
+            parts.append(part['text'])
+        text = '\n'.join(parts)
+    else:
+        return None
+    normalized = '\n'.join(
+        line.rstrip() for line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    ).strip()
+    return error, normalized
+
+
+def _is_tool_runahead(proposal: ap.ProposalView, candidate: ap.CandidateFacts) -> bool:
+    if proposal.rule_name == TOOL_RUNAHEAD or proposal.label == TOOL_RUNAHEAD:
+        return True
+    if proposal.rule_name == MODEL_ACTION_DRAFT or proposal.label == MODEL_ACTION_DRAFT:
+        return False
+    if candidate.speculation_kind == 'tool_execution':
+        return True
+    if candidate.speculation_kind == 'model_inference':
+        return False
+    return isinstance(proposal.payload, Mapping) and 'content' in proposal.payload
+
+
+def _net_clean(evidence: Any) -> bool:
+    if not isinstance(evidence, Mapping):
+        return True
+    net = evidence.get('action_net_accesses')
+    if net is None:
+        return True
+    return isinstance(net, Mapping) and net.get('truncated') is False and not net.get('accesses')
+
+
+def _match_tool_runahead(
+    proposal: ap.ProposalView,
+    candidate: ap.CandidateFacts,
+    authority_outcome: Any,
+    candidate_results: Sequence[ap.ToolRecord],
+    action_reads: ap.ActionReads,
+    action_writes: ap.ActionWrites,
+    action_freshness: ap.ActionFreshness,
+    authority_suffix: ap.AuthoritySuffix,
+) -> ap.Match:
+    actual = _canonical_text_observation(authority_outcome)
+    predicted = _canonical_text_observation(proposal.payload)
+    v_pred = actual is not None and predicted is not None and actual == predicted
+    details: dict[str, Any] = {'mode': TOOL_RUNAHEAD, 'v_pred': v_pred}
+
+    if (
+        not v_pred
+        or candidate.yielded
+        or candidate.reattached
+        or not candidate.full_acceptance_eligible
+        or authority_suffix.truncated
+        or any(entry.get('kind') == 'tool_execution' for entry in authority_suffix.active_actions)
+        or action_reads.truncated
+        or action_writes.truncated
+    ):
+        return ap.Match.incompatible(details)
+
+    parent_writes = authority_suffix.action_writes
+    if parent_writes is not None and parent_writes.truncated:
+        return ap.Match.incompatible(details)
+
+    tools = [entry for entry in candidate_results if entry.kind == 'tool_execution']
+    if not tools:
+        if parent_writes is not None and parent_writes.paths:
+            return ap.Match.incompatible(details)
+        return ap.Match.compatible(details)
+
+    if not action_freshness.available:
+        return ap.Match.incompatible(details)
+
+    reads_by_id = {entry.action_id: entry for entry in action_reads.by_action}
+    writes_by_id = {entry.action_id: entry for entry in action_writes.by_action}
+    for entry in tools:
+        aid = entry.action_id
+        evidence = entry.evidence if isinstance(entry.evidence, Mapping) else {}
+        if (
+            not aid
+            or entry.source_truncated
+            or any(evidence.get(flag) for flag in ('simulated', 'source_truncated'))
+            or not _net_clean(evidence)
+            or not action_freshness.is_fresh(aid)
+            or action_freshness.has_waw_conflict(aid)
+        ):
+            return ap.Match.incompatible(details)
+        read_rec = reads_by_id.get(aid)
+        write_rec = writes_by_id.get(aid)
+        if (read_rec is not None and read_rec.truncated) or (write_rec is not None and write_rec.truncated):
+            return ap.Match.incompatible(details)
+
+    return ap.Match.compatible(details)
+
+
+def _in_flight_call(candidate: ap.CandidateFacts) -> Mapping[str, Any] | None:
+    if len(candidate.active_tools) == 1:
+        active = candidate.active_tools[0]
+        return {'name': active.get('tool_name') or active.get('name'), 'arguments': active.get('arguments')}
+    if not candidate.active_tools and len(candidate.tool_calls) == 1:
+        return candidate.tool_calls[0]
+    return None
+
+
+def _match_model_action(
+    candidate: ap.CandidateFacts,
+    authority: ap.CandidateFacts,
+    candidate_results: Sequence[ap.ToolRecord],
+    action_reads: ap.ActionReads,
+    action_writes: ap.ActionWrites,
+    action_freshness: ap.ActionFreshness,
+    authority_suffix: ap.AuthoritySuffix,
+    workspace: str,
+) -> ap.Match:
+    details: dict[str, Any] = {'mode': MODEL_ACTION_DRAFT, 'wait_for_tool': False}
+    parent_writes = authority_suffix.action_writes
+    if (
+        candidate.yielded
+        or candidate.reattached
+        or not candidate.tool_reuse_eligible
+        or authority_suffix.truncated
+        or any(entry.get('kind') == 'tool_execution' for entry in authority_suffix.active_actions)
+        or (parent_writes is not None and parent_writes.truncated)
+        or action_reads.truncated
+        or action_writes.truncated
+    ):
+        return ap.Match.incompatible(details)
+
+    calls = authority.tool_calls
+    if not calls:
+        return ap.Match.incompatible(details)
+    call = calls[0]
+    target = call.get('id')
+    target_key = _canonical_tool_key(call.get('name'), call.get('arguments'), workspace)
+    if target_key is None or not isinstance(target, str) or not target or target in authority.claimed_targets:
+        return ap.Match.incompatible(details)
+
+    tools = [entry for entry in candidate_results if entry.kind == 'tool_execution']
+    if not tools:
+        in_flight = _in_flight_call(candidate)
+        if in_flight is not None and (parent_writes is None or not parent_writes.paths):
+            in_flight_key = _canonical_tool_key(in_flight.get('name'), in_flight.get('arguments'), workspace)
+            if in_flight_key is not None and in_flight_key == target_key:
+                details['wait_for_tool'] = True
+        return ap.Match.incompatible(details)
+
+    if len(tools) != 1 or candidate.active_tools:
+        return ap.Match.incompatible(details)
+
+    source = tools[0]
+    aid = source.action_id
+    source_key = _canonical_tool_key(source.tool_name, source.arguments, workspace)
+    if source_key is None or source_key != target_key:
+        return ap.Match.incompatible(details)
+
+    reads = next((entry for entry in action_reads.by_action if entry.action_id == aid), None)
+    v_dep = (
+        action_freshness.available
+        and action_freshness.is_fresh(aid)
+        and not action_freshness.raw_deps_for(aid)
+        and not action_freshness.waw_deps_for(aid)
+        and not action_freshness.has_waw_conflict(aid)
+        and (reads is None or not reads.truncated)
+    )
+    evidence = source.evidence if isinstance(source.evidence, Mapping) else {}
+    v_record = (
+        bool(aid)
+        and not source.source_truncated
+        and source.result is not None
+        and source.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
+        and not any(evidence.get(flag) for flag in ('simulated', 'source_truncated', 'reused_tool_result'))
+        and aid not in candidate.reused_source_actions
+        and aid not in candidate.yielded_action_ids
+    )
+    if not (v_dep and v_record and _net_clean(evidence)):
+        return ap.Match.incompatible(details)
+
+    write_rec = next((entry for entry in action_writes.by_action if entry.action_id == aid), None)
+    if write_rec is not None and write_rec.truncated:
+        return ap.Match.incompatible(details)
+    raw_pub = write_rec.published_paths if write_rec is not None else action_writes.published_paths
+    raw_unpub = write_rec.unpublished_paths if write_rec is not None else action_writes.unpublished_paths
+    pub_writes = tuple(p for p in raw_pub if not is_scratch_write(p, workspace))
+    unpub_writes = tuple(p for p in raw_unpub if not is_scratch_write(p, workspace))
+    if unpub_writes:
+        return ap.Match.incompatible(details)
+
+    salvageable: list[ap.DeliveredResult] = []
+    if pub_writes:
+        if write_rec is None or source.status is not ap.ActionStatus.SUCCEEDED:
+            return ap.Match.incompatible(details)
+        salvageable.append(ap.DeliveredResult(
+            id=aid,
+            notification='Exact-matched COW workspace write transferred.',
+            files=pub_writes,
+        ))
+
+    return ap.Match.incompatible(
+        details,
+        reusable_tools=[
+            ap.ToolReuse(sources=(ap.ToolReuseSource(action_id=aid),), target_action_id=target),
+        ],
+        salvageable_results=salvageable,
+    )
 
 
 def match_runahead(
@@ -210,103 +544,68 @@ def match_runahead(
     authority_suffix: ap.AuthoritySuffix,
     workspace: str,
 ) -> ap.Match:
-    observation_draft = (proposal.provenance or {}).get('label') == TOOL_RUNAHEAD
-    v_pred = None
-    if observation_draft and not candidate.yielded:
-        actual = _text_observation(authority_outcome)
-        predicted = _text_observation(proposal.payload)
-        v_pred = actual is not None and actual == predicted
-
-    calls = authority.tool_calls
-    tools = [entry for entry in candidate_results if entry.kind == 'tool_execution']
-    parent_writes = authority_suffix.action_writes
-    parent_tools = [entry for entry in authority_suffix.completed_actions if entry.kind == 'tool_execution']
-    parent_write_records = {entry.action_id for entry in parent_writes.by_action} if parent_writes else set()
-    quiet = (
-        not authority_suffix.truncated
-        and not any(entry.get('kind') == 'tool_execution' for entry in authority_suffix.active_actions)
-        and (parent_writes is None or (not parent_writes.truncated and not parent_writes.paths))
-        and all(entry.tool_name == 'read' or entry.action_id in parent_write_records for entry in parent_tools)
-    )
-    effect_empty = not action_writes.truncated and not action_writes.paths and not any(
-        entry.truncated or entry.paths for entry in action_writes.by_action
-    )
-    details = {'v_pred': v_pred, 'retain': False, 'wait_for_read': False}
-    if candidate.reattached or not quiet or not effect_empty or len(tools) > 1:
-        return ap.Match.incompatible(details)
-    if observation_draft and not candidate.yielded and v_pred is True:
-        # Park verified-premise work until authority actually generates the next tool call.
-        details['retain'] = True
-    if not candidate.tool_reuse_eligible or len(calls) != 1:
-        return ap.Match.incompatible(details)
-    if not tools and not observation_draft and len(candidate.tool_calls) == 1:
-        target = calls[0]
-        drafted = candidate.tool_calls[0]
-        key = _read_key(target.get('name'), target.get('arguments'), workspace)
-        drafted_key = _read_key(drafted.get('name'), drafted.get('arguments'), workspace)
-        details['wait_for_read'] = (
-            bool(target.get('id')) and target['id'] not in authority.claimed_targets
-            and key is not None and key == drafted_key
+    if _is_tool_runahead(proposal, candidate):
+        return _match_tool_runahead(
+            proposal,
+            candidate,
+            authority_outcome,
+            candidate_results,
+            action_reads,
+            action_writes,
+            action_freshness,
+            authority_suffix,
         )
-    if len(tools) != 1 or candidate.active_tools:
-        return ap.Match.incompatible(details)
-
-    call, source = calls[0], tools[0]
-    target = call.get('id')
-    key = _speculatable_key(source.tool_name, source.arguments, workspace)
-    target_key = _speculatable_key(call.get('name'), call.get('arguments'), workspace)
-    v_act = (key is not None and key == target_key
-             and isinstance(target, str) and bool(target) and target not in authority.claimed_targets)
-    if not v_act or key is None or not workspace.startswith('/'):
-        return ap.Match.incompatible(details)
-    aid = source.action_id
-    reads = next((entry for entry in action_reads.by_action if entry.action_id == aid), None)
-    if key[0] == 'read':
-        dep_ok = (reads is not None and not reads.dirs and set(reads.published_paths) == {normpath(join(workspace, key[1][0]))}
-                  and not reads.unpublished_paths)
-    else:
-        dep_ok = reads is not None and not reads.unpublished_paths
-    v_dep = (
-        not action_reads.truncated and reads is not None and not reads.truncated
-        and dep_ok and action_freshness.is_fresh(aid)
-        and not action_freshness.raw_deps_for(aid) and not action_freshness.waw_deps_for(aid)
+    return _match_model_action(
+        candidate,
+        authority,
+        candidate_results,
+        action_reads,
+        action_writes,
+        action_freshness,
+        authority_suffix,
+        workspace,
     )
-    observation = _text_observation(source.result)
-    evidence = source.evidence if isinstance(source.evidence, Mapping) else {}
-    v_record = (
-        not source.source_truncated
-        and source.status is ap.ActionStatus.SUCCEEDED and observation is not None and not observation[0]
-        and not any(evidence.get(key) for key in ('simulated', 'source_truncated', 'reused_tool_result'))
-        and aid not in candidate.reused_source_actions and aid not in candidate.yielded_action_ids
-    )
-    net = evidence.get('action_net_accesses')
-    v_effect = (effect_empty and not action_freshness.has_waw_conflict(aid)
-                and (net is None or (isinstance(net, Mapping) and net.get('truncated') is False and not net.get('accesses'))))
-    if v_act and v_dep and v_record and v_effect:
-        return ap.Match.incompatible(details, reusable_tools=[
-            ap.ToolReuse(sources=(ap.ToolReuseSource(action_id=aid),), target_action_id=target),
-        ])
-    return ap.Match.incompatible(details)
 
 
 def dispose_runahead(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
-    actions = {}
-    claimed_targets = set()
+    actions: dict[str, ap.Disposition] = {}
+    promoted = False
+    claimed_targets: set[str] = set()
     for entry in candidates:
         details = entry.match.details or {}
-        reuses = []
+        conflicted_ids = {
+            aid for aid, writers in entry.action_writer_conflicts.items() if writers
+        }
+        if (
+            entry.match.premise_compatible
+            and not promoted
+            and not entry.yielded
+            and entry.candidate.full_acceptance_eligible
+            and not conflicted_ids
+        ):
+            promoted = True
+            actions[entry.branch_id] = ap.Promote()
+            continue
+
+        salvage_by_id = {result.id: result for result in entry.match.salvageable_results}
+        reuses: list[ap.ToolReuse] = []
+        delivered: list[ap.DeliveredResult] = []
         for reuse in entry.match.reusable_tools:
             target = reuse.target_action_id
-            if target not in claimed_targets and not any(entry.action_writer_conflicts.get(source.action_id) for source in reuse.sources):
-                claimed_targets.add(target)
-                reuses.append(reuse)
-        if reuses:
-            # Retire this candidate (and its subtree), not the already accepted real result.
-            actions[entry.branch_id] = ap.Salvage(reuse_tool_result=reuses)
-        elif details.get('wait_for_read') and not entry.is_finished:
+            if target in claimed_targets:
+                continue
+            if any(source.action_id in conflicted_ids for source in reuse.sources):
+                continue
+            claimed_targets.add(target)
+            reuses.append(reuse)
+            for source in reuse.sources:
+                result = salvage_by_id.get(source.action_id)
+                if result is not None:
+                    delivered.append(result)
+        if reuses and not promoted:
+            actions[entry.branch_id] = ap.Salvage(results=delivered, reuse_tool_result=reuses)
+        elif details.get('wait_for_tool') and not entry.is_finished and not promoted:
             actions[entry.branch_id] = ap.Wait()
-        elif details.get('retain') and (not entry.is_finished or entry.candidate_results):
-            actions[entry.branch_id] = ap.Yield()
         else:
             actions[entry.branch_id] = ap.Discard()
     return ap.Dispose(actions)
