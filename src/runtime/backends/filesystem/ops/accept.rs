@@ -33,21 +33,24 @@ fn selected_file_delta(
 ) -> Result<(View, Vec<crate::protocol::contract::FilesystemConflict>), BackendError> {
     let mut delta = View::new();
     let mut conflicts = Vec::new();
-    let plain_dir = |node: &Node| node.kind == NodeKind::Dir && !node.opaque && node.redirect.is_none();
+    let dir_without_redirect = |node: &Node| node.kind == NodeKind::Dir && node.redirect.is_none();
+    let plain_dir = |node: &Node| dir_without_redirect(node) && !node.opaque;
     for path in paths {
         for parent in ancestors(path).into_iter().rev() {
             let unsupported = || BackendError::new(format!("unsupported parent directory for {path}: {parent}"));
-            let source_dir = resolve_path_in_environment(source, &parent)?
-                .filter(plain_dir)
+            let mut source_dir = resolve_path_in_environment(source, &parent)?
+                .filter(dir_without_redirect)
                 .ok_or_else(unsupported)?;
             let base = resolve_path_in_layers(base_layers, source, &parent)?;
             let target = resolve_path_in_environment(target, &parent)?;
             match (base.as_ref(), target.as_ref()) {
                 (None, None) if source_dir.mode & 0o7000 == 0 => {
+                    source_dir.opaque = false;
                     delta.entry(parent).or_insert(source_dir);
                 }
-                (None, Some(dir)) if plain_dir(dir) => {}
-                (Some(base), Some(target)) if plain_dir(base) && plain_dir(target) => {}
+                (None, Some(dir)) if dir_without_redirect(dir) => {}
+                (Some(base), Some(target))
+                    if plain_dir(&source_dir) && plain_dir(base) && plain_dir(target) => {}
                 _ => return Err(unsupported()),
             }
         }
@@ -187,6 +190,63 @@ mod tests {
         let base = root.path().join("fork-layer");
         fs::create_dir_all(source.layer_upper(&base).join("scout")).unwrap();
         let error = selected_file_delta(&path, &[base], &source, &target).unwrap_err();
+        assert!(error.to_string().contains("unsupported parent directory"));
+    }
+
+    #[test]
+    fn selective_salvage_handles_opaque_new_parents_and_rejects_opaque_base_dir() {
+        let mark_opaque = |path: &Path| {
+            set_xattr(path, "user.overlay.opaque", b"y")
+                .or_else(|_| set_xattr(path, "trusted.overlay.opaque", b"y"))
+                .unwrap();
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (source, target) = selection_fixture(root.path());
+        mark_opaque(&source.upper.join("scout"));
+        mark_opaque(&source.upper.join("scout/sub"));
+
+        // Newly created opaque parents absent from base and target succeed and replay as non-opaque.
+        let (delta, conflicts) = selected_file_delta(
+            &["scout/sub/b.txt".into()], &[], &source, &target,
+        ).unwrap();
+        assert!(conflicts.is_empty());
+        assert!(!delta["scout"].opaque);
+        assert!(!delta["scout/sub"].opaque);
+        let mut journal = ReplayJournal::new(root.path().join("journal-new")).unwrap();
+        replay_delta(&ReplayRoot::Upper(&target.upper), &delta, &[], &[], &mut journal, &target.upper).unwrap();
+        assert_eq!(fs::read(target.upper.join("scout/sub/b.txt")).unwrap(), b"nested");
+        assert!(!has_overlay_xattr(&target.upper.join("scout"), "opaque"));
+        assert!(!has_overlay_xattr(&target.upper.join("scout/sub"), "opaque"));
+
+        // Independently created opaque parent in target (also absent from base) succeeds.
+        mark_opaque(&target.upper.join("scout"));
+        let (delta, conflicts) = selected_file_delta(
+            &["scout/a.txt".into()], &[], &source, &target,
+        ).unwrap();
+        assert!(conflicts.is_empty());
+        assert!(!delta.contains_key("scout"));
+        let mut journal = ReplayJournal::new(root.path().join("journal-target")).unwrap();
+        replay_delta(&ReplayRoot::Upper(&target.upper), &delta, &[], &[], &mut journal, &target.upper).unwrap();
+        assert_eq!(fs::read(target.upper.join("scout/a.txt")).unwrap(), b"a");
+
+        // Opaque directory over an existing base directory is still rejected (source or target).
+        fs::create_dir(source.target.join("existing")).unwrap();
+        fs::create_dir(source.upper.join("existing")).unwrap();
+        mark_opaque(&source.upper.join("existing"));
+        fs::write(source.upper.join("existing/a.txt"), "a").unwrap();
+        let error = selected_file_delta(
+            &["existing/a.txt".into()], &[], &source, &target,
+        ).unwrap_err();
+        assert!(error.to_string().contains("unsupported parent directory"));
+
+        fs::create_dir(source.target.join("existing-target")).unwrap();
+        fs::create_dir(source.upper.join("existing-target")).unwrap();
+        fs::write(source.upper.join("existing-target/a.txt"), "a").unwrap();
+        fs::create_dir(target.upper.join("existing-target")).unwrap();
+        mark_opaque(&target.upper.join("existing-target"));
+        let error = selected_file_delta(
+            &["existing-target/a.txt".into()], &[], &source, &target,
+        ).unwrap_err();
         assert!(error.to_string().contains("unsupported parent directory"));
     }
 }
