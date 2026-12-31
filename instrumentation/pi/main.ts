@@ -96,7 +96,9 @@ async function createAgentSession({beforeModelInference, ...options}) {
         extensionFactories: [api => { extension = api; }],
     });
     await resourceLoader.reload();
-    const result = await createNativeAgentSession({...options, agentDir, settingsManager, resourceLoader,
+    const extensionToolNames = resourceLoader.getExtensions().extensions.flatMap(ext => [...ext.tools.keys()]);
+    const sessionTools = Array.isArray(options.tools) ? [...new Set([...options.tools, ...extensionToolNames])] : options.tools;
+    const result = await createNativeAgentSession({...options, tools: sessionTools, agentDir, settingsManager, resourceLoader,
         modelRuntime: modelForkRuntime(options.modelRuntime)});
     if (beforeModelInference) {
         if (captureModelRequests) {
