@@ -201,11 +201,23 @@ def ascout_match(
         ro_key = _readonly_key(call_name, call_args, config)
         if candidate.tool_reuse_eligible and ro_key is not None and target and target not in authority.claimed_targets:
             if not authority_mutated and not action_writes.truncated:
-                records = tuple(candidate_results) + tuple(getattr(candidate, 'sibling_reusable_tools', ()) or ()) + tuple(getattr(candidate, 'session_reusable_tools', ()) or ())
-                for record in records:
+                for record in candidate_results:
                     ev = record.evidence if isinstance(record.evidence, Mapping) else {}
                     if _usable_record(record, unsafe_writes, consumed) and not ev.get('reused_tool_result') and _readonly_key(record.tool_name, record.arguments, config) == ro_key:
                         return ap.Match.compatible(reusable_tools=[ap.ToolReuse(sources=[ap.ToolReuseSource(record.action_id)], target_action_id=target)])
+                for raw in (*(candidate.sibling_reusable_tools or ()), *(candidate.session_reusable_tools or ())):
+                    if not isinstance(raw, Mapping):
+                        continue
+                    bid = raw.get('branch_id')
+                    if not bid or bid == candidate.branch.branch_id:
+                        continue
+                    try:
+                        rec = ap.ToolRecord._from_raw(raw)
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    ev = rec.evidence if isinstance(rec.evidence, Mapping) else {}
+                    if _usable_record(rec, unsafe_writes, consumed) and not ev.get('reused_tool_result') and _readonly_key(rec.tool_name, rec.arguments, config) == ro_key:
+                        return ap.Match.compatible(reusable_tools=[ap.ToolReuse(sources=[ap.ToolReuseSource(rec.action_id, branch_id=bid)], target_action_id=target)])
             if not candidate.yielded and any(_readonly_key(t.get('tool_name'), t.get('arguments'), config) == ro_key for t in candidate.active_tools):
                 return ap.Match.incompatible({'await_read': True})
 

@@ -62,11 +62,11 @@ def _drafts(chance, history, user_task, capabilities, config):
         return []
     if is_model:
         instruction = (
-            'Predict the single next authoritative read-only tool call, e.g. '
-            '{"name":"read","arguments":{"path":"relative/path"},"p":0.7} or '
-            '{"name":"bash","arguments":{"command":"git status"},"p":0.7}. '
-            'Only predict strictly read-only bash commands. '
+            'Predict the single next authoritative read-only tool call, preserving exact arguments. '
         )
+        if config.get('_ascout_eec'):
+            instruction = ('Predict the exact next authoritative tool call, either a read-only tool or an EEC-simulatable mutating API '
+                           '(for example cancel_reservation or modify_pending_order_items), preserving exact IDs and arguments. ')
     else:
         instruction = (
             'Predict the current read-only tool response, shaped like '
@@ -78,8 +78,9 @@ def _drafts(chance, history, user_task, capabilities, config):
                    'text': (e.output_text or e.content)[:3000]} for e in history],
         'current_tool': chance.tool_name,
         'current_arguments': dict(chance.arguments),
-        'in_flight_content': config.get('_in_flight_stream', ''),
     }
+    if config.get('_ascout_eec'):
+        data['in_flight_content'] = config.get('_in_flight_stream', '')
     prompt = (
         f'Return only a JSON array of at most {k} predictions. {instruction}'
         'p estimates exact descriptor agreement. Return [] if unsure. '

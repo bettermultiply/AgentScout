@@ -46,7 +46,9 @@ dispose:
 rules:
   - name: specagent_cow
     admit:
+      include: [{kind: model_inference, max_depth: 1}]
       function: admit_specagent_composed
+      policy_config: {recheck_ms: 400}
     launch: lazy
     predict:
       draft:
@@ -60,6 +62,7 @@ rules:
       function: specagent_effect
       fs_write: allow
     match:
+      function: specagent_match
       history: {mode: transcript_tail, max_entries: 64}
       session_tool_reuse: true
       action_io_scope: since_chance
@@ -116,11 +119,14 @@ rules:
 
   - name: tomasullm_model_runahead
     admit:
-      include: [{kind: model_inference, max_depth: 2}]
+      include:
+        - {kind: model_inference, max_depth: 2}
       function: admit_composed_model_runahead
+      policy_config: {in_flight_grid: [200, 600, 1200], recheck_ms: 400}
     launch: eager
     predict:
       function: predict_composed_model_runahead
+      history: {mode: transcript_tail, max_entries: 32}
       action_io_scope: full
       defaults:
         model: deepseek/deepseek-flash

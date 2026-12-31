@@ -225,11 +225,12 @@ def runahead_admit_model_draft(op, branch, in_flight_inference=None, in_flight_c
     state = dict(policy_state or {})
     grid = dict(state.get('tomasullm_inflight_grid', {}))
     aid = op.action_id
-    previous = grid.get(aid)
+    seen_before = aid in grid
+    previous = grid.get(aid, -1)
     recheck_ms = int(config.get('recheck_ms', 400))
     content = in_flight_content
     has_stream = bool(content and (content.text or content.thinking or content.toolcall))
-    if previous is None and not has_stream:
+    if not seen_before and not has_stream:
         grid[aid] = -1
         state['tomasullm_inflight_grid'] = dict(list(grid.items())[-64:])
         return ap.WithState(ap.Admit.admit_and_recheck(recheck_ms), state)
@@ -441,7 +442,7 @@ def runahead_predict_model_action(
                 provenance=ap.Provenance(source='static_repo_profile', label=POST_EDIT_TEST, extra={'rank': 1}),
             ),
         ]
-        if not static_only and slots >= 2:
+        if not static_only and slots >= 2 and not policy_config.get('defer_t0_without_static', False):
             proposals.append(ap.Proposal(
                 provenance=ap.Provenance(source='draft_model', label=MODEL_ACTION_DRAFT, extra={'rank': 2}),
             ))
@@ -456,14 +457,19 @@ def runahead_predict_model_action(
 
     if static_only:
         return ap.Abstain('no_post_edit_test')
-    stream = '' if in_flight_content is None else '\n'.join((in_flight_content.thinking[-6000:], in_flight_content.text[-2000:], in_flight_content.toolcall[-2000:]))
+    parts = []
+    if in_flight_content is not None:
+        for tag, val, cap in (('thinking', in_flight_content.thinking, 6000), ('text', in_flight_content.text, 2000), ('toolcall', in_flight_content.toolcall, 2000)):
+            if isinstance(val, str) and val.strip():
+                parts.append(f'[{tag}]\n{val[-cap:]}')
+    stream = '\n'.join(parts)
     if stream and capabilities is not None:
         model = str(policy_config.get('obs_drafter_model', 'deepseek/deepseek-flash'))
         provider, _, model_name = model.partition('/')
         prompt = ('Return only a JSON array of up to 2 workspace tool calls with p, or []. '
                   'Predict calls the main agent is actively about to invoke.\n'
                   f'Environment:\n{_cow_env_state_digest(history, workspace)}\n'
-                  f'History:\n{chr(10).join(str((e.tool_name, e.arguments, e.content)) for e in list(history)[-8:])}\n'
+                  f'History:\n{chr(10).join(str((e.tool_name, str(e.arguments)[:300], (e.output_text or e.content)[:400])) for e in list(history)[-8:])}\n'
                   f'In-flight:\n{stream}')
         try:
             raw = capabilities.model_complete({'provider': provider, 'model': model_name, 'prompt': prompt, 'max_tokens': 1024})
@@ -480,9 +486,10 @@ def runahead_predict_model_action(
             if not isinstance(item, Mapping) or type(item.get('p')) not in (int, float) or item['p'] < float(policy_config.get('min_stream_p', 0.55)):
                 continue
             name, args = item.get('name') or item.get('tool_name'), item.get('arguments')
-            if _canonical_tool_key(name, args, workspace) is None:
+            ck = _canonical_tool_key(name, args, workspace)
+            if ck is None:
                 continue
-            key = json.dumps([name, args], sort_keys=True, separators=(',', ':'))
+            key = f'{ck[0]}:{ck[1]}'
             if key in seen:
                 continue
             seen.add(key)

@@ -37,16 +37,28 @@ def admit_composed_model_runahead(op, branch, in_flight_inference=None, in_fligh
     return False
 
 
-def predict_composed_model_runahead(*args, **kwargs):
-    branch = kwargs.get('branch')
-    config = dict(kwargs.get('policy_config') or {})
-    if branch is not None and branch.is_candidate:
+def predict_composed_model_runahead(
+    branch: ap.BranchView,
+    history: ap.History,
+    action_writes: ap.ActionWrites,
+    runtime: ap.RuntimeView,
+    active_branches: Sequence[ap.CandidateSummary],
+    policy_state: ap.PolicyState,
+    policy_config: Mapping[str, Any],
+    workspace: str = '',
+    capabilities: ap.Capabilities | None = None,
+    user_task: ap.UserTask | None = None,
+    chance: ap.ChanceInfo | None = None,
+    in_flight_content: ap.InFlightContent | None = None,
+    in_flight_inference: ap.InFlightInference | None = None,
+) -> ap.PredictBatch | ap.WithState[ap.PredictBatch] | ap.Abstain:
+    config = dict(policy_config)
+    if branch.is_candidate:
         config['static_post_edit_only'] = True
-    elif branch is not None:
+    else:
         config['static_post_edit_only'] = False
         config['defer_t0_without_static'] = True
-    kwargs['policy_config'] = config
-    return runahead_predict_model_action(*args, **kwargs)
+    return runahead_predict_model_action(history, action_writes, runtime, active_branches, policy_state, config, workspace, capabilities, user_task, chance, in_flight_content, in_flight_inference)
 
 
 SPECAGENT_COW = 'specagent_cow'

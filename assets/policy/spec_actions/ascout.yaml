@@ -26,6 +26,8 @@ rules:
         depth: 3
         actor_ms: 3000
         speculator_ms: 1000
+        recheck_ms: 250
+        in_flight_grid: [150, 450, 900]
     launch: eager
     predict:
       function: ascout_predict
