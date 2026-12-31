@@ -35,7 +35,7 @@ rules:
         predictor_models: [deepseek/deepseek-flash]
         candidate_models: [deepseek/deepseek-flash]
         thinking: low
-        gate: {mode: threshold, delta: 0.0, cost: 0.0}
+        gate: {mode: threshold, min_p: 0.55, delta: 0.0, cost: 0.0}
         recheck_ms: 250
         in_flight_grid: [150, 450, 900]
     extent:

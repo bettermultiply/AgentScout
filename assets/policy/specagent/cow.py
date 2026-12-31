@@ -115,19 +115,31 @@ def _salvageable_readonly_prefix(
 ) -> list[ap.DeliveredResult]:
     """Return fresh read-only steps whose reads are disjoint from COW writes."""
     salvageable: list[ap.DeliveredResult] = []
+    saw_write = False
+    saw_unknown_write = False
     cow_written_paths: set[str] = set()
     for item in tool_results[:executed_accept]:
         aid = str(getattr(item, 'action_id', '') or '')
+        if not aid:
+            continue
         record = write_records_by_id.get(aid)
         mutated = _step_mutated_cow(item, record, writes_truncated, workspace)
         if mutated:
-            cow_written_paths.update(_published_paths_for(record, workspace))
+            saw_write = True
+            pub = _published_paths_for(record, workspace)
+            unpub = tuple(getattr(record, 'unpublished_paths', ()) or ()) if record is not None else ()
+            if writes_truncated or record is None or record.truncated or unpub or not pub:
+                saw_unknown_write = True
+            else:
+                cow_written_paths.update(pub)
             continue
         if action_freshness.available and not action_freshness.is_fresh(aid):
             continue
-        if cow_written_paths:
+        if saw_write:
+            if saw_unknown_write or writes_truncated or action_reads.truncated:
+                continue
             reads = next((r for r in action_reads.by_action if r.action_id == aid), None)
-            if writes_truncated or reads is None or reads.truncated:
+            if reads is None or reads.truncated or getattr(reads, 'unpublished_paths', ()):
                 continue
             read_paths = tuple(reads.published_paths or ())
             read_dirs = tuple(reads.dirs or ())

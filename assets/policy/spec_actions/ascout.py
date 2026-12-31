@@ -82,9 +82,11 @@ def _authority_suffix_has_mutation(authority_suffix: Any, config: Mapping[str, A
 
 def ascout_admit(op, branch, policy_config, in_flight_inference=None, in_flight_content=None, policy_state=None):
     config = base._default_config(policy_config)
-    result = base.admit(op, branch, _eligible_config(config))
+    eligible = base.admit(op, branch, _eligible_config(config))
+    if not eligible:
+        return False
     if op.kind != 'model_inference' or not op.action_id:
-        return result
+        return True
     state = dict(policy_state or {})
     grid = dict(state.get('spec_actions_grid', {}))
     approx = getattr(in_flight_inference, 'approx_tokens', 0) if getattr(in_flight_inference, 'action_id', None) == op.action_id else 0
@@ -98,10 +100,10 @@ def ascout_admit(op, branch, policy_config, in_flight_inference=None, in_flight_
     if not has_stream:
         return ap.Admit.recheck(int(config.get('recheck_ms', 250)))
     if index <= previous:
-        return ap.Admit.recheck(int(config.get('recheck_ms', 250))) if previous < len(points) - 1 else result
+        return ap.Admit.recheck(int(config.get('recheck_ms', 250))) if previous < len(points) - 1 else False
     grid[op.action_id] = index
     state['spec_actions_grid'] = dict(list(grid.items())[-64:])
-    decision = ap.Admit.admit_and_recheck(int(config.get('recheck_ms', 250))) if index < len(points) - 1 else result
+    decision = True if index == len(points) - 1 else ap.Admit.admit_and_recheck(int(config.get('recheck_ms', 250)))
     return ap.WithState(decision, state)
 
 
@@ -113,17 +115,34 @@ def ascout_predict(chance, branch, history, user_task, capabilities, policy_conf
     stream = ''
     if in_flight_content:
         stream = '\n'.join(x for x in (in_flight_content.thinking, in_flight_content.text, in_flight_content.toolcall) if x)[-12000:]
-    data = {
-        'task': [p[:2000] for p in user_task.prompts[-2:]],
-        'recent': [{'kind': e.kind, 'tool': e.tool_name, 'args': str(dict(e.arguments))[:800], 'text': (e.output_text or e.content)[:3000]} for e in history],
-        'current_tool': chance.tool_name, 'current_arguments': dict(chance.arguments), 'in_flight_content': stream,
-    }
-    config = {**config, '_provenance_source': 'in_flight_stream' if stream else 't0_draft'}
-    result = base.predict(chance, branch, history, user_task, capabilities, config)
-    if isinstance(result, ap.PredictBatch):
-        for proposal in result.proposals:
-            proposal.provenance = ap.Provenance(source=config['_provenance_source'], label=proposal.provenance.label, confidence=proposal.provenance.confidence, extra=proposal.provenance.extra)
-    return result
+    config = {**config, '_in_flight_stream': stream, '_provenance_source': 'in_flight_stream' if stream else 't0_draft'}
+    drafts = base._drafts(chance, history, user_task, capabilities, config)
+    gate = config.get('gate', {})
+    if gate.get('mode') == 'threshold':
+        drafts = [d for d in drafts if d[0] >= float(gate.get('min_p', 0.55))]
+    seen_state = dict(policy_state or {})
+    seen_all = dict(seen_state.get('spec_actions_seen', {}))
+    op_id = getattr(chance, 'operation_id', None) or getattr(chance, 'action_id', None) or 'unknown'
+    seen = set(seen_all.get(op_id, ()))
+    kept = []
+    for p, payload, predictor in drafts:
+        calls = payload.get('tool_calls', ()) if isinstance(payload, Mapping) else ()
+        key = json.dumps(calls, sort_keys=True, separators=(',', ':'))
+        if key not in seen:
+            seen.add(key)
+            kept.append((p, payload, predictor))
+    seen_all[op_id] = list(seen)[-64:]
+    seen_state['spec_actions_seen'] = dict(list(seen_all.items())[-64:])
+    if not kept:
+        return ap.Abstain('already_predicted')
+    models = config.get('candidate_models', ())
+    proposals = []
+    for i, (p, payload, predictor) in enumerate(kept):
+        call = payload.get('tool_calls', [{}])[0]
+        args = call.get('arguments', {})
+        extra = {'predictor': predictor, 'unique_branches': len(kept), 'eec_eligible': _simulatable_key(call.get('name'), args, config) is not None}
+        proposals.append(ap.Proposal(payload=payload, model=models[i % len(models)] if models else None, thinking=config.get('thinking'), provenance=ap.Provenance(source=config['_provenance_source'], label='tool_calls', confidence=p, extra=extra)))
+    return ap.WithState(ap.PredictBatch(proposals), seen_state)
 
 
 def ascout_effect(effect, policy_config):

@@ -8,6 +8,7 @@ from typing import Any
 import ascout_policy as ap
 from ascout_policy.readonly_salvage import ReadonlySalvageBatch
 from tomasullm.runahead import (
+    runahead_admit_model_draft, runahead_predict_model_action,
     MODEL_ACTION_DRAFT,
     POST_EDIT_TEST,
     TOOL_RUNAHEAD,
@@ -17,6 +18,36 @@ from tomasullm.runahead import (
     dispatch_weight,
     tool_latency_ema,
 )
+
+def admit_specagent_composed(op, branch, in_flight_inference=None, policy_config=None):
+    if branch.is_candidate or branch.assumption_depth != 0:
+        return False
+    if not getattr(op, 'action_id', None):
+        return True
+    if in_flight_inference is not None and in_flight_inference.action_id == op.action_id:
+        return False
+    return ap.Admit.admit_and_recheck(int((policy_config or {}).get('recheck_ms', 400)))
+
+
+def admit_composed_model_runahead(op, branch, in_flight_inference=None, in_flight_content=None, policy_state=None, policy_config=None):
+    if branch.is_candidate and branch.assumption_depth == 1:
+        return True
+    if not branch.is_candidate and branch.assumption_depth == 0 and in_flight_inference is not None:
+        return runahead_admit_model_draft(op, branch, in_flight_inference, in_flight_content, policy_state, policy_config)
+    return False
+
+
+def predict_composed_model_runahead(*args, **kwargs):
+    branch = kwargs.get('branch')
+    config = dict(kwargs.get('policy_config') or {})
+    if branch is not None and branch.is_candidate:
+        config['static_post_edit_only'] = True
+    elif branch is not None:
+        config['static_post_edit_only'] = False
+        config['defer_t0_without_static'] = True
+    kwargs['policy_config'] = config
+    return runahead_predict_model_action(*args, **kwargs)
+
 
 SPECAGENT_COW = 'specagent_cow'
 PENDING_CRITICAL_KEY = 'composed_pending_critical'
