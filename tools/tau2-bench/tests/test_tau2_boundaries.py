@@ -187,11 +187,17 @@ class Tau2BoundaryTests(unittest.TestCase):
     def test_stage_policy_handles_baseline_and_same_family_variants(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            name, staged, uses_eec = stage_policy("specagent", root, model="m/strong", spec_model="m/weak")
-            self.assertEqual(name, "specagent")
-            self.assertEqual(staged, root)
-            self.assertFalse(uses_eec)
-            self.assertTrue((root / "specagent" / "policy.yaml").is_file())
+            for spec, expected_eec, expected_rel in (
+                ("specagent", False, "specagent/policy.yaml"),
+                ("spec_actions", False, "spec_actions/policy.yaml"),
+                ("specagent/tau2_ascout", True, "specagent/tau2_ascout.yaml"),
+                ("spec_actions/ascout", True, "spec_actions/ascout.yaml"),
+            ):
+                name, staged, uses_eec = stage_policy(spec, root, model="m/strong", spec_model="m/weak")
+                self.assertEqual(name, spec)
+                self.assertEqual(staged, root)
+                self.assertEqual(uses_eec, expected_eec)
+                self.assertTrue((root / expected_rel).is_file())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,49 @@
+version: 1
+language: python
+files: [decisions.py, ascout.py]
+record: true
+requires:
+  models: [deepseek/deepseek-flash]
+  runtime_features: [branch_environment]
+policy_model_grant:
+  decisions: [predict]
+  models: [deepseek/deepseek-flash]
+  max_requests: 4
+  max_prompt_bytes: 262144
+  timeout_ms: 20000
+select: {max_active_candidates: 6, order: shallowest_first}
+rebalance: false
+on_task_end:
+  function: ascout_on_task_end
+rules:
+  - name: speculative_actions_ascout
+    admit:
+      include:
+        - {kind: model_inference, max_depth: 3}
+        - {kind: tool, max_depth: 3}
+      function: ascout_admit
+      policy_config:
+        depth: 3
+        actor_ms: 3000
+        speculator_ms: 1000
+    launch: eager
+    predict:
+      function: ascout_predict
+      history: {mode: transcript_tail, max_entries: 12}
+      policy_config:
+        k: 3
+        predictor_models: [deepseek/deepseek-flash]
+        candidate_models: [deepseek/deepseek-flash]
+        thinking: low
+        gate: {mode: fixed, delta: 0.0, cost: 0.0}
+    extent:
+      function: ascout_extent
+      max_steps: 2
+    effect:
+      function: ascout_effect
+      fs_write: deny
+    match:
+      function: ascout_match
+      action_io_scope: since_chance
+    dispose:
+      function: ascout_dispose
