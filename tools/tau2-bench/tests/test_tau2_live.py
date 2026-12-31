@@ -457,6 +457,74 @@ class TestRunTau2LiveOrchestration(unittest.TestCase):
                 mock_server.server_close()
                 t.join(timeout=5.0)
 
+    def test_authority_promotion_conversation_and_real_eec_events_extraction(self) -> None:
+        from run_tau2_live import _extract_assistant_texts, _resolve_authority_branch
+
+        # Promoted branch returns parent messages under `inherited` and new messages under `messages`
+        conv = {
+            "inherited": [
+                {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Turn 1 reply"}]},
+            ],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Next"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Turn 2 reply"}]},
+            ],
+        }
+        self.assertEqual(_extract_assistant_texts(conv), ["Turn 1 reply", "Turn 2 reply"])
+
+        # Real /state-event-set emits `events` with `event == "authority_changed"`
+        class MockStateHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                body = json.dumps(
+                    {
+                        "sequence": 42,
+                        "events": [
+                            {"event": "authority_changed", "branch_id": "authority", "previous_authority": None},
+                            {"event": "authority_changed", "branch_id": "candidate-5", "previous_authority": "authority"},
+                        ],
+                    }
+                ).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockStateHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.assertEqual(_resolve_authority_branch(srv.server_address[1], "run-x"), "candidate-5")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5.0)
+
+        # Real events.jsonl records policy_model_usage, top-level disposition, and EEC replay/finished
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_path = Path(tmp) / "events.jsonl"
+            rows = [
+                {"message": "observation", "observation": {"event": "authority_changed", "branch_id": "candidate-5", "timestamp_ms": 1000}},
+                {"message": "policy_model_usage", "duration_ms": 2500, "usage": {"cost": {"total": 0.01}}},
+                {"branch_id": "candidate-2", "disposition": "Discard", "verdict": "incompatible", "accepted": False},
+                {"branch_id": "candidate-5", "disposition": "Promote", "verdict": "compatible", "accepted": True},
+                {"message": "runtime_event", "event": {"payload": {"result": {"output": {"stdout": json.dumps({"phase": "replay", "op_id": "op-1", "tool": "update_reservation_flights"})}}}}},
+                {"message": "runtime_event", "event": {"payload": {"result": {"output": {"stdout": json.dumps({"phase": "finished", "report": {"committed_ops": ["op-1", "op-2"], "failed_op": None, "error": None}})}}}}},
+            ]
+            ev_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            m = extract_ascout_metrics(ev_path)
+            self.assertEqual(m["verifier_calls"], 1)
+            self.assertAlmostEqual(m["verifier_seconds"], 2.5)
+            self.assertEqual(m["settlements"], {"Discard": 1, "Promote": 1})
+            self.assertEqual(m["eec"]["replay_effects"], 1)
+            self.assertEqual(m["eec"]["commit_events"], 1)
+            self.assertEqual(m["eec"]["committed_ops"], 2)
+            self.assertAlmostEqual(m["cost_usd"], 0.01)
+
 
 class TestPiExtensionLoadAndExecution(unittest.TestCase):
     def test_tau2_tools_ts_registers_tools_hides_coding_tools_and_invokes_bridge(self) -> None:

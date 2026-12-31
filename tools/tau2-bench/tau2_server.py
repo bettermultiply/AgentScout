@@ -11,6 +11,7 @@ import argparse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -45,20 +46,35 @@ class Tau2ToolState:
         *,
         api_latency_ms: int = 0,
         initialization_actions: list[dict[str, Any]] | None = None,
+        state_file: str | Path | None = None,
     ) -> None:
         self.domain = domain
         self._initial = Tau2DomainEngine(domain, initial_db)
         apply_initialization_actions(self._initial, initialization_actions)
         self._engine = self._initial.clone()
         self.api_latency_ms = max(0, int(api_latency_ms))
+        self._state_file = Path(state_file) if state_file is not None else None
+        self._version = 0
         self._lock = threading.Lock()
         self._calls: list[dict[str, Any]] = []
+        self._write_state_file()
+
+    def _write_state_file(self) -> None:
+        if self._state_file is None:
+            return
+        self._state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._state_file.with_suffix(self._state_file.suffix + ".tmp")
+        payload = {"version": self._version, "db": self._engine.db}
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, self._state_file)
 
     def reset(self, initialization_actions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         with self._lock:
             self._engine = self._initial.clone()
             self._calls.clear()
             apply_initialization_actions(self._engine, initialization_actions)
+            self._version += 1
+            self._write_state_file()
             return {"domain": self.domain, "db_hash": self._engine.hash(), "calls": 0}
 
     def invoke(self, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
@@ -88,6 +104,9 @@ class Tau2ToolState:
                 "error": error,
             }
             self._calls.append(entry)
+            if ok and mutating:
+                self._version += 1
+                self._write_state_file()
             if ok:
                 return True, {
                     "ok": True,
@@ -292,6 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--task-id", default=None)
     parser.add_argument("--init-actions-json", default=None)
     parser.add_argument("--api-latency-ms", type=int, default=0)
+    parser.add_argument("--state-file", default=None)
     return parser
 
 
@@ -309,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
         db,
         api_latency_ms=args.api_latency_ms,
         initialization_actions=init_actions,
+        state_file=args.state_file,
     )
     server = Tau2HttpServer(state, host=args.host, port=args.port)
     print(f"TAU2_SERVER_LISTENING {server.base_url} domain={args.domain}", flush=True)

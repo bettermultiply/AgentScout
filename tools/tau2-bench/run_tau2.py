@@ -211,6 +211,7 @@ def render_runtime_toml(
     timeout_ms: int = 5000,
     state_dir: str | Path | None = None,
     http_host: str | None = None,
+    authority_state_file: str | Path | None = None,
     enable_eec: bool = True,
 ) -> str:
     """Render an AScout runtime.toml (with [[service_adapters]] when enable_eec=True)."""
@@ -246,6 +247,8 @@ def render_runtime_toml(
             args.extend(["--api-latency-ms", str(api_latency_ms)])
         if http_host:
             args.extend(["--http-host", http_host])
+        if authority_state_file is not None:
+            args.extend(["--authority-state-file", str(Path(authority_state_file).resolve())])
 
         effective_timeout = max(int(timeout_ms), int(api_latency_ms) + 2000)
         effective_timeout = min(effective_timeout, 30_000)

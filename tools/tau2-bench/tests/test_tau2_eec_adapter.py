@@ -349,6 +349,48 @@ class TestTau2EecAdapterProtocol(unittest.TestCase):
             self.assertTrue(decoded["ok"])
             self.assertEqual(decoded["result"]["status"], "cancelled")
 
+    def test_authority_state_file_sync_across_direct_mutations(self) -> None:
+        import tempfile
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from tau2_domain import builtin_fixture_db
+        from tau2_server import Tau2ToolState
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "authority-db.json"
+            server_state = Tau2ToolState(
+                "airline", builtin_fixture_db("airline"), state_file=state_file
+            )
+            with _JsonRpcProcess(
+                "--domain", "airline", "--authority-state-file", str(state_file)
+            ) as rpc:
+                rpc.call("fork", {"parent_state": None, "child_state": "root"})
+                rpc.call("fork", {"parent_state": "root", "child_state": "stale"})
+                # Direct authority mutation on tau2_server (e.g. after Discard)
+                ok, _ = server_state.invoke(
+                    "cancel_reservation", {"reservation_id": "RES001"}
+                )
+                self.assertTrue(ok)
+                # Next fork from clean root observes the direct authority mutation
+                rpc.call("fork", {"parent_state": "root", "child_state": "fresh"})
+                res = rpc.call(
+                    "simulate",
+                    {
+                        "state": "fresh",
+                        "op_id": "op-r1",
+                        "invocation": {
+                            "kind": "tool",
+                            "action_id": "a-r1",
+                            "tool": "get_reservation_details",
+                            "arguments": {"reservation_id": "RES001"},
+                        },
+                    },
+                )
+                self.assertEqual(res["details"]["value"]["status"], "cancelled")
+                # Stale branch forked before direct mutation gets conflict on commit
+                conflict = rpc.call_raw("commit", {"state": "stale"})
+                self.assertIn("error", conflict)
+                self.assertEqual(conflict["error"]["code"], -32001)
+
 
 if __name__ == "__main__":
     unittest.main()

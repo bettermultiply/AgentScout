@@ -67,6 +67,7 @@ class Tau2EecAdapter:
         api_latency_ms: int = 0,
         http_host: str | None = None,
         initialization_actions: list[dict[str, Any]] | None = None,
+        authority_state_file: str | Path | None = None,
     ) -> None:
         if domain not in DOMAINS:
             raise ValueError(f"Unsupported domain: {domain}")
@@ -78,7 +79,30 @@ class Tau2EecAdapter:
         self.authority_version = 0
         self.api_latency_ms = api_latency_ms
         self.http_host = http_host
+        self.authority_state_file = (
+            Path(authority_state_file) if authority_state_file is not None else None
+        )
+        self._last_synced_file_version = -1
         self.branches: dict[str, BranchState] = {}
+
+    def _sync_from_authority_file(self) -> None:
+        """Refresh committed authority DB if tau2_server mutated outside EEC (e.g. post-Discard)."""
+        if self.authority_state_file is None or not self.authority_state_file.is_file():
+            return
+        try:
+            payload = json.loads(self.authority_state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict) or not isinstance(payload.get("db"), dict):
+            return
+        file_version = int(payload.get("version", 0))
+        if file_version <= self._last_synced_file_version:
+            return
+        self._last_synced_file_version = file_version
+        candidate = Tau2DomainEngine(self.domain, payload["db"])
+        if candidate.hash() != self.authority.hash():
+            self.authority = candidate
+            self.authority_version += 1
 
     def describe(self) -> dict[str, Any]:
         tools = list(self.authority.list_tools())
@@ -101,6 +125,7 @@ class Tau2EecAdapter:
         if child_state in self.branches:
             raise RpcError(-32002, f"branch state already exists: {child_state}")
         if parent_state is None:
+            self._sync_from_authority_file()
             self.branches[child_state] = BranchState(
                 engine=self.authority.clone(),
                 base_version=self.authority_version,
@@ -109,13 +134,13 @@ class Tau2EecAdapter:
         parent = self.branches.get(parent_state)
         if parent is None:
             raise RpcError(-32002, f"unknown parent_state: {parent_state}")
-        if parent.committed:
-            # Post-commit fork: Coordinator clears inherited ops for a Finished parent.
+        if parent.committed or not parent.mutating_ops:
+            # Post-commit or clean-authority fork: stay synchronized with latest
+            # authoritative DB (including any direct authority writes after Discard).
+            self._sync_from_authority_file()
             self.branches[child_state] = BranchState(
-                engine=parent.engine.clone(),
-                base_version=parent.committed_version
-                if parent.committed_version is not None
-                else self.authority_version,
+                engine=self.authority.clone(),
+                base_version=self.authority_version,
             )
         else:
             self.branches[child_state] = BranchState(
@@ -224,6 +249,7 @@ class Tau2EecAdapter:
         raise RpcError(-32602, f"unsupported invocation kind: {kind!r}")
 
     def commit(self, state: str) -> dict[str, Any]:
+        self._sync_from_authority_file()
         branch = self.branches.get(state)
         if branch is None:
             raise RpcError(-32002, f"unknown state: {state}")
@@ -339,6 +365,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional HTTP host to also advertise POST /tools/<name> network rules for",
     )
+    parser.add_argument(
+        "--authority-state-file",
+        default=None,
+        help="Optional local JSON snapshot written by tau2_server.py to keep EEC in sync after direct authority writes",
+    )
     return parser
 
 
@@ -357,6 +388,7 @@ def main(argv: list[str] | None = None) -> int:
         api_latency_ms=args.api_latency_ms,
         http_host=args.http_host,
         initialization_actions=init_actions,
+        authority_state_file=args.authority_state_file,
     )
     adapter.serve_stdio()
     return 0
