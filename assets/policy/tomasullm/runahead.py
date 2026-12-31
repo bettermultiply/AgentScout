@@ -461,52 +461,71 @@ def runahead_predict_model_action(
             if isinstance(val, str) and val.strip():
                 parts.append(f'[{tag}]\n{val[-cap:]}')
     stream = '\n'.join(parts)
-    if stream and capabilities is not None:
+    if stream:
+        if capabilities is None:
+            return ap.Abstain('stream_call_error')
         model = str(policy_config.get('obs_drafter_model', 'deepseek/deepseek-flash'))
         provider, _, model_name = model.partition('/')
-        prompt = ('Return only a JSON array of up to 2 workspace tool calls with p, or []. '
-                  'Predict calls the main agent is actively about to invoke.\n'
+        prompt = ('Return ONLY a raw JSON array (no markdown fences, no prose) of up to 2 workspace tool calls '
+                  'matching [{"name":"<tool>","arguments":{...},"p":0.85}]. '
+                  'Allowed tools: read, grep, glob, ls, bash, edit, write. '
+                  'Examples: [{"name":"read","arguments":{"path":"pkg/mod.py"},"p":0.85}] or '
+                  '[{"name":"bash","arguments":{"command":"pytest tests/test_mod.py -k foo"},"p":0.8}]. '
+                  'Extract ONLY concrete tool calls the main agent is actively preparing in In-flight; '
+                  'return [] if none is clear yet.\n'
                   f'Environment:\n{_cow_env_state_digest(history, workspace)}\n'
                   f'History:\n{chr(10).join(str((e.tool_name, str(e.arguments)[:300], (e.output_text or e.content)[:400])) for e in list(history)[-8:])}\n'
                   f'In-flight:\n{stream}')
         try:
             raw = capabilities.model_complete({'provider': provider, 'model': model_name, 'prompt': prompt, 'thinking': 'low', 'max_tokens': int(policy_config.get('stream_max_tokens', 2048))})
-            text = raw.get('text', '') if isinstance(raw, Mapping) else ''
-            if not isinstance(text, str) or not text.strip():
-                return ap.Abstain('stream_empty_text')
-            text = text.strip().removeprefix('```json').removeprefix('```').removesuffix('```').strip()
-            start = min([i for i in (text.find('['), text.find('{')) if i >= 0], default=-1)
-            if start < 0:
-                return ap.Abstain('stream_parse_error')
-            parsed, _ = json.JSONDecoder().raw_decode(text[start:])
-            items = parsed if isinstance(parsed, list) else [parsed]
-            if not items:
-                return ap.Abstain('stream_empty_array')
         except (AttributeError, KeyError, TypeError, ValueError, OSError, RuntimeError):
             return ap.Abstain('stream_call_error')
-        seen_state = dict(policy_state or {})
-        seen_all = dict(seen_state.get('tomasullm_stream_seen', {}))
+        text = raw.get('text') if isinstance(raw, Mapping) else None
+        if not isinstance(text, str) or not text.strip():
+            return ap.Abstain('stream_empty_text')
+        text = text.strip()
+        if text.startswith('```'):
+            text = text.partition('\n')[2].lstrip()
+        start = min((i for i in (text.find('['), text.find('{')) if i >= 0), default=-1)
+        if start < 0:
+            return ap.Abstain('stream_parse_error')
+        try:
+            parsed, _ = json.JSONDecoder().raw_decode(text, start)
+        except ValueError:
+            return ap.Abstain('stream_parse_error')
+        items = parsed if isinstance(parsed, list) else [parsed]
+        if not items:
+            return ap.Abstain('stream_empty_array')
+        seen_all = dict((policy_state or {}).get('tomasullm_stream_seen', {}))
         aid = getattr(in_flight_inference, 'action_id', None) or getattr(chance, 'action_id', None) or 'unknown'
-        seen = set(seen_all.get(aid, ()))
+        seen = dict.fromkeys(seen_all.get(aid, ()))
         proposals = []
-        for item in items if isinstance(items, list) else ():
-            if not isinstance(item, Mapping) or type(item.get('p', item.get('confidence'))) not in (int, float) or item.get('p', item.get('confidence')) < float(policy_config.get('min_stream_p', 0.5)):
+        eligible = confident = False
+        min_p = float(policy_config.get('min_stream_p', 0.5))
+        for item in items:
+            if not isinstance(item, Mapping):
                 continue
             name, args = item.get('name') or item.get('tool') or item.get('tool_name'), item.get('arguments', item.get('args'))
             ck = _canonical_tool_key(name, args, workspace)
             if ck is None:
                 continue
+            eligible = True
+            confidence = item.get('p', item.get('confidence'))
+            if type(confidence) not in (int, float) or not min_p <= confidence <= 1:
+                continue
+            confident = True
             key = f'{ck[0]}:{ck[1]}'
             if key in seen:
                 continue
-            seen.add(key)
-            confidence = item.get('p', item.get('confidence'))
+            seen[key] = None
             proposals.append(ap.Proposal(payload={'kind': 'predicted_tool_calls', 'tool_calls': [{'name': name, 'arguments': args}]}, provenance=ap.Provenance(source='in_flight_stream', label=MODEL_ACTION_DRAFT, confidence=confidence, extra={'rank': len(proposals) + 1, 'approx_tokens': getattr(in_flight_inference, 'approx_tokens', 0)})))
             if len(proposals) >= min(2, slots):
                 break
+        if not proposals:
+            return ap.Abstain('stream_duplicate' if confident else
+                              'stream_low_confidence' if eligible else 'stream_ineligible_tool')
         seen_all[aid] = list(seen)[-64:]
-        if proposals:
-            return ap.WithState(ap.PredictBatch(proposals), {'tomasullm_stream_seen': dict(list(seen_all.items())[-64:])})
+        return ap.WithState(ap.PredictBatch(proposals), {'tomasullm_stream_seen': dict(list(seen_all.items())[-64:])})
     if policy_config.get('defer_t0_without_static', True):
         return ap.Abstain('awaiting_in_flight_stream')
 

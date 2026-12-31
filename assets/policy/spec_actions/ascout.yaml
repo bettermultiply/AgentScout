@@ -25,6 +25,7 @@ rules:
       policy_config:
         depth: 3
         actor_ms: 3000
+        speculator_ms: 1000
         recheck_ms: 300
         in_flight_grid: [100, 300, 700]
     launch: eager

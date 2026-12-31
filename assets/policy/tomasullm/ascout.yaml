@@ -75,7 +75,7 @@ rules:
     admit:
       include: [{kind: model_inference, max_depth: 1}]
       function: runahead_admit_model_draft
-      policy_config: {in_flight_grid: [200, 600, 1200], recheck_ms: 400}
+      policy_config: {in_flight_grid: [150, 450, 1000], recheck_ms: 400}
     launch: eager
     predict:
       function: runahead_predict_model_action

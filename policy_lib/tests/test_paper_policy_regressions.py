@@ -1116,6 +1116,73 @@ class TestAScoutSubstrateUpgrades(unittest.TestCase):
         result = self.ascout.ascout_admit(op, branch, {'depth': 1, 'actor_ms': 3000, 'speculator_ms': 1000, 'in_flight_grid': [1, 2]}, inf, content, {'spec_actions_grid': {'a': 1}})
         self.assertFalse(result)
 
+    def test_spec_actions_yaml_admits_and_extracts_mutating_eec_call(self):
+        rule = yaml.safe_load((POLICIES / 'spec_actions' / 'ascout.yaml').read_text())['rules'][0]
+        config = rule['admit']['policy_config']
+        self.assertGreater(config['speculator_ms'], 0)
+        op = ap.AdmitOp._from_raw({'kind': 'model_inference', 'action_id': 'a'})
+        branch = ap.BranchView._from_raw({'assumption_depth': 0})
+        stream = ap.InFlightContent._from_raw({'thinking': 'Cancel reservation RES007.'})
+        inference = ap.InFlightInference._from_raw({'action_id': 'a', 'approx_tokens': 100})
+        state = {'delivered_results': []}
+        admission = self.ascout.ascout_admit(op, branch, config, inference, stream, state)
+        self.assertEqual(admission.result, ap.Admit.admit_and_recheck(300))
+        self.assertEqual(admission.patch, {'spec_actions_grid': {'a': 0}})
+        chance = ap.ChanceInfo._from_raw({'action_kind': 'model_inference', 'operation_id': 'a'})
+        task = ap.UserTask._from_raw({})
+        cap = Mock()
+        cap.model_complete.return_value = {'text': '```json\n{"tool":"cancel_reservation","args":{"reservation_id":"RES007"},"confidence":0.85}\n```'}
+        cfg = rule['predict']['policy_config']
+
+        def predict(patch):
+            return self.ascout.ascout_predict(chance, branch, (), task, cap, cfg, stream, policy_state=patch)
+
+        result = predict(state)
+        request = cap.model_complete.call_args.args[0]
+        self.assertIn('Allowed tools', request['prompt'])
+        self.assertIn('cancel_reservation', request['prompt'])
+        self.assertIn('RES007', request['prompt'])
+        self.assertEqual((request['thinking'], request['max_tokens']), ('low', 2048))
+        self.assertEqual(set(result.patch), {'spec_actions_seen'})
+        self.assertTrue(result.result.proposals[0].provenance.extra['eec_eligible'])
+        self.assertEqual(predict(result.patch).reason, 'stream_duplicate')
+        self._assert_stream_diagnostics(cap, predict, state, 'cancel_reservation')
+
+    def test_tomasullm_stream_diagnostics_and_delta(self):
+        runtime = ap.RuntimeView._from_raw({'capabilities': {'effect_protection': {'fs_cow': True}}})
+        writes = ap.ActionWrites._from_raw({})
+        stream = ap.InFlightContent._from_raw({'thinking': 'Read pkg/mod.py'})
+        inference = ap.InFlightInference._from_raw({'action_id': 'a', 'approx_tokens': 150})
+        state = {'delivered_results': []}
+        cap = Mock()
+        cap.model_complete.return_value = {'text': '{"tool":"read","args":{"path":"pkg/mod.py"},"confidence":0.85}'}
+
+        def predict(patch):
+            return self.tomasu.runahead_predict_model_action(
+                (), writes, runtime, (), patch, {'max_live_candidates': 6},
+                capabilities=cap, in_flight_content=stream, in_flight_inference=inference,
+            )
+
+        result = predict(state)
+        request = cap.model_complete.call_args.args[0]
+        self.assertIn('pytest tests/test_mod.py -k foo', request['prompt'])
+        self.assertEqual((request['thinking'], request['max_tokens']), ('low', 2048))
+        self.assertEqual(set(result.patch), {'tomasullm_stream_seen'})
+        self.assertEqual(predict(result.patch).reason, 'stream_duplicate')
+        self._assert_stream_diagnostics(cap, predict, state, 'read', {'path': 'pkg/mod.py'})
+
+    def _assert_stream_diagnostics(self, cap, predict, state, eligible_tool, args=None):
+        for text, reason in (
+            ('', 'stream_empty_text'), ('[{', 'stream_parse_error'), ('[]', 'stream_empty_array'),
+            ('{"name":"unsupported","arguments":{},"p":0.9}', 'stream_ineligible_tool'),
+            (json.dumps({'name': eligible_tool, 'arguments': args or {}, 'p': 0.1}), 'stream_low_confidence'),
+        ):
+            with self.subTest(reason=reason):
+                cap.model_complete.return_value = {'text': text}
+                self.assertEqual(predict(state).reason, reason)
+        cap.model_complete.side_effect = RuntimeError('mock failure')
+        self.assertEqual(predict(state).reason, 'stream_call_error')
+
     def test_composed_signature_and_takeover(self):
         import inspect
         names = tuple(inspect.signature(self.composed.predict_composed_model_runahead).parameters)
