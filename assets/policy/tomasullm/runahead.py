@@ -399,6 +399,7 @@ def runahead_predict_model_action(
     if slots <= 0:
         return ap.Abstain('protected_slot_unavailable')
 
+    static_only = bool(policy_config.get('static_post_edit_only', False))
     static_plan = _static_post_edit_command(history, action_writes, policy_state, workspace)
     if static_plan is not None:
         epoch_id, target, cmd = static_plan
@@ -410,7 +411,7 @@ def runahead_predict_model_action(
                 provenance=ap.Provenance(source='static_repo_profile', label=POST_EDIT_TEST, extra={'rank': 1}),
             ),
         ]
-        if slots >= 2:
+        if not static_only and slots >= 2:
             proposals.append(ap.Proposal(
                 provenance=ap.Provenance(source='draft_model', label=MODEL_ACTION_DRAFT, extra={'rank': 2}),
             ))
@@ -422,6 +423,8 @@ def runahead_predict_model_action(
             {'post_edit_epoch_id': epoch_id, 'post_edit_epoch_targets': [*prior, target]},
         )
 
+    if static_only:
+        return ap.Abstain('no_post_edit_test')
     return _base.predict_model_action(runtime, active_branches, policy_config)
 
 

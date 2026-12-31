@@ -893,6 +893,7 @@ class TestComposedNestedModelRunahead(unittest.TestCase):
         self.assertEqual(rule['admit']['function'], 'admit_nested_model_runahead')
         self.assertEqual(rule['launch'], 'eager')
         self.assertEqual(rule['predict']['function'], 'runahead_predict_model_action')
+        self.assertTrue(rule['predict']['policy_config']['static_post_edit_only'])
         self.assertEqual(rule['extent']['max_steps'], 2)
         self.assertEqual(rule['effect']['fs_write'], 'allow')
         self.assertTrue(rule['match']['session_tool_reuse'])
@@ -928,17 +929,43 @@ class TestComposedNestedModelRunahead(unittest.TestCase):
                 'by_action': [{'action_id': 'edit-1', 'mounts': {'workspace': {'paths': ['pkg/math_ops.py'], 'publish': True}}}],
             })
             runtime = ap.RuntimeView._from_raw({'capabilities': {'effect_protection': {'fs_cow': True}}})
+            nested_cfg = {'max_live_candidates': 6, 'static_post_edit_only': True}
             pred = self.runahead.runahead_predict_model_action(
-                history, action_writes, runtime, (), ap.PolicyState({}), {'max_live_candidates': 6}, workspace=tmp,
+                history, action_writes, runtime, (), ap.PolicyState({}), nested_cfg, workspace=tmp,
             )
             self.assertIsInstance(pred, ap.WithState)
             proposals = pred.result.proposals
-            self.assertEqual(len(proposals), 2)
+            # Static post-edit only: emits zero-LLM-cost post_edit_test and NO LLM model_action_draft.
+            self.assertEqual(len(proposals), 1)
             self.assertEqual(proposals[0].provenance.label, self.runahead.POST_EDIT_TEST)
             self.assertEqual(proposals[0].provenance.extra, {'rank': 1})
             self.assertIn('pkg/test_math_ops.py', proposals[0].payload['tool_calls'][0]['arguments']['command'])
-            self.assertEqual(proposals[1].provenance.label, self.runahead.MODEL_ACTION_DRAFT)
-            self.assertEqual(proposals[1].provenance.extra, {'rank': 2})
+
+            # Non-edit read turn in depth-1 candidate MUST Abstain (zero wasted LLM drafts).
+            read_history = (
+                ap.ToolRecord._from_raw({
+                    'action_id': 'read-1',
+                    'kind': 'tool_execution',
+                    'tool_name': 'read',
+                    'arguments': {'path': 'pkg/math_ops.py'},
+                    'exit_code': 0,
+                    'output_text': 'def add(a, b): return a + b',
+                }),
+            )
+            no_writes = ap.ActionWrites._from_raw({'truncated': False, 'mounts': {}, 'by_action': []})
+            abstain = self.runahead.runahead_predict_model_action(
+                read_history, no_writes, runtime, (), ap.PolicyState({}), nested_cfg, workspace=tmp,
+            )
+            self.assertIsInstance(abstain, ap.Abstain)
+            self.assertEqual(abstain.reason, 'no_post_edit_test')
+
+            # Outer TomasuLLM (static_post_edit_only omitted) still emits both post_edit_test and LLM draft.
+            outer_pred = self.runahead.runahead_predict_model_action(
+                history, action_writes, runtime, (), ap.PolicyState({}), {'max_live_candidates': 6}, workspace=tmp,
+            )
+            self.assertIsInstance(outer_pred, ap.WithState)
+            self.assertEqual(len(outer_pred.result.proposals), 2)
+            self.assertEqual(outer_pred.result.proposals[1].provenance.label, self.runahead.MODEL_ACTION_DRAFT)
 
     def test_nested_model_runahead_is_preemptable_tier_below_specagent_cow(self):
         cow_branch = ap.CandidateSummary._from_raw({

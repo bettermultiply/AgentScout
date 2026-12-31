@@ -131,6 +131,7 @@ rules:
       policy_config:
         max_live_candidates: 6
         proposal_label: tomasullm_model_runahead
+        static_post_edit_only: true
     extent:
       function: runahead_extent
       max_steps: 2
