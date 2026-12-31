@@ -144,8 +144,8 @@ impl PolicyEngine {
                 if input.len() > grant.max_prompt_bytes.unwrap_or(128 * 1024) {
                     return Err(invalid("Policy prompt exceeds configured limit"));
                 }
-                if !embedding && (tokens == 0 || tokens > 4096) {
-                    return Err(invalid("Policy max_tokens must be between 1 and 4096"));
+                if !embedding && (tokens == 0 || tokens > 16384) {
+                    return Err(invalid("Policy max_tokens must be between 1 and 16384"));
                 }
                 if !embedding
                     && let Some(thinking) = request.get("thinking")
@@ -459,7 +459,7 @@ policy_model_grant:
     }
 
     #[test]
-    fn model_complete_passes_thinking_and_allows_up_to_4096_tokens() {
+    fn model_complete_passes_thinking_and_allows_up_to_16384_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.yaml");
         std::fs::write(dir.path().join("decisions.py"), r#"
@@ -488,7 +488,7 @@ policy_model_grant:
         engine.evaluate(&policy, Decision::OnTaskEnd, None, &json!({
             "task": {}, "authority_actions": [], "meta": {},
             "speculations": [{"provider": "mock", "model": "strong", "prompt": "review",
-                "max_tokens": 2048, "thinking": "low"}],
+                "max_tokens": 16384, "thinking": "high"}],
         }), Some(ModelCapability {
             models: &grant.models, embed_models: &grant.embed_models, embed: None, requests: grant.max_requests,
             max_prompt_bytes: grant.max_prompt_bytes, timeout: None, cancelled: None,
@@ -498,12 +498,12 @@ policy_model_grant:
                 Ok(json!({"text": "ok"}))
             },
         })).unwrap();
-        assert_eq!(seen_thinking.as_deref(), Some("low"));
-        assert_eq!(seen_tokens, Some(2048));
+        assert_eq!(seen_thinking.as_deref(), Some("high"));
+        assert_eq!(seen_tokens, Some(16384));
 
         for (bad_req, expected_err) in [
-            (json!({"provider": "mock", "model": "strong", "prompt": "review", "max_tokens": 4097}),
-             "Policy max_tokens must be between 1 and 4096"),
+            (json!({"provider": "mock", "model": "strong", "prompt": "review", "max_tokens": 16385}),
+             "Policy max_tokens must be between 1 and 16384"),
             (json!({"provider": "mock", "model": "strong", "prompt": "review", "max_tokens": 2048, "thinking": "   "}),
              "Policy thinking must be a non-empty string"),
         ] {

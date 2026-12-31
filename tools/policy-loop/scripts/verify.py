@@ -181,10 +181,15 @@ def probe(run, p):
     return {'counts':counts, 'hits':hits}
 
 
+POLICY_PATTERN = r'[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)?'
+
+
 def stage(rev, dest, model, policy='coding'):
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', policy):
+    if not re.fullmatch(POLICY_PATTERN, policy):
         raise ValueError(f'invalid policy name: {policy!r}')
-    prefix = f'assets/policy/{policy}'
+    group, _, variant = policy.partition('/')
+    prefix = f'assets/policy/{group}'
+    yaml_name = f'{variant}.yaml' if variant else 'policy.yaml'
     lib = 'policy_lib/ascout_policy'
 
     def git(*args):
@@ -198,7 +203,7 @@ def stage(rev, dest, model, policy='coding'):
             raise ValueError(f'policy source outside worktree: {path}')
         return file.read_text()
 
-    cfg = yaml.safe_load(source(f'{prefix}/policy.yaml'))
+    cfg = yaml.safe_load(source(f'{prefix}/{yaml_name}'))
     old_models = set(cfg['requires']['models'])
     if not model:
         raise ValueError('no unambiguous recorded speculation model')
@@ -212,11 +217,32 @@ def stage(rev, dest, model, policy='coding'):
 
     cfg = adapt(cfg)
     files = {}
+    staged_files = []
+    imported_groups = set()
     for name in cfg['files']:
+        if name.startswith('@'):
+            ref_group, sep, ref_rel = name[1:].partition('/')
+            rel = Path(ref_rel)
+            if (not sep or not re.fullmatch(r'[A-Za-z0-9_-]+', ref_group)
+                    or not rel.parts or rel.is_absolute() or '..' in rel.parts
+                    or ref_group == 'replay_policy'):
+                raise ValueError(f'invalid policy file: {name}')
+            key = f'{ref_group}/{ref_rel}'
+            files[key] = source(f'assets/policy/{key}')
+            staged_files.append(key)
+            imported_groups.add(ref_group)
+            continue
         rel = Path(name)
         if not rel.parts or rel.is_absolute() or '..' in rel.parts or rel.parts[0] == 'replay_policy':
             raise ValueError(f'invalid policy file: {name}')
         files[name] = source(f'{prefix}/{name}')
+        staged_files.append(name)
+    for ref_group in sorted(imported_groups):
+        init_key = f'{ref_group}/__init__.py'
+        if init_key not in files:
+            files[init_key] = ''
+            staged_files.append(init_key)
+    cfg['files'] = staged_files
     libraries = ([str(p.relative_to(ROOT)) for p in (ROOT/lib).rglob('*.py')] if rev == 'WORKTREE'
                  else git('ls-tree', '-r', '--name-only', rev, '--', lib).splitlines())
     for path in sorted(libraries):
@@ -466,7 +492,7 @@ def verify(args, state, standards, *, revisions=None, stage_policy=stage, cache_
         if corpus is None or corpus.get('version') != 2:
             raise ValueError('run ingest before verify to refresh the corpus index')
         policy = getattr(args, 'policy', None) or 'coding'
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', policy):
+        if not re.fullmatch(POLICY_PATTERN, policy):
             raise ValueError(f'invalid policy name: {policy!r}')
         filters = {k: getattr(args,k) for k in ('instance','model','spec_model','tag','run_id') if getattr(args,k)}
         report.update(filters=filters, quick=args.quick, include_diagnostic=args.include_diagnostic,

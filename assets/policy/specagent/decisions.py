@@ -161,6 +161,8 @@ _READ_SUFFIXES = (
 )
 _MAX_OBSERVATION_CHARS = 1600
 _MAX_HISTORY_TEXT_CHARS = 600
+_CODING_MAX_OBSERVATION_CHARS = 6000
+_CODING_MAX_HISTORY_TEXT_CHARS = 2000
 _MAX_TASK_PROMPT_CHARS = 4000
 _MAX_REASON_CHARS = 800
 _MAX_REPLACEMENT_ACTION_CHARS = 4000
@@ -515,24 +517,23 @@ def _valid_replacement(value: Any, config: Mapping[str, Any]) -> bool:
 def _coerce_verdict_dict(text: str) -> tuple[dict[str, Any], bool]:
     stripped = text.strip()
     if '```' in stripped:
-        fenced = re.search(r'```(?:json)?\s*(\{.*\})\s*```', stripped, re.DOTALL)
+        fenced = re.search(r'```(?:json)?\s*(.*?)```', stripped, re.DOTALL)
         if fenced:
             stripped = fenced.group(1).strip()
     start = stripped.find('{')
     if start < 0:
         raise ValueError('verdict is not a JSON object')
-    end = stripped.rfind('}') + 1
-    candidate_json = stripped[start:end] if end > start else stripped[start:]
+    decoder = json.JSONDecoder()
     dropped_replacement = False
     try:
-        value = json.loads(candidate_json)
+        value, _ = decoder.raw_decode(stripped, start)
     except json.JSONDecodeError:
         # Upstream SpecAgent salvage: if truncation damaged only the trailing replacement_action,
         # keep the core verdict and fall back to Strong repair instead of discarding the verdict.
         matches = list(re.finditer(r',\s*"replacement_action"\s*:', stripped[start:]))
         if not matches:
             raise
-        value = json.loads(stripped[start:start + matches[-1].start()] + '}')
+        value, _ = decoder.raw_decode(stripped[start:start + matches[-1].start()] + '}', 0)
         dropped_replacement = True
     if not isinstance(value, dict):
         raise ValueError('verdict is not a JSON object')
@@ -568,7 +569,18 @@ def _verdict(raw: Any, n: int) -> dict[str, Any]:
     return {'accepted_steps': j, 'reason': reason, 'replacement_action': dict(replacement) if isinstance(replacement, Mapping) else None}
 
 
-def _verifier_instructions(adapter: str) -> str:
+_FINAL_AUDIT_BLOCK = (
+    'FINAL PRE-SUBMISSION AUDIT: This draft proposes the final answer to complete the task. '
+    'Inspect the actual code edits and observations (including earlier confirmed_history edits) against every '
+    'task requirement and edge case, and verify that relevant existing regression tests (not just narrow '
+    'self-written checks) were executed and passed. If any requirement, edge case, or regression check is '
+    'missing or subtly wrong, REJECT the final answer (accepted_steps < K, replacement_action: null) with a '
+    'concise diagnosis in reason.\n'
+)
+
+
+def _verifier_instructions(adapter: str, *, is_final_review: bool = False) -> str:
+    final_audit = _FINAL_AUDIT_BLOCK if (adapter == 'coding' and is_final_review) else ''
     return (
         'You are the Strong prefix verifier for a Weak-led speculative agent.\n'
         'Review proposed_trajectory (1-indexed steps 1..K) against the task, anchors, and confirmed_history, '
@@ -585,6 +597,7 @@ def _verifier_instructions(adapter: str) -> str:
         '5. Fused replacement (j < K): if a single valid next tool call from retained evidence repairs or continues '
         'from steps 1..j, return it as replacement_action {"tool": "...", "arguments": {...}}. '
         'Use null when the next step is a text reply or arguments cannot be grounded in retained observations.\n'
+        f'{final_audit}'
         '6. Output ONLY one raw JSON object with exact keys in this order (no markdown fences, no prose, no extra keys):\n'
         '{"reason": <string or null>, "accepted_steps": <int 0..K>, "replacement_action": <{"tool": "...", "arguments": {...}} or null>}\n'
         'If K > 0 and accepted_steps == K, set both "reason" and "replacement_action" to null.\n\n'
@@ -648,24 +661,64 @@ def _prompt(
     held_final: str | None = None,
     user_task: ap.UserTask | None = None,
     workspace: str = '',
+    header: str | None = None,
+    enrich_payload: Any = None,
 ) -> str:
-    header = _verifier_instructions(str(config.get('adapter', 'coding')))
+    adapter = str(config.get('adapter', 'coding')).lower()
+    if header is None:
+        header = _verifier_instructions(adapter, is_final_review=held_final is not None)
     budget = int(config.get('max_prompt_bytes', _DEFAULT_PROMPT_BYTE_BUDGET))
-    obs_cap = int(config.get('max_observation_chars', _MAX_OBSERVATION_CHARS))
+    default_obs = _MAX_OBSERVATION_CHARS if adapter == 'tau2' else _CODING_MAX_OBSERVATION_CHARS
+    default_hist = _MAX_HISTORY_TEXT_CHARS if adapter == 'tau2' else _CODING_MAX_HISTORY_TEXT_CHARS
+    obs_cap = int(config.get('max_observation_chars', default_obs))
+    hist_cap = int(config.get('max_history_text_chars', default_hist))
+    rendered = ''
     for obs_chars, hist_chars, hist_limit in (
-        (obs_cap, _MAX_HISTORY_TEXT_CHARS, 16),
-        (min(obs_cap, 800), 300, 8),
-        (min(obs_cap, 400), 160, 4),
+        (obs_cap, hist_cap, 16),
+        (min(obs_cap, 2400), min(hist_cap, 800), 10),
+        (min(obs_cap, 800), min(hist_cap, 300), 8),
+        (min(obs_cap, 400), min(hist_cap, 160), 4),
         (200, 0, 0),
     ):
         payload = _build_payload(
             tool_results, held_tool, held_final, config, history, user_task, workspace,
             obs_chars=obs_chars, hist_chars=hist_chars, hist_limit=hist_limit,
         )
+        if enrich_payload is not None:
+            enrich_payload(payload)
         rendered = header + json.dumps(payload, ensure_ascii=False)
         if len(rendered.encode('utf-8')) <= budget:
             return rendered
     return rendered
+
+
+def _invoke_verifier(
+    capabilities: ap.Capabilities,
+    prompt: str,
+    config: Mapping[str, Any],
+    n: int,
+    *,
+    max_tokens: int | None = None,
+    thinking: Any = None,
+) -> dict[str, Any]:
+    verifier_model = str(config.get('verifier_model', 'zai-coding-cn/glm-5.4'))
+    provider, separator, model = verifier_model.partition('/')
+    if not separator:
+        model, provider = provider, 'deepseek'
+    request: dict[str, Any] = {
+        'provider': provider,
+        'model': model,
+        'prompt': prompt,
+        'max_tokens': int(config.get('verifier_max_tokens', 2048)) if max_tokens is None else int(max_tokens),
+    }
+    thinking_val = config.get('verifier_thinking', 'low') if thinking is None else thinking
+    if isinstance(thinking_val, str) and thinking_val.strip():
+        request['thinking'] = thinking_val.strip()
+    raw = capabilities.model_complete(request)
+    try:
+        return _verdict(raw, n)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return {'accepted_steps': 0, 'reason': f'Invalid verifier verdict: {exc}', 'replacement_action': None}
 
 
 def match(
@@ -725,33 +778,16 @@ def match(
             'strong_review': True,
             'policy_config': dict(config),
         })
-    verifier_model = str(config.get('verifier_model', 'zai-coding-cn/glm-5.4'))
-    provider, separator, model = verifier_model.partition('/')
-    if not separator:
-        model = provider
-        provider = 'deepseek'
-    request: dict[str, Any] = {
-        'provider': provider,
-        'model': model,
-        'prompt': _prompt(
-            tool_results,
-            config,
-            history,
-            held_tool=held_tool,
-            held_final=held_final,
-            user_task=user_task,
-            workspace=workspace,
-        ),
-        'max_tokens': int(config.get('verifier_max_tokens', 2048)),
-    }
-    thinking = config.get('verifier_thinking', 'low')
-    if isinstance(thinking, str) and thinking.strip():
-        request['thinking'] = thinking.strip()
-    raw = capabilities.model_complete(request)
-    try:
-        verdict = _verdict(raw, n)
-    except (ValueError, TypeError, json.JSONDecodeError) as exc:
-        verdict = {'accepted_steps': 0, 'reason': f'Invalid verifier verdict: {exc}', 'replacement_action': None}
+    prompt = _prompt(
+        tool_results,
+        config,
+        history,
+        held_tool=held_tool,
+        held_final=held_final,
+        user_task=user_task,
+        workspace=workspace,
+    )
+    verdict = _invoke_verifier(capabilities, prompt, config, n)
     verdict['strong_review'] = True
     verdict['candidate_length'] = n
     verdict['executed_steps'] = executed_count
@@ -789,6 +825,36 @@ def _prefix(cand: ap.DisposeCandidate, j: int) -> list[ap.DeliveredResult]:
     return out
 
 
+def _dispose_non_promoted(
+    cand: ap.DisposeCandidate,
+    details: Mapping[str, Any],
+    results: list[ap.DeliveredResult],
+    replacement_ok: bool,
+    *,
+    default_reason: str = 'Strong rejected the next action.',
+) -> ap.Disposition:
+    reason = str(details.get('reason') or default_reason)
+    replacement = details.get('replacement_action')
+    can_fuse = cand.candidate.model_output_eligible and cand.deferred_model_output_safe
+    if replacement_ok and can_fuse:
+        return ap.Salvage(
+            results=results,
+            model_output=ap.ModelOutput(
+                kind='tool_calls',
+                tool_calls=[{'name': _tool_name(replacement), 'arguments': dict(_args(replacement))}],
+            ),
+        )
+    if results:
+        last = results[-1]
+        results[-1] = ap.DeliveredResult(
+            id=last.id,
+            notification=f'{last.notification} {reason}'.strip(),
+            files=last.files,
+        )
+        return ap.Salvage(results=results, model_output=None)
+    return ap.Discard(notification=reason)
+
+
 def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     output: dict[str, ap.Disposition] = {}
     for cand in candidates:
@@ -805,30 +871,12 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
         ):
             output[cand.branch_id] = ap.Promote()
             continue
-        reason = str(details.get('reason') or 'Strong rejected the next action.')
         replacement = details.get('replacement_action')
         config = details.get('policy_config', {})
-        executed_accept = min(max(j, 0), len(records))
-        results = _prefix(cand, executed_accept)
-        can_fuse = cand.candidate.model_output_eligible and cand.deferred_model_output_safe
-        if _valid_replacement(replacement, config) and can_fuse:
-            output[cand.branch_id] = ap.Salvage(
-                results=results,
-                model_output=ap.ModelOutput(
-                    kind='tool_calls',
-                    tool_calls=[{'name': _tool_name(replacement), 'arguments': dict(_args(replacement))}],
-                ),
-            )
-        elif results:
-            last = results[-1]
-            results[-1] = ap.DeliveredResult(
-                id=last.id,
-                notification=f'{last.notification} {reason}'.strip(),
-                files=last.files,
-            )
-            output[cand.branch_id] = ap.Salvage(results=results, model_output=None)
-        else:
-            output[cand.branch_id] = ap.Discard(notification=reason)
+        results = _prefix(cand, min(max(j, 0), len(records)))
+        output[cand.branch_id] = _dispose_non_promoted(
+            cand, details, results, _valid_replacement(replacement, config),
+        )
     return ap.Dispose(output)
 
 

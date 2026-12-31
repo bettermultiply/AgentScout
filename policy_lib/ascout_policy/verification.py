@@ -13,7 +13,15 @@ from typing import Any
 from . import info_match as shell
 from .guards import bash_commands, is_scratch_write, is_workspace_write, record_wrote_workspace
 from .schema import ActionStatus, ActionWriteRecord, Admit, ForkTrigger, ToolRecord
-from .shell_parse import SHELL_TOKEN_RE, entry_output, shell_token, strip_ansi
+from .shell_parse import (
+    SHELL_TOKEN_RE,
+    entry_output,
+    iter_shell_tokens,
+    parse_trailing_slice,
+    shell_token,
+    split_trailing_slice_pipe,
+    strip_ansi,
+)
 from ._verification_shell import _readonly_observation, _shell as _replay_shell
 from .shell_split import match_or_fork_trigger, split_pipeline_stages, top_level_statements
 from .verification_matcher import _unwrap_replay_stage
@@ -2149,3 +2157,106 @@ def _observed_verification_outcome(command, outcome):
     ):
         return None
     return verdict
+
+
+def _single_verification_statement(command: str, workspace: str = '') -> str | None:
+    if not isinstance(command, str) or not command.strip() or not is_non_mutating_verification(command):
+        return None
+    stmts = top_level_statements(command)
+    if not stmts:
+        return None
+    ws = posixpath.normpath(workspace) if workspace else ''
+    idx = 0
+    while idx + 1 < len(stmts):
+        sep, stmt = stmts[idx]
+        next_sep, _ = stmts[idx + 1]
+        if sep not in (None, '&&') or next_sep != '&&':
+            return None
+        try:
+            words = shlex.split(stmt, comments=True)
+        except ValueError:
+            return None
+        if len(words) != 2 or words[0] != 'cd' or words[1].startswith('-'):
+            return None
+        if ws and words[1].startswith('/'):
+            target_dir = posixpath.normpath(words[1])
+            if target_dir != ws and not target_dir.startswith(ws.rstrip('/') + '/'):
+                return None
+        idx += 1
+    if stmts[idx][0] not in (None, '&&'):
+        return None
+    stmt = stmts[idx][1]
+    if any(tok['operator'] in ('>', '>>', '&>', '&>>') for tok in iter_shell_tokens(stmt)):
+        return None
+    return stmt
+
+
+def _is_broader_suite_blocking_narrow_test(in_cmd: str, auth_cmd: str) -> bool:
+    in_norm = normalize_verification_command(in_cmd)
+    auth_norm = normalize_verification_command(auth_cmd)
+    if in_norm is None or auth_norm is None:
+        return False
+    in_name, in_args, in_targets_raw = in_norm
+    auth_name, auth_args, auth_targets_raw = auth_norm
+    if in_name != auth_name:
+        return False
+    in_targets = in_targets_raw[0] if isinstance(in_targets_raw, tuple) else in_targets_raw
+    auth_targets = auth_targets_raw[0] if isinstance(auth_targets_raw, tuple) else auth_targets_raw
+
+    def has_filter(args: Sequence[str]) -> bool:
+        return any(a in ('-k', '-m') or a.startswith(('-k', '-m')) for a in args)
+
+    in_filtered = has_filter(in_args)
+    auth_filtered = has_filter(auth_args)
+
+    if in_targets is not None and auth_targets is not None:
+        def is_broad_dir(target: str) -> bool:
+            return '::' not in target and not target.endswith('.py')
+
+        if not in_targets and not in_filtered and (bool(auth_targets) or auth_filtered):
+            return True
+        if in_targets and all(is_broad_dir(t) for t in in_targets) and not in_filtered:
+            auth_is_narrow_file = any(not is_broad_dir(t) for t in auth_targets)
+            if (auth_is_narrow_file or auth_filtered) and (in_targets != auth_targets or auth_filtered):
+                return True
+        return False
+
+    def positional_targets(name: str, args: Sequence[str]) -> tuple[str, ...]:
+        start = 1 if name == 'python' and args and args[0].endswith('.py') else 0
+        if name in ('cargo', 'go', 'make', 'npm', 'pnpm', 'yarn', 'mvn', 'gradle', 'gradlew') and args:
+            start = 1
+        return tuple(a for a in args[start:] if a and not a.startswith('-'))
+
+    return not positional_targets(in_name, in_args) and not in_filtered and (
+        bool(positional_targets(auth_name, auth_args)) or auth_filtered
+    )
+
+
+def in_flight_verification_compatible(in_cmd: str, auth_cmd: str, workspace: str = '') -> bool:
+    """Return True iff an in-flight verification `in_cmd` can satisfy `auth_cmd` upon completion without stalling."""
+    in_stmt = _single_verification_statement(in_cmd, workspace)
+    auth_stmt = _single_verification_statement(auth_cmd, workspace)
+    if in_stmt is None or auth_stmt is None or _is_broader_suite_blocking_narrow_test(in_cmd, auth_cmd):
+        return False
+    in_stages = split_pipeline_stages(in_stmt)
+    auth_stages = split_pipeline_stages(auth_stmt)
+    if not in_stages or not auth_stages:
+        return False
+    if len(in_stages) == 1:
+        if len(auth_stages) == 1:
+            return True
+        return (
+            split_trailing_slice_pipe(auth_cmd, workspace) is not None
+            or verification_pipe_filter(in_cmd, auth_cmd, workspace, output_text='', truncated=False, succeeded=True) is not None
+        )
+    if len(auth_stages) == 1:
+        return False
+    if verification_output_covers(in_cmd, auth_cmd):
+        return True
+    in_slice = parse_trailing_slice(in_cmd, workspace)
+    auth_slice = parse_trailing_slice(auth_cmd, workspace)
+    if in_slice is not None and auth_slice is not None:
+        in_base, in_merge, in_kind, in_limit, _ = in_slice
+        auth_base, auth_merge, auth_kind, auth_limit, _ = auth_slice
+        return in_base == auth_base and in_merge == auth_merge and in_kind == auth_kind and in_limit >= auth_limit
+    return False
