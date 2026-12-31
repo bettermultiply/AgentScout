@@ -201,29 +201,35 @@ def prepare_task_workspace(
     server_url: str,
     *,
     tau2_root: Path | None = None,
+    extension_dir: Path | None = None,
 ) -> Path:
-    """Create an isolated workspace with `.pi/extensions/tau2-tools.ts` and domain policy."""
-    workspace.mkdir(parents=True, exist_ok=True)
-    ext_dir = workspace / ".pi" / "extensions"
-    ext_dir.mkdir(parents=True, exist_ok=True)
+    """Create an isolated workspace and stage `tau2-tools.ts` + domain policy.
 
-    ext_dest = ext_dir / "tau2-tools.ts"
-    shutil.copy2(PI_EXTENSION_SOURCE, ext_dest)
+    Stages the extension into a single directory (`extension_dir` if provided,
+    otherwise `workspace/.pi/extensions`) so Pi loads it once without duplicate
+    tool-registration conflicts.
+    """
+    workspace.mkdir(parents=True, exist_ok=True)
+    ext_dir = extension_dir if extension_dir is not None else (workspace / ".pi" / "extensions")
+    ext_dir.mkdir(parents=True, exist_ok=True)
 
     domain_policy = load_domain_policy_md(domain, tau2_root)
     system_prompt = _AGENT_SYSTEM_TEMPLATE.format(domain_policy=domain_policy)
+    tools = tool_definitions(domain)
+
+    shutil.copy2(PI_EXTENSION_SOURCE, ext_dir / "tau2-tools.ts")
     prompt_file = ext_dir / "tau2-system-prompt.md"
     prompt_file.write_text(system_prompt, encoding="utf-8")
-
     manifest = {
         "serverUrl": server_url,
         "domain": domain,
         "systemPromptFile": str(prompt_file.resolve()),
-        "tools": tool_definitions(domain),
+        "tools": tools,
     }
     (ext_dir / "tau2-tools-manifest.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8"
     )
+
     (workspace / "AGENTS.md").write_text(system_prompt + "\n", encoding="utf-8")
     return prompt_file
 
@@ -299,7 +305,12 @@ def resolve_pi_user_model(
 
     Never logs or returns secrets in exception messages.
     """
-    pi_dir = agent_dir if agent_dir is not None else (Path.home() / ".pi" / "agent")
+    if agent_dir is not None:
+        pi_dir = agent_dir
+    elif os.environ.get("PI_CODING_AGENT_DIR"):
+        pi_dir = Path(os.environ["PI_CODING_AGENT_DIR"])
+    else:
+        pi_dir = Path.home() / ".pi" / "agent"
     if "/" in model_spec:
         provider, model_id = model_spec.split("/", 1)
     else:
@@ -827,8 +838,17 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
     server_port = _free_port()
     server_url = f"http://127.0.0.1:{server_port}"
     control_port = _free_port()
+    home_dir = task_out / "home"
+    share_ascout = home_dir / ".local" / "share" / "ascout"
+    pi_state_ext_dir = share_ascout / "pi-agent" / "extensions"
     workspace = task_out / "workspace"
-    prompt_file = prepare_task_workspace(workspace, args.domain, server_url, tau2_root=tau2_root)
+    prompt_file = prepare_task_workspace(
+        workspace,
+        args.domain,
+        server_url,
+        tau2_root=tau2_root,
+        extension_dir=pi_state_ext_dir,
+    )
 
     runtime_toml_path = task_out / "runtime.toml"
     runtime_toml_path.write_text(
@@ -863,17 +883,16 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
     if init_actions_json:
         server_cmd.extend(["--init-actions-json", init_actions_json])
 
-    home_dir = task_out / "home"
     agent_dir = home_dir / ".pi" / "agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
+    source_pi_dir = Path(os.environ["PI_CODING_AGENT_DIR"]) if os.environ.get("PI_CODING_AGENT_DIR") else (Path.home() / ".pi" / "agent")
     for cred in ("auth.json", "models.json", "models-store.json"):
-        src = Path.home() / ".pi" / "agent" / cred
+        src = source_pi_dir / cred
         if src.is_file() and not os.path.lexists(agent_dir / cred):
             (agent_dir / cred).symlink_to(src)
 
     # Link repo instrumentation into isolated HOME so prebuilt binaries from another
     # build path always resolve `instrumentation/pi/main.ts` cleanly.
-    share_ascout = home_dir / ".local" / "share" / "ascout"
     share_ascout.mkdir(parents=True, exist_ok=True)
     inst_link = share_ascout / "instrumentation"
     if not os.path.lexists(inst_link):

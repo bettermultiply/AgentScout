@@ -218,11 +218,16 @@ class TestRunTau2LiveOrchestration(unittest.TestCase):
     def test_prepare_workspace_and_extract_ascout_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "ws"
-            prompt_file = prepare_task_workspace(ws, "airline", "http://127.0.0.1:9999")
+            global_ext = Path(tmp) / "pi-agent" / "extensions"
+            prompt_file = prepare_task_workspace(
+                ws, "airline", "http://127.0.0.1:9999", extension_dir=global_ext
+            )
             self.assertTrue(prompt_file.is_file())
-            self.assertTrue((ws / ".pi/extensions/tau2-tools.ts").is_file())
+            self.assertFalse((ws / ".pi/extensions/tau2-tools.ts").exists())
+            self.assertTrue((global_ext / "tau2-tools.ts").is_file())
+            self.assertTrue((global_ext / "tau2-tools-manifest.json").is_file())
             self.assertTrue((ws / "AGENTS.md").is_file())
-            manifest = json.loads((ws / ".pi/extensions/tau2-tools-manifest.json").read_text(encoding="utf-8"))
+            manifest = json.loads((global_ext / "tau2-tools-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["domain"], "airline")
             self.assertEqual(len(manifest["tools"]), 14)
 
