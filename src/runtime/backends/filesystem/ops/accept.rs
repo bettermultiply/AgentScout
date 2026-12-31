@@ -38,12 +38,14 @@ fn selected_file_delta(
         for parent in ancestors(path).into_iter().rev() {
             let unsupported = || BackendError::new(format!("unsupported parent directory for {path}: {parent}"));
             let source_dir = resolve_path_in_environment(source, &parent)?
-                .filter(|node| plain_dir(node) && node.mode & 0o7000 == 0)
+                .filter(plain_dir)
                 .ok_or_else(unsupported)?;
             let base = resolve_path_in_layers(base_layers, source, &parent)?;
             let target = resolve_path_in_environment(target, &parent)?;
             match (base.as_ref(), target.as_ref()) {
-                (None, None) => { delta.entry(parent).or_insert(source_dir); }
+                (None, None) if source_dir.mode & 0o7000 == 0 => {
+                    delta.entry(parent).or_insert(source_dir);
+                }
                 (None, Some(dir)) if plain_dir(dir) => {}
                 (Some(base), Some(target)) if plain_dir(base) && plain_dir(target) => {}
                 _ => return Err(unsupported()),
@@ -140,6 +142,38 @@ mod tests {
         assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o700);
     }
 
+    #[test]
+    fn selective_salvage_allows_sticky_existing_ancestor_and_rejects_special_new_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, target) = selection_fixture(root.path());
+        fs::create_dir_all(source.target.join("var/tmp")).unwrap();
+        fs::set_permissions(source.target.join("var/tmp"), fs::Permissions::from_mode(0o1777)).unwrap();
+        fs::create_dir_all(target.upper.join("var/tmp")).unwrap();
+        fs::set_permissions(target.upper.join("var/tmp"), fs::Permissions::from_mode(0o1777)).unwrap();
+        fs::create_dir_all(source.upper.join("var/tmp/scout")).unwrap();
+        fs::write(source.upper.join("var/tmp/scout/a.txt"), "a").unwrap();
+
+        let (delta, conflicts) = selected_file_delta(
+            &["var/tmp/scout/a.txt".into()], &[], &source, &target,
+        ).unwrap();
+        assert!(conflicts.is_empty());
+        assert!(!delta.contains_key("var"));
+        assert!(!delta.contains_key("var/tmp"));
+        assert!(delta.contains_key("var/tmp/scout"));
+        assert!(delta.contains_key("var/tmp/scout/a.txt"));
+        let mut journal = ReplayJournal::new(root.path().join("journal")).unwrap();
+        replay_delta(&ReplayRoot::Upper(&target.upper), &delta, &[], &[], &mut journal, &target.upper).unwrap();
+        assert_eq!(fs::read(target.upper.join("var/tmp/scout/a.txt")).unwrap(), b"a");
+        assert_eq!(fs::metadata(target.upper.join("var/tmp")).unwrap().mode() & 0o7777, 0o1777);
+
+        fs::create_dir_all(source.upper.join("new/scout")).unwrap();
+        fs::set_permissions(source.upper.join("new"), fs::Permissions::from_mode(0o1755)).unwrap();
+        fs::write(source.upper.join("new/scout/a.txt"), "a").unwrap();
+        let error = selected_file_delta(
+            &["new/scout/a.txt".into()], &[], &source, &target,
+        ).unwrap_err();
+        assert!(error.to_string().contains("unsupported parent directory"));
+    }
     #[test]
     fn selective_salvage_rejects_replaced_or_deleted_parent() {
         let root = tempfile::tempdir().unwrap();
