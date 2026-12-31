@@ -258,7 +258,7 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                     const {request_id, provider, model, prompt, max_tokens, thinking, timeout_ms} = wire.payload;
                     if (!Number.isSafeInteger(request_id) || request_id <= 0 || typeof provider !== 'string'
                         || typeof model !== 'string' || typeof prompt !== 'string' || Buffer.byteLength(prompt) > 2_097_152
-                        || !Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > 4096
+                        || !Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > 16384
                         || (thinking !== undefined && (typeof thinking !== 'string' || !thinking.trim()))
                         || !Number.isSafeInteger(timeout_ms) || timeout_ms < 1 || timeout_ms > 300000) {
                         throw Error('Invalid Policy model request');
