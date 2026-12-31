@@ -133,3 +133,71 @@ test('host can discard an authority unbound by the Pi promotion handler', {timeo
         server.close();
     }
 });
+
+test('finishActions clears reportedActions so late tool completion cannot emit duplicate action_finished', {timeout: 5000}, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ascout-finish-actions-'));
+    t.after(() => rm(dir, {recursive:true, force:true}));
+    const socketPath = join(dir, 'control');
+    const server = createServer({allowHalfOpen:true}).listen(socketPath);
+    await once(server, 'listening');
+    const connected = once(server, 'connection');
+    const host = createHost({socketPath, agentId:'pi', taskId:'test', serviceName:'test'});
+    let lateTakeResult;
+    const running = host.run({
+        models: async () => [], completeModel: async () => assert.fail('unexpected model call'),
+        capabilities: {}, sessionReference: () => undefined,
+        handle: async command => {
+            if (command.command === 'discard') {
+                await host.report({
+                    message: 'action_started', task_id: 'test', branch_id: 'cand',
+                    action_id: 'pred-cand-0', action_kind: 'tool_execution',
+                    name: 'get_order_details', arguments: {}, timestamp_ms: Date.now(),
+                });
+                await host.finishActions('cand', 'cancelled');
+                // Late tool completion must see takeReportedAction() === false.
+                lateTakeResult = host.takeReportedAction('cand', 'pred-cand-0');
+                if (lateTakeResult) {
+                    await host.report({
+                        message: 'action_finished', task_id: 'test', branch_id: 'cand',
+                        action_id: 'pred-cand-0', action_kind: 'tool_execution',
+                        status: 'succeeded', result: {}, timestamp_ms: Date.now(),
+                    });
+                }
+            }
+        },
+        cancelPending() {}, abortSessions: async () => {}, branches: () => [],
+        closeBranch: async () => {}, close() {},
+    });
+    const [socket] = await connected;
+    try {
+        const bytes = Buffer.from(JSON.stringify({
+            kind: 'command', payload: {command: 'discard', command_id: 'disc-1', branch_id: 'cand'},
+        }));
+        const header = Buffer.alloc(4);
+        header.writeUInt32BE(bytes.length);
+        socket.write(Buffer.concat([header, bytes]));
+
+        let buffer = Buffer.alloc(0);
+        const finished = [];
+        let applied = false;
+        for await (const chunk of socket.iterator({destroyOnReturn:false})) {
+            buffer = Buffer.concat([buffer, chunk]);
+            while (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32BE()) {
+                const end = 4 + buffer.readUInt32BE();
+                const {payload} = JSON.parse(buffer.subarray(4, end).toString());
+                buffer = buffer.subarray(end);
+                if (payload.message === 'action_finished' && payload.action_id === 'pred-cand-0') {
+                    finished.push(payload.status);
+                }
+                if (payload.command_id === 'disc-1' && payload.status === 'applied') applied = true;
+            }
+            if (applied) break;
+        }
+        assert.equal(lateTakeResult, false);
+        assert.deepEqual(finished, ['cancelled']);
+    } finally {
+        socket.end();
+        await running;
+        server.close();
+    }
+});

@@ -106,7 +106,9 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
         }
         if (event.message === 'action_finished') {
             const receivedAt = Date.now();
-            activeActions.delete(actionKey(branch, action));
+            const id = actionKey(branch, action);
+            activeActions.delete(id);
+            reportedActions.delete(id);
             timing = {branch_id: branch, action_id: action, phase: 'control_action_finished',
                 started_at_ms: receivedAt, ended_at_ms: Math.max(receivedAt, Date.now())};
         }

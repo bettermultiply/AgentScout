@@ -621,7 +621,7 @@ impl SpeculativeTree {
                 if progress.blocked_action.as_ref().is_some_and(|a| a.action_id == action_id) {
                     progress.blocked_action = None;
                 }
-                json!({"phase":"simulate"})
+                json!({"phase":"simulate", "speculation_skipped":true})
             }
             BeforeActionOutcome::Deny { reason } => {
                 let progress = &mut self.branch_mut(&branch_id)?.progress;
