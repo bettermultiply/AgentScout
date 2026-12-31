@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.guards import check_cow_workspace_effect, is_workspace_write
+from ascout_policy.guards import check_cow_workspace_effect, is_workspace_write, paths_overlap
 
 try:
     from . import decisions as _base
@@ -110,23 +110,32 @@ def _salvageable_readonly_prefix(
     write_records_by_id: Mapping[str, ap.ActionWriteRecord],
     writes_truncated: bool,
     action_freshness: ap.ActionFreshness,
+    action_reads: ap.ActionReads,
     workspace: str,
 ) -> list[ap.DeliveredResult]:
-    """Return verified pre-edit read-only steps in 1..executed_accept with files=()."""
+    """Return fresh read-only steps whose reads are disjoint from COW writes."""
     salvageable: list[ap.DeliveredResult] = []
+    cow_written_paths: set[str] = set()
     for item in tool_results[:executed_accept]:
         aid = str(getattr(item, 'action_id', '') or '')
-        if not aid:
+        record = write_records_by_id.get(aid)
+        mutated = _step_mutated_cow(item, record, writes_truncated, workspace)
+        if mutated:
+            cow_written_paths.update(_published_paths_for(record, workspace))
             continue
-        if _step_mutated_cow(item, write_records_by_id.get(aid), writes_truncated, workspace):
-            break
         if action_freshness.available and not action_freshness.is_fresh(aid):
-            break
-        salvageable.append(ap.DeliveredResult(
-            id=aid,
-            notification=f'SpecAgent+AScout accepted read-only step: {_base._tool_name(item)}',
-            files=(),
-        ))
+            continue
+        if cow_written_paths:
+            reads = next((r for r in action_reads.by_action if r.action_id == aid), None)
+            if writes_truncated or reads is None or reads.truncated:
+                continue
+            read_paths = tuple(reads.published_paths or ())
+            read_dirs = tuple(reads.dirs or ())
+            if not read_paths and not read_dirs:
+                continue
+            if paths_overlap(read_paths, tuple(cow_written_paths)) or any(paths_overlap((d.rstrip('/') + '/',), tuple(cow_written_paths)) for d in read_dirs):
+                continue
+        salvageable.append(ap.DeliveredResult(id=aid, notification=f'SpecAgent+AScout accepted read-only step: {_base._tool_name(item)}', files=()))
     return salvageable
 
 
@@ -135,6 +144,7 @@ def specagent_match(
     candidate_results: Sequence[ap.ToolRecord],
     action_writes: ap.ActionWrites,
     action_freshness: ap.ActionFreshness,
+    action_reads: ap.ActionReads,
     policy_config: Mapping[str, Any],
     capabilities: ap.Capabilities | None = None,
     history: ap.History = (),
@@ -225,7 +235,7 @@ def specagent_match(
     executed_accept = min(max(int(verdict['accepted_steps']), 0), executed_count)
     salvageable = _salvageable_readonly_prefix(
         tool_results, executed_accept, write_records_by_id,
-        writes_truncated, action_freshness, workspace,
+        writes_truncated, action_freshness, action_reads, workspace,
     )
     return ap.Match.incompatible(verdict, salvageable_results=salvageable)
 

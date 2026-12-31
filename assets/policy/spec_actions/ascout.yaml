@@ -35,7 +35,9 @@ rules:
         predictor_models: [deepseek/deepseek-flash]
         candidate_models: [deepseek/deepseek-flash]
         thinking: low
-        gate: {mode: fixed, delta: 0.0, cost: 0.0}
+        gate: {mode: threshold, delta: 0.0, cost: 0.0}
+        recheck_ms: 250
+        in_flight_grid: [150, 450, 900]
     extent:
       function: extent
       max_steps: 2
@@ -45,5 +47,6 @@ rules:
     match:
       function: ascout_match
       action_io_scope: since_chance
+      session_tool_reuse: true
     dispose:
       function: ascout_dispose

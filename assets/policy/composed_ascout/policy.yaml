@@ -62,7 +62,7 @@ rules:
       fs_write: allow
     match:
       function: specagent_match
-      history: {mode: transcript_tail, max_entries: 64}
+      session_tool_reuse: true
       action_io_scope: since_chance
       policy_config:
         max_steps: 8

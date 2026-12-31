@@ -74,8 +74,8 @@ def _drafts(chance, history, user_task, capabilities, config):
         )
     data = {
         'task': [p[:2000] for p in user_task.prompts[-2:]],
-        'recent': [{'kind': e.kind, 'tool': e.tool_name, 'args': str(dict(e.arguments))[:300],
-                   'text': (e.output_text or e.content)[:600]} for e in history],
+        'recent': [{'kind': e.kind, 'tool': e.tool_name, 'args': str(dict(e.arguments))[:800],
+                   'text': (e.output_text or e.content)[:3000]} for e in history],
         'current_tool': chance.tool_name,
         'current_arguments': dict(chance.arguments),
     }
