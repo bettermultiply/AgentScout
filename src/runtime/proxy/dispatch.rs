@@ -175,6 +175,24 @@ impl Shared {
                     Err(error) => self.backend_error(request, environment_id, error),
                 }
             }
+            Operation::ObserveEffect {
+                action_id,
+                tool,
+                arguments,
+                result,
+            } => {
+                let invocation = crate::runtime::eec::Invocation::Tool {
+                    action_id: action_id.clone(),
+                    tool: tool.clone(),
+                    arguments: arguments.clone(),
+                };
+                match self.runtime.eec().observe(invocation, result.clone()) {
+                    Ok(()) => self.success(request, state, can_accept(state)),
+                    Err(error) => {
+                        self.backend_error(request, environment_id, BackendError::new(error.to_string()))
+                    }
+                }
+            }
             Operation::LaunchAgent { agent } => {
                 self.execute_launch_agent(environment_id, request, state, &context, agent)
             }

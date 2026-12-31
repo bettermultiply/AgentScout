@@ -540,6 +540,24 @@ impl SpeculativeTree {
         let mut pending_commands = Vec::new();
         match (action_kind, status) {
             (ActionKind::ToolExecution, status) => {
+                if status == ActionStatus::Succeeded
+                    && self.authority_branch_id.as_deref() == Some(branch_id.as_str())
+                    && evidence.as_ref().and_then(|v| v.get("simulated")).and_then(Value::as_bool) != Some(true)
+                    && evidence.as_ref().and_then(|v| v.get("reused_tool_result")).and_then(Value::as_bool) != Some(true)
+                    && let Some(action) = self.branches.get(&branch_id).and_then(|b| b.active_actions.get(&action_id))
+                {
+                    self.pending_effect_observations.push(ObservedEffect {
+                        branch_id: branch_id.clone(),
+                        action_id: action_id.clone(),
+                        tool: action.name.clone(),
+                        arguments: action
+                            .arguments
+                            .clone()
+                            .or_else(|| result.get("arguments").cloned())
+                            .unwrap_or_else(|| serde_json::json!({})),
+                        result: result.clone(),
+                    });
+                }
                 self.handle_tool_outcome(
                     &branch_id,
                     &action_id,
@@ -2368,5 +2386,62 @@ pub(super) mod delivery_tests {
         assert_eq!(record["validation_id"], 18);
         assert_eq!(record["target_action_id"], json!(operation_id));
         assert_eq!(record["part"]["model_action_id"], "held-model-action");
+    }
+
+    #[test]
+    fn authority_direct_tool_schedules_observe_effect_only_when_eec_enabled() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.set_execution_id("task-1".into()).unwrap();
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+
+        let run_tool = |tree: &mut SpeculativeTree, id: &str, status: ActionStatus, evidence: Option<Value>| {
+            tree.handle_message(AgentMessage::ActionStarted {
+                task_id: "task-1".into(),
+                branch_id: "authority".into(),
+                action_id: id.into(),
+                action_kind: ActionKind::ToolExecution,
+                name: "cancel_reservation".into(),
+                parent_action_id: None,
+                arguments: json!({"reservation_id": "RES001"}),
+                checkpoint: None,
+                timestamp_ms: 1,
+            }).unwrap();
+            tree.handle_message(AgentMessage::ActionFinished {
+                task_id: "task-1".into(),
+                branch_id: "authority".into(),
+                action_id: id.into(),
+                action_kind: ActionKind::ToolExecution,
+                status,
+                result: json!({"is_error": status != ActionStatus::Succeeded}),
+                evidence,
+                timestamp_ms: 2,
+            }).unwrap();
+        };
+
+        // Direct succeeded authority tool emits ObserveEffect when EEC is enabled.
+        run_tool(&mut tree, "real-1", ActionStatus::Succeeded, None);
+        // Simulated, reused, and failed authority tools must NOT emit ObserveEffect.
+        run_tool(&mut tree, "sim-1", ActionStatus::Succeeded, Some(json!({"simulated": true})));
+        run_tool(&mut tree, "reused-1", ActionStatus::Succeeded, Some(json!({"reused_tool_result": true})));
+        run_tool(&mut tree, "fail-1", ActionStatus::Failed, None);
+
+        let mut caps = crate::protocol::contract::RuntimeCapabilities::default();
+        caps.effect_protection.eec = true;
+        let actions = tree.progress(&caps).unwrap();
+        assert_eq!(actions.operations.len(), 1);
+        assert!(matches!(
+            &actions.operations[0].1,
+            ControlOperation::ObserveEffect { branch_id, action_id, tool, arguments, .. }
+                if branch_id == "authority"
+                    && action_id == "real-1"
+                    && tool == "cancel_reservation"
+                    && arguments["reservation_id"] == json!("RES001")
+        ));
+
+        // When EEC is disabled, direct tools emit no ObserveEffect.
+        run_tool(&mut tree, "real-2", ActionStatus::Succeeded, None);
+        let actions = tree.progress(&crate::protocol::contract::RuntimeCapabilities::default()).unwrap();
+        assert!(actions.operations.is_empty());
     }
 }

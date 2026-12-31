@@ -87,6 +87,13 @@ pub enum ControlOperation {
     SuspendAcceptance(String),
     ResumeAcceptance(String),
     Promote(String, Box<AcceptanceRequest>),
+    ObserveEffect {
+        branch_id: String,
+        action_id: String,
+        tool: String,
+        arguments: Value,
+        result: Value,
+    },
     Cleanup(String),
     DiscardDeferredFork(String),
     Rebalance,
@@ -114,7 +121,7 @@ impl ControlOperation {
             Self::Establish(command) => Some(command.branch_id()),
             Self::Dispose(_, entries) => (entries.len() == 1).then(|| entries[0].as_str()),
             Self::SessionToolMatch(id, _) | Self::Match(id) | Self::SuspendAcceptance(id) | Self::ResumeAcceptance(id)
-            | Self::Promote(id, _) | Self::Cleanup(id) => {
+            | Self::Promote(id, _) | Self::ObserveEffect { branch_id: id, .. } | Self::Cleanup(id) => {
                 Some(id)
             }
         }
@@ -1119,6 +1126,16 @@ impl SpeculativeTree {
             }
             ControlOperation::Promote(candidate, record) => {
                 self.complete_promote(candidate, record, result, &mut actions)?;
+            }
+            ControlOperation::ObserveEffect { branch_id, action_id, .. } => {
+                if let Err(reason) = result {
+                    actions.records.push(json!({
+                        "message": "runtime_operation_failed",
+                        "branch_id": branch_id,
+                        "action_id": action_id,
+                        "reason": reason,
+                    }));
+                }
             }
             ControlOperation::Cleanup(branch) => {
                 self.complete_cleanup(
@@ -2677,7 +2694,9 @@ impl SpeculativeTree {
                 actions.commands.extend(self.cancel_acceptance(&candidate, "Execution interrupted before acceptance")?);
                 return Ok(());
             }
-            AcceptanceStage::Preparing { request, acknowledged: true } => {
+            AcceptanceStage::Preparing { request, acknowledged: true }
+                if !self.has_pending_effect_observation() =>
+            {
                 pending.stage = AcceptanceStage::Applying;
                 self.schedule(ControlOperation::Promote(candidate.clone(), request), actions);
             }
@@ -2803,11 +2822,33 @@ impl SpeculativeTree {
         !self.pending_work.is_empty()
     }
 
-    pub fn progress(&mut self, _capabilities: &RuntimeCapabilities) -> io::Result<ControlActions> {
+    pub(super) fn has_pending_effect_observation(&self) -> bool {
+        !self.pending_effect_observations.is_empty()
+            || self
+                .work_operations()
+                .any(|work| matches!(work, ControlOperation::ObserveEffect { .. }))
+    }
+
+    pub fn progress(&mut self, capabilities: &RuntimeCapabilities) -> io::Result<ControlActions> {
         let mut actions = ControlActions {
             commands: self.check_command_deadlines()?,
             ..Default::default()
         };
+        let observations: Vec<_> = self.pending_effect_observations.drain(..).collect();
+        if capabilities.effect_protection.eec {
+            for observed in observations {
+                self.schedule(
+                    ControlOperation::ObserveEffect {
+                        branch_id: observed.branch_id,
+                        action_id: observed.action_id,
+                        tool: observed.tool,
+                        arguments: observed.arguments,
+                        result: observed.result,
+                    },
+                    &mut actions,
+                );
+            }
+        }
         if self.is_stopping() {
             actions.commands.extend(self.shutdown_cleanup()?);
         } else {

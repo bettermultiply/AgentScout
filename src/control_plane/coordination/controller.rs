@@ -282,6 +282,21 @@ impl SpeculationCoordinator {
             ControlOperation::Promote(candidate, request) => {
                 Self::prepare_accept(tree, policy, candidate, &request.kind, capabilities.effect_protection.eec)
             }
+            ControlOperation::ObserveEffect {
+                branch_id,
+                action_id,
+                tool,
+                arguments,
+                result,
+            } => call(
+                branch_id,
+                Operation::ObserveEffect {
+                    action_id: action_id.clone(),
+                    tool: tool.clone(),
+                    arguments: arguments.clone(),
+                    result: result.clone(),
+                },
+            ),
             ControlOperation::Cleanup(branch) => Ok(
                 match tree
                     .branch(branch)
