@@ -72,6 +72,8 @@ rules:
         verifier_max_tokens: 2048
         verifier_commit_thinking: "low"
         verifier_commit_max_tokens: 4096
+        max_observation_chars: 6000
+        max_history_text_chars: 2000
         hold_final_answer: true
     dispose: specagent_dispose
 

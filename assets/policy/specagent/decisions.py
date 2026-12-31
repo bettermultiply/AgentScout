@@ -161,6 +161,8 @@ _READ_SUFFIXES = (
 )
 _MAX_OBSERVATION_CHARS = 1600
 _MAX_HISTORY_TEXT_CHARS = 600
+_CODING_MAX_OBSERVATION_CHARS = 6000
+_CODING_MAX_HISTORY_TEXT_CHARS = 2000
 _MAX_TASK_PROMPT_CHARS = 4000
 _MAX_REASON_CHARS = 800
 _MAX_REPLACEMENT_ACTION_CHARS = 4000
@@ -649,13 +651,18 @@ def _prompt(
     user_task: ap.UserTask | None = None,
     workspace: str = '',
 ) -> str:
-    header = _verifier_instructions(str(config.get('adapter', 'coding')))
+    adapter = str(config.get('adapter', 'coding')).lower()
+    header = _verifier_instructions(adapter)
     budget = int(config.get('max_prompt_bytes', _DEFAULT_PROMPT_BYTE_BUDGET))
-    obs_cap = int(config.get('max_observation_chars', _MAX_OBSERVATION_CHARS))
+    default_obs = _MAX_OBSERVATION_CHARS if adapter == 'tau2' else _CODING_MAX_OBSERVATION_CHARS
+    default_hist = _MAX_HISTORY_TEXT_CHARS if adapter == 'tau2' else _CODING_MAX_HISTORY_TEXT_CHARS
+    obs_cap = int(config.get('max_observation_chars', default_obs))
+    hist_cap = int(config.get('max_history_text_chars', default_hist))
     for obs_chars, hist_chars, hist_limit in (
-        (obs_cap, _MAX_HISTORY_TEXT_CHARS, 16),
-        (min(obs_cap, 800), 300, 8),
-        (min(obs_cap, 400), 160, 4),
+        (obs_cap, hist_cap, 16),
+        (min(obs_cap, 2400), min(hist_cap, 800), 10),
+        (min(obs_cap, 800), min(hist_cap, 300), 8),
+        (min(obs_cap, 400), min(hist_cap, 160), 4),
         (200, 0, 0),
     ):
         payload = _build_payload(

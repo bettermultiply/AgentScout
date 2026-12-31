@@ -326,6 +326,52 @@ class SpecAgentAscoutTests(unittest.TestCase):
             'rules': {'specagent_cow': 2}, 'acceptance_rate': 0.5,
         })
 
+    def test_coding_verifier_observation_and_history_caps_with_budget_scaling(self) -> None:
+        cfg_ascout = _load_yaml('specagent_ascout')['rules'][0]['match']['policy_config']
+        cfg_composed = _load_yaml('composed_ascout')['rules'][0]['match']['policy_config']
+        self.assertEqual(cfg_ascout['max_observation_chars'], 6000)
+        self.assertEqual(cfg_ascout['max_history_text_chars'], 2000)
+        self.assertEqual(cfg_composed['max_observation_chars'], 6000)
+        self.assertEqual(cfg_composed['max_history_text_chars'], 2000)
+
+        long_obs = 'O' * 5000
+        long_hist = 'H' * 1800
+        src = _tool_record('r1', 'read', {'path': 'src/a.py'}, output_text=long_obs)
+        hist = [_tool_record('h1', 'read', {'path': 'src/prev.py'}, output_text=long_hist)]
+        cand = ap.CandidateFacts._from_raw({'branch': {'status': 'finished'}})
+
+        # SpecAgent+AScout keeps full 5000-char obs & 1800-char history under 262 KB budget.
+        cap = Mock()
+        cap.model_complete.return_value = {'text': '{"reason": null, "accepted_steps": 1, "replacement_action": null}'}
+        self.mod.match(cand, [src], _writes(), _freshness({'r1': 'fresh'}), cfg_ascout, cap, history=hist)
+        payload = _extract_prompt_payload(cap.model_complete.call_args.args[0]['prompt'])
+        self.assertEqual(len(payload['proposed_trajectory'][0]['output_text']), 5000)
+        self.assertEqual(len(payload['confirmed_history'][0]['text']), 1800)
+
+        # Auto-scales smoothly when max_prompt_bytes is tight.
+        cap_tight = Mock()
+        cap_tight.model_complete.return_value = {'text': '{"reason": null, "accepted_steps": 1, "replacement_action": null}'}
+        tight_cfg = {**cfg_ascout, 'max_prompt_bytes': 4500}
+        self.mod.match(cand, [src], _writes(), _freshness({'r1': 'fresh'}), tight_cfg, cap_tight, history=hist)
+        tight_payload = _extract_prompt_payload(cap_tight.model_complete.call_args.args[0]['prompt'])
+        self.assertLessEqual(len(tight_payload['proposed_trajectory'][0]['output_text']), 800)
+
+        # SpecAgent-Vanilla: adapter=='coding' gets 6000/2000 while adapter=='tau2' stays at 1600/600!
+        vanilla = _load_module('specagent')
+        cap_coding = Mock()
+        cap_coding.model_complete.return_value = {'text': '{"reason": null, "accepted_steps": 1, "replacement_action": null}'}
+        vanilla.match(cand, [src], {'adapter': 'coding'}, cap_coding, history=hist)
+        p_coding = _extract_prompt_payload(cap_coding.model_complete.call_args.args[0]['prompt'])
+        self.assertEqual(len(p_coding['proposed_trajectory'][0]['output_text']), 5000)
+        self.assertEqual(len(p_coding['confirmed_history'][0]['text']), 1800)
+
+        cap_tau2 = Mock()
+        cap_tau2.model_complete.return_value = {'text': '{"reason": null, "accepted_steps": 1, "replacement_action": null}'}
+        vanilla.match(cand, [src], {'adapter': 'tau2'}, cap_tau2, history=hist)
+        p_tau2 = _extract_prompt_payload(cap_tau2.model_complete.call_args.args[0]['prompt'])
+        self.assertLessEqual(len(p_tau2['proposed_trajectory'][0]['output_text']), 1600)
+        self.assertLessEqual(len(p_tau2['confirmed_history'][0]['text']), 600)
+
 
 class TomasuLLMAscoutTests(unittest.TestCase):
     def setUp(self) -> None:
