@@ -890,9 +890,9 @@ class TestComposedNestedModelRunahead(unittest.TestCase):
         self.assertIn('tomasullm_model_runahead', rules)
         rule = rules['tomasullm_model_runahead']
         self.assertEqual(rule['admit']['include'], [{'kind': 'model_inference', 'max_depth': 2}])
-        self.assertEqual(rule['admit']['function'], 'admit_nested_model_runahead')
+        self.assertEqual(rule['admit']['function'], 'admit_composed_model_runahead')
         self.assertEqual(rule['launch'], 'eager')
-        self.assertEqual(rule['predict']['function'], 'runahead_predict_model_action')
+        self.assertEqual(rule['predict']['function'], 'predict_composed_model_runahead')
         self.assertTrue(rule['predict']['policy_config']['static_post_edit_only'])
         self.assertEqual(rule['extent']['max_steps'], 2)
         self.assertEqual(rule['effect']['fs_write'], 'allow')
@@ -1088,4 +1088,54 @@ class TestComposedNestedModelRunahead(unittest.TestCase):
         self.assertIsInstance(local_disp.by_branch['cand-d2'], ap.Salvage)
         self.assertEqual(len(local_disp.by_branch['cand-d2'].results), 1)
 
+
+class TestAScoutSubstrateUpgrades(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.spec_actions = _decisions('spec_actions')
+        directory = POLICIES / 'spec_actions'
+        spec = importlib.util.spec_from_file_location('spec_actions_ascout_tests', directory / 'ascout.py')
+        cls.ascout = importlib.util.module_from_spec(spec)
+        with patch.object(sys, 'path', [str(directory), *sys.path]):
+            spec.loader.exec_module(cls.ascout)
+        assets = str(POLICIES)
+        if assets not in sys.path:
+            sys.path.insert(0, assets)
+        cls.composed = _decisions('composed_ascout')
+        cls.tomasu = importlib.import_module('tomasullm.runahead')
+        cls.specagent = importlib.import_module('specagent.cow')
+
+    def test_spec_actions_context_and_admission_grid(self):
+        source = (POLICIES / 'spec_actions' / 'decisions.py').read_text()
+        self.assertIn('[:800]', source)
+        self.assertIn('[:3000]', source)
+        op = ap.AdmitOp._from_raw({'kind': 'model_inference', 'action_id': 'a'})
+        branch = ap.BranchView._from_raw({'assumption_depth': 0, 'is_candidate': False})
+        content = ap.InFlightContent._from_raw({'thinking': 'x'})
+        inf = ap.InFlightInference._from_raw({'action_id': 'a', 'approx_tokens': 2})
+        result = self.ascout.ascout_admit(op, branch, {'depth': 1, 'actor_ms': 3000, 'speculator_ms': 1000, 'in_flight_grid': [1, 2]}, inf, content, {'spec_actions_grid': {'a': 1}})
+        self.assertFalse(result)
+
+    def test_composed_signature_and_takeover(self):
+        import inspect
+        names = tuple(inspect.signature(self.composed.predict_composed_model_runahead).parameters)
+        self.assertIn('branch', names)
+        self.assertIn('in_flight_content', names)
+        self.assertNotIn('args', names)
+        self.assertNotIn('kwargs', names)
+        op = ap.AdmitOp._from_raw({'kind': 'model_inference', 'action_id': 'a'})
+        branch = ap.BranchView._from_raw({'is_candidate': False, 'assumption_depth': 0})
+        self.assertIsNotNone(self.composed.admit_specagent_composed(op, branch))
+        inf = ap.InFlightInference._from_raw({'action_id': 'a', 'approx_tokens': 1})
+        self.assertFalse(self.composed.admit_specagent_composed(op, branch, inf))
+
+    def test_tomasullm_t0_and_promote_parity(self):
+        op = ap.AdmitOp._from_raw({'kind': 'model_inference', 'action_id': 'a'})
+        branch = ap.BranchView._from_raw({'is_candidate': False, 'assumption_depth': 0})
+        self.assertIsInstance(self.tomasu.runahead_admit_model_draft(op, branch, policy_config={'recheck_ms': 400}), ap.WithState)
+        self.assertNotIn('ap.Promote()', (POLICIES / 'tomasullm' / 'runahead.py').read_text())
+
+    def test_specagent_salvage_exposes_action_reads(self):
+        import inspect
+        self.assertIn('action_reads', inspect.signature(self.specagent._salvageable_readonly_prefix).parameters)
 
