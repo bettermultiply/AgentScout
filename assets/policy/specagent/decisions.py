@@ -570,7 +570,15 @@ def _verdict(raw: Any, n: int) -> dict[str, Any]:
     return {'accepted_steps': j, 'reason': reason, 'replacement_action': dict(replacement) if isinstance(replacement, Mapping) else None}
 
 
-def _verifier_instructions(adapter: str) -> str:
+def _verifier_instructions(adapter: str, *, is_final_review: bool = False) -> str:
+    final_audit = (
+        'FINAL PRE-SUBMISSION AUDIT: This draft proposes the final answer to complete the task. '
+        'Inspect the actual code edits and observations (including earlier confirmed_history edits) against every '
+        'task requirement and edge case, and verify that relevant existing regression tests (not just narrow '
+        'self-written checks) were executed and passed. If any requirement, edge case, or regression check is '
+        'missing or subtly wrong, REJECT the final answer (accepted_steps < K, replacement_action: null) with a '
+        'concise diagnosis in reason.\n'
+    ) if (adapter == 'coding' and is_final_review) else ''
     return (
         'You are the Strong prefix verifier for a Weak-led speculative agent.\n'
         'Review proposed_trajectory (1-indexed steps 1..K) against the task, anchors, and confirmed_history, '
@@ -587,6 +595,7 @@ def _verifier_instructions(adapter: str) -> str:
         '5. Fused replacement (j < K): if a single valid next tool call from retained evidence repairs or continues '
         'from steps 1..j, return it as replacement_action {"tool": "...", "arguments": {...}}. '
         'Use null when the next step is a text reply or arguments cannot be grounded in retained observations.\n'
+        f'{final_audit}'
         '6. Output ONLY one raw JSON object with exact keys in this order (no markdown fences, no prose, no extra keys):\n'
         '{"reason": <string or null>, "accepted_steps": <int 0..K>, "replacement_action": <{"tool": "...", "arguments": {...}} or null>}\n'
         'If K > 0 and accepted_steps == K, set both "reason" and "replacement_action" to null.\n\n'
@@ -652,7 +661,7 @@ def _prompt(
     workspace: str = '',
 ) -> str:
     adapter = str(config.get('adapter', 'coding')).lower()
-    header = _verifier_instructions(adapter)
+    header = _verifier_instructions(adapter, is_final_review=held_final is not None)
     budget = int(config.get('max_prompt_bytes', _DEFAULT_PROMPT_BYTE_BUDGET))
     default_obs = _MAX_OBSERVATION_CHARS if adapter == 'tau2' else _CODING_MAX_OBSERVATION_CHARS
     default_hist = _MAX_HISTORY_TEXT_CHARS if adapter == 'tau2' else _CODING_MAX_HISTORY_TEXT_CHARS

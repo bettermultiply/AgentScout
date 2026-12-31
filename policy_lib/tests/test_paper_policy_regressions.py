@@ -202,6 +202,64 @@ def test_specagent_holds_final_answer_for_coding_and_not_tau2():
     assert payload_tau2['candidate_length'] == 1
 
 
+def test_specagent_coding_final_presubmission_audit_matches_upgraded_and_skips_tau2():
+    specagent = _decisions('specagent')
+    specagent_ascout = _decisions('specagent_ascout')
+    expected_block = (
+        'FINAL PRE-SUBMISSION AUDIT: This draft proposes the final answer to complete the task. '
+        'Inspect the actual code edits and observations (including earlier confirmed_history edits) against every '
+        'task requirement and edge case, and verify that relevant existing regression tests (not just narrow '
+        'self-written checks) were executed and passed. If any requirement, edge case, or regression check is '
+        'missing or subtly wrong, REJECT the final answer (accepted_steps < K, replacement_action: null) with a '
+        'concise diagnosis in reason.\n'
+    )
+    assert expected_block in specagent_ascout._verifier_instructions(is_final_review=True)
+
+    capabilities = Mock()
+    capabilities.model_complete.return_value = {
+        'text': '{"reason": null, "accepted_steps": 2, "replacement_action": null}',
+    }
+    final_results = [
+        _read('r1', 'a.py', output_text='bug here'),
+        ap.ToolRecord._from_raw({
+            'action_id': 'm2', 'kind': 'model_inference', 'status': 'succeeded',
+            'output_text': 'All done.', 'result': {'content': 'All done.', 'tool_calls': []},
+        }),
+    ]
+    fin_cand = ap.CandidateFacts._from_raw({'branch': {'status': 'finished'}})
+
+    # adapter='coding' + held final_answer -> injects exact FINAL PRE-SUBMISSION AUDIT block.
+    specagent.match(fin_cand, final_results, {'adapter': 'coding', 'hold_final_answer': True}, capabilities)
+    coding_final_prompt = capabilities.model_complete.call_args.args[0]['prompt']
+    assert expected_block in coding_final_prompt
+
+    # adapter='coding' + held tool (mid-trajectory) -> does NOT inject FINAL PRE-SUBMISSION AUDIT.
+    capabilities.reset_mock()
+    capabilities.model_complete.return_value = {
+        'text': '{"reason": null, "accepted_steps": 2, "replacement_action": null}',
+    }
+    held_tool_cand = ap.CandidateFacts._from_raw({
+        'blocked_action': {
+            'action_id': 'e1', 'action_kind': 'tool_execution',
+            'tool_name': 'edit', 'name': 'edit',
+            'arguments': {'path': 'a.py', 'edits': [{'oldText': 'a', 'newText': 'b'}]},
+            'reason': 'effect_gate',
+        },
+    })
+    specagent.match(held_tool_cand, [_read('r1', 'a.py')], {'adapter': 'coding', 'hold_final_answer': True}, capabilities)
+    coding_tool_prompt = capabilities.model_complete.call_args.args[0]['prompt']
+    assert 'FINAL PRE-SUBMISSION AUDIT' not in coding_tool_prompt
+
+    # adapter='tau2' (even with hold_final_answer=True) -> NEVER injects coding final-audit block.
+    capabilities.reset_mock()
+    capabilities.model_complete.return_value = {
+        'text': '{"reason": null, "accepted_steps": 2, "replacement_action": null}',
+    }
+    specagent.match(fin_cand, final_results, {'adapter': 'tau2', 'hold_final_answer': True}, capabilities)
+    tau2_prompt = capabilities.model_complete.call_args.args[0]['prompt']
+    assert 'FINAL PRE-SUBMISSION AUDIT' not in tau2_prompt
+
+
 def test_specagent_coding_effect_predict_and_replacement_validation():
     specagent = _decisions('specagent')
     coding_cfg = {'adapter': 'coding', 'readonly_tools': ['read', 'grep', 'glob', 'ls'], 'write_tools': ['edit', 'write']}
