@@ -823,6 +823,8 @@ impl SpeculativeTree {
                 break;
             }
         }
+        self.pending_establishments
+            .retain(|cmd| !ids.contains(cmd.branch_id()));
         let mut commands = Vec::new();
         let mut chance_ids = BTreeSet::new();
         for id in ids {

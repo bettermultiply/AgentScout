@@ -2444,4 +2444,111 @@ pub(super) mod delivery_tests {
         let actions = tree.progress(&crate::protocol::contract::RuntimeCapabilities::default()).unwrap();
         assert!(actions.operations.is_empty());
     }
+
+    #[test]
+    fn candidate_establish_waits_for_pending_authority_observe_effect() {
+        for observe_result in [Ok(ControlResult::Completed), Err("observe transport error".into())] {
+            let mut tree = SpeculativeTree::new("agent".into());
+            tree.set_execution_id("task-1".into()).unwrap();
+            tree.create_authority("authority", "").unwrap();
+            tree.bind_environment("authority", "env-auth".into()).unwrap();
+            tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+
+            // Authority finishes a direct mutating tool -> ObserveEffect scheduled.
+            tree.handle_message(AgentMessage::ActionStarted {
+                task_id: "task-1".into(),
+                branch_id: "authority".into(),
+                action_id: "tool-1".into(),
+                action_kind: ActionKind::ToolExecution,
+                name: "cancel_reservation".into(),
+                parent_action_id: None,
+                arguments: json!({"reservation_id": "RES001"}),
+                checkpoint: None,
+                timestamp_ms: 1,
+            }).unwrap();
+            tree.handle_message(AgentMessage::ActionFinished {
+                task_id: "task-1".into(),
+                branch_id: "authority".into(),
+                action_id: "tool-1".into(),
+                action_kind: ActionKind::ToolExecution,
+                status: ActionStatus::Succeeded,
+                result: json!({"is_error": false}),
+                evidence: None,
+                timestamp_ms: 2,
+            }).unwrap();
+
+            let mut caps = crate::protocol::contract::RuntimeCapabilities::default();
+            caps.effect_protection.eec = true;
+            let actions = tree.progress(&caps).unwrap();
+            let (observe_id, _) = actions
+                .operations
+                .iter()
+                .find(|(_, op)| matches!(op, ControlOperation::ObserveEffect { .. }))
+                .expect("expected ObserveEffect");
+            let observe_id = *observe_id;
+
+            // Admit a subsequent chance on Authority and complete Predict while ObserveEffect is in flight.
+            tree.register_action(
+                "authority",
+                "model-2".into(),
+                ActionRecord {
+                    action_kind: ActionKind::ModelInference,
+                    name: "model".into(),
+                    parent_action_id: None,
+                    arguments: None,
+                    started_at_ms: Some(3),
+                    progress: None,
+                },
+            ).unwrap();
+            let chance_id = tree
+                .admit_chance("authority", "model-2", "model", None, json!({}), None, Some(3))
+                .unwrap();
+            tree.change_chance_stage(&chance_id, ChanceStage::Running, "Selected").unwrap();
+
+            let mut predict_actions = ControlActions::default();
+            let pending = ToolPending {
+                chance_id: chance_id.clone(),
+                branch_id: "authority".into(),
+                operation_id: "model-2".into(),
+                tool_name: "model".into(),
+                arguments: json!({}),
+            };
+            tree.schedule(ControlOperation::Predict(pending), &mut predict_actions);
+            let predict_id = predict_actions.operations[0].0;
+
+            let after_predict = tree
+                .complete_work(
+                    predict_id,
+                    Ok(ControlResult::Predictions(vec![json!({"kind": "model_output"})])),
+                )
+                .unwrap();
+            // Establish must NOT be dispatched while ObserveEffect is still pending.
+            assert!(
+                !after_predict
+                    .operations
+                    .iter()
+                    .any(|(_, op)| matches!(op, ControlOperation::Establish(_))),
+                "Establish raced ahead of pending ObserveEffect"
+            );
+            assert!(tree.pending_work());
+            let still_blocked = tree.progress(&caps).unwrap();
+            assert!(
+                !still_blocked
+                    .operations
+                    .iter()
+                    .any(|(_, op)| matches!(op, ControlOperation::Establish(_)))
+            );
+
+            // Completing ObserveEffect (whether Ok or Err) immediately unblocks Establish on progress().
+            tree.complete_work(observe_id, observe_result).unwrap();
+            let released = tree.progress(&caps).unwrap();
+            assert!(
+                released
+                    .operations
+                    .iter()
+                    .any(|(_, op)| matches!(op, ControlOperation::Establish(_))),
+                "Establish was not released after ObserveEffect completed"
+            );
+        }
+    }
 }

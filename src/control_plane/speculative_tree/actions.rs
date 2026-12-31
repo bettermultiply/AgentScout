@@ -1318,7 +1318,11 @@ impl SpeculativeTree {
                         "fork_at": self.branches[&child].execution_position.transcript_index
                     }));
                     self.record_runtime_state(&child, RuntimeExecutionState::EnvironmentRequested)?;
-                    self.schedule(ControlOperation::Establish(Box::new(command)), actions);
+                    if self.has_pending_effect_observation() {
+                        self.pending_establishments.push(command);
+                    } else {
+                        self.schedule(ControlOperation::Establish(Box::new(command)), actions);
+                    }
                 }
             }
             Err(error) => {
@@ -2757,10 +2761,11 @@ impl SpeculativeTree {
                     {
                         return false;
                     }
-                    if self.work_operations().any(|work| {
-                        matches!(work, ControlOperation::Match(id) if id == sibling)
-                            || matches!(work, ControlOperation::Establish(cmd) if cmd.branch_id() == sibling)
-                    }) {
+                    if self.has_pending_establish(sibling)
+                        || self.work_operations().any(|work| {
+                            matches!(work, ControlOperation::Match(id) if id == sibling)
+                        })
+                    {
                         return true;
                     }
                     if !branch.yielded {
@@ -2819,7 +2824,16 @@ impl SpeculativeTree {
     }
 
     pub fn pending_work(&self) -> bool {
-        !self.pending_work.is_empty()
+        !self.pending_work.is_empty() || !self.pending_establishments.is_empty()
+    }
+
+    pub(super) fn has_pending_establish(&self, branch_id: &str) -> bool {
+        self.pending_establishments
+            .iter()
+            .any(|cmd| cmd.branch_id() == branch_id)
+            || self.work_operations().any(|work| {
+                matches!(work, ControlOperation::Establish(cmd) if cmd.branch_id() == branch_id)
+            })
     }
 
     pub(super) fn has_pending_effect_observation(&self) -> bool {
@@ -2850,8 +2864,20 @@ impl SpeculativeTree {
             }
         }
         if self.is_stopping() {
+            self.pending_establishments.clear();
             actions.commands.extend(self.shutdown_cleanup()?);
         } else {
+            if !self.has_pending_effect_observation() {
+                for command in std::mem::take(&mut self.pending_establishments) {
+                    if self
+                        .branches
+                        .get(command.branch_id())
+                        .is_some_and(|branch| !branch.status.is_discarded())
+                    {
+                        self.schedule(ControlOperation::Establish(Box::new(command)), &mut actions);
+                    }
+                }
+            }
             self.progress_acceptance(&mut actions)?;
         }
         if self.task_finishing() && !self.authority_running() && !self.acceptance_busy() {

@@ -848,6 +848,8 @@ pub struct SpeculativeTree {
     pub(super) pending_deferred_forks: BTreeMap<(String, String), PendingDeferredFork>,
     #[serde(skip)]
     pub(super) pending_effect_observations: Vec<ObservedEffect>,
+    #[serde(skip)]
+    pub(super) pending_establishments: Vec<AgentCommand>,
 }
 
 impl SpeculativeTree {
@@ -906,6 +908,7 @@ impl SpeculativeTree {
             deferred_admits: BTreeMap::new(),
             pending_deferred_forks: BTreeMap::new(),
             pending_effect_observations: Vec::new(),
+            pending_establishments: Vec::new(),
         }
     }
 

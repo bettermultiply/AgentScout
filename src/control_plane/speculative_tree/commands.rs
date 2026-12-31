@@ -87,9 +87,7 @@ impl SpeculativeTree {
         self.branches.values().filter_map(|branch| {
             let deadline = branch.startup_deadline?;
             (branch.execution_state.agent == AgentExecutionState::StartRequested
-                && !self.work_operations().any(|work| {
-                    matches!(work, ControlOperation::Establish(cmd) if cmd.branch_id() == branch.branch_id.as_str())
-                }))
+                && !self.has_pending_establish(&branch.branch_id))
                 .then_some((branch.branch_id.as_str(), deadline))
         })
     }
