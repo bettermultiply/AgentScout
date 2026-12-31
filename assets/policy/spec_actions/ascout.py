@@ -102,9 +102,9 @@ def ascout_admit(op, branch, policy_config, in_flight_inference=None, in_flight_
     if index <= previous:
         return ap.Admit.recheck(int(config.get('recheck_ms', 250))) if previous < len(points) - 1 else False
     grid[op.action_id] = index
-    state['spec_actions_grid'] = dict(list(grid.items())[-64:])
+    new_grid = dict(list(grid.items())[-64:])
     decision = True if index == len(points) - 1 else ap.Admit.admit_and_recheck(int(config.get('recheck_ms', 250)))
-    return ap.WithState(decision, state)
+    return ap.WithState(decision, {'spec_actions_grid': new_grid})
 
 
 def ascout_predict(chance, branch, history, user_task, capabilities, policy_config, in_flight_content=None, in_flight_inference=None, session_reusable_tools=(), policy_state=None):
@@ -132,9 +132,10 @@ def ascout_predict(chance, branch, history, user_task, capabilities, policy_conf
             seen.add(key)
             kept.append((p, payload, predictor))
     seen_all[op_id] = list(seen)[-64:]
-    seen_state['spec_actions_seen'] = dict(list(seen_all.items())[-64:])
+    new_seen = dict(list(seen_all.items())[-64:])
     if not kept:
-        return ap.Abstain('already_predicted')
+        return ap.Abstain('stream_duplicate')
+
     models = config.get('candidate_models', ())
     proposals = []
     for i, (p, payload, predictor) in enumerate(kept):
@@ -142,7 +143,7 @@ def ascout_predict(chance, branch, history, user_task, capabilities, policy_conf
         args = call.get('arguments', {})
         extra = {'predictor': predictor, 'unique_branches': len(kept), 'eec_eligible': _simulatable_key(call.get('name'), args, config) is not None}
         proposals.append(ap.Proposal(payload=payload, model=models[i % len(models)] if models else None, thinking=config.get('thinking'), provenance=ap.Provenance(source=config['_provenance_source'], label='tool_calls', confidence=p, extra=extra)))
-    return ap.WithState(ap.PredictBatch(proposals), seen_state)
+    return ap.WithState(ap.PredictBatch(proposals), {'spec_actions_seen': new_seen})
 
 
 def ascout_effect(effect, policy_config):

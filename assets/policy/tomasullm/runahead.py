@@ -232,8 +232,7 @@ def runahead_admit_model_draft(op, branch, in_flight_inference=None, in_flight_c
     has_stream = bool(content and (content.text or content.thinking or content.toolcall))
     if not seen_before and not has_stream:
         grid[aid] = -1
-        state['tomasullm_inflight_grid'] = dict(list(grid.items())[-64:])
-        return ap.WithState(ap.Admit.admit_and_recheck(recheck_ms), state)
+        return ap.WithState(ap.Admit.admit_and_recheck(recheck_ms), {'tomasullm_inflight_grid': dict(list(grid.items())[-64:])})
     if not has_stream:
         return ap.Admit.recheck(recheck_ms)
     points = tuple(config.get('in_flight_grid', (200, 600, 1200)))
@@ -242,8 +241,7 @@ def runahead_admit_model_draft(op, branch, in_flight_inference=None, in_flight_c
     if index <= previous:
         return ap.Admit.recheck(recheck_ms) if previous < len(points) - 1 else False
     grid[aid] = index
-    state['tomasullm_inflight_grid'] = dict(list(grid.items())[-64:])
-    return ap.WithState(ap.Admit.admit_and_recheck(recheck_ms) if index < len(points) - 1 else True, state)
+    return ap.WithState(ap.Admit.admit_and_recheck(recheck_ms) if index < len(points) - 1 else True, {'tomasullm_inflight_grid': dict(list(grid.items())[-64:])})
 
 
 def _cow_env_state_digest(history: ap.History, workspace: str = '') -> str:
@@ -472,20 +470,29 @@ def runahead_predict_model_action(
                   f'History:\n{chr(10).join(str((e.tool_name, str(e.arguments)[:300], (e.output_text or e.content)[:400])) for e in list(history)[-8:])}\n'
                   f'In-flight:\n{stream}')
         try:
-            raw = capabilities.model_complete({'provider': provider, 'model': model_name, 'prompt': prompt, 'max_tokens': 1024})
+            raw = capabilities.model_complete({'provider': provider, 'model': model_name, 'prompt': prompt, 'thinking': 'low', 'max_tokens': int(policy_config.get('stream_max_tokens', 2048))})
             text = raw.get('text', '') if isinstance(raw, Mapping) else ''
-            items = json.loads(text[text.find('['):text.rfind(']') + 1])
+            if not isinstance(text, str) or not text.strip():
+                return ap.Abstain('stream_empty_text')
+            text = text.strip().removeprefix('```json').removeprefix('```').removesuffix('```').strip()
+            start = min([i for i in (text.find('['), text.find('{')) if i >= 0], default=-1)
+            if start < 0:
+                return ap.Abstain('stream_parse_error')
+            parsed, _ = json.JSONDecoder().raw_decode(text[start:])
+            items = parsed if isinstance(parsed, list) else [parsed]
+            if not items:
+                return ap.Abstain('stream_empty_array')
         except (AttributeError, KeyError, TypeError, ValueError, OSError, RuntimeError):
-            items = []
+            return ap.Abstain('stream_call_error')
         seen_state = dict(policy_state or {})
         seen_all = dict(seen_state.get('tomasullm_stream_seen', {}))
         aid = getattr(in_flight_inference, 'action_id', None) or getattr(chance, 'action_id', None) or 'unknown'
         seen = set(seen_all.get(aid, ()))
         proposals = []
         for item in items if isinstance(items, list) else ():
-            if not isinstance(item, Mapping) or type(item.get('p')) not in (int, float) or item['p'] < float(policy_config.get('min_stream_p', 0.55)):
+            if not isinstance(item, Mapping) or type(item.get('p', item.get('confidence'))) not in (int, float) or item.get('p', item.get('confidence')) < float(policy_config.get('min_stream_p', 0.5)):
                 continue
-            name, args = item.get('name') or item.get('tool_name'), item.get('arguments')
+            name, args = item.get('name') or item.get('tool') or item.get('tool_name'), item.get('arguments', item.get('args'))
             ck = _canonical_tool_key(name, args, workspace)
             if ck is None:
                 continue
@@ -493,13 +500,13 @@ def runahead_predict_model_action(
             if key in seen:
                 continue
             seen.add(key)
-            proposals.append(ap.Proposal(payload={'kind': 'predicted_tool_calls', 'tool_calls': [{'name': name, 'arguments': args}]}, provenance=ap.Provenance(source='in_flight_stream', label=MODEL_ACTION_DRAFT, confidence=item['p'], extra={'rank': len(proposals) + 1, 'approx_tokens': getattr(in_flight_inference, 'approx_tokens', 0)})))
+            confidence = item.get('p', item.get('confidence'))
+            proposals.append(ap.Proposal(payload={'kind': 'predicted_tool_calls', 'tool_calls': [{'name': name, 'arguments': args}]}, provenance=ap.Provenance(source='in_flight_stream', label=MODEL_ACTION_DRAFT, confidence=confidence, extra={'rank': len(proposals) + 1, 'approx_tokens': getattr(in_flight_inference, 'approx_tokens', 0)})))
             if len(proposals) >= min(2, slots):
                 break
         seen_all[aid] = list(seen)[-64:]
-        seen_state['tomasullm_stream_seen'] = dict(list(seen_all.items())[-64:])
         if proposals:
-            return ap.WithState(ap.PredictBatch(proposals), seen_state)
+            return ap.WithState(ap.PredictBatch(proposals), {'tomasullm_stream_seen': dict(list(seen_all.items())[-64:])})
     if policy_config.get('defer_t0_without_static', True):
         return ap.Abstain('awaiting_in_flight_stream')
 

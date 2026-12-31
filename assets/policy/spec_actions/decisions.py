@@ -93,14 +93,15 @@ def _drafts(chance, history, user_task, capabilities, config):
         if not provider or not model:
             continue
         try:
-            answer = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': prompt, 'max_tokens': 1024})
+            answer = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': prompt, 'thinking': str(config.get('thinking') or 'low'), 'max_tokens': int(config.get('predictor_max_tokens', 2048))})
             text = answer['text']
             if not isinstance(text, str):
                 continue
-            text = text.strip()
-            if text.startswith('```') and text.endswith('```'):
-                text = text.partition('\n')[2][:-3]
-            items = json.loads(text[text.find('['):text.rfind(']') + 1])
+            text = text.strip().removeprefix('```json').removeprefix('```').removesuffix('```').strip()
+            start = min([i for i in (text.find('['), text.find('{')) if i >= 0], default=-1)
+            decoder = json.JSONDecoder()
+            parsed, _ = decoder.raw_decode(text[start:]) if start >= 0 else ([], 0)
+            items = parsed if isinstance(parsed, list) else [parsed]
         except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
             continue
         if not isinstance(items, list):
@@ -108,14 +109,16 @@ def _drafts(chance, history, user_task, capabilities, config):
         for item in items[:k]:
             if not isinstance(item, Mapping):
                 continue
-            p = item.get('p')
+            p = item.get('p', item.get('confidence'))
+            name = item.get('name') or item.get('tool') or item.get('tool_name')
+            args = item.get('arguments', item.get('args'))
             if type(p) not in (int, float) or not 0 <= p <= 1:
                 continue
             if is_model:
-                key = _canonical_key(item.get('name'), item.get('arguments'), config)
+                key = _canonical_key(name, args, config)
                 if key is None:
                     continue
-                payload = {'kind': 'predicted_tool_calls', 'tool_calls': [{'name': item['name'], 'arguments': item['arguments']}]}
+                payload = {'kind': 'predicted_tool_calls', 'tool_calls': [{'name': name, 'arguments': args}]}
             else:
                 text, is_error = item.get('text'), item.get('is_error')
                 if not isinstance(text, str) or len(text) > 4096 or type(is_error) is not bool:
