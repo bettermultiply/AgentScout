@@ -517,24 +517,23 @@ def _valid_replacement(value: Any, config: Mapping[str, Any]) -> bool:
 def _coerce_verdict_dict(text: str) -> tuple[dict[str, Any], bool]:
     stripped = text.strip()
     if '```' in stripped:
-        fenced = re.search(r'```(?:json)?\s*(\{.*\})\s*```', stripped, re.DOTALL)
+        fenced = re.search(r'```(?:json)?\s*(.*?)```', stripped, re.DOTALL)
         if fenced:
             stripped = fenced.group(1).strip()
     start = stripped.find('{')
     if start < 0:
         raise ValueError('verdict is not a JSON object')
-    end = stripped.rfind('}') + 1
-    candidate_json = stripped[start:end] if end > start else stripped[start:]
+    decoder = json.JSONDecoder()
     dropped_replacement = False
     try:
-        value = json.loads(candidate_json)
+        value, _ = decoder.raw_decode(stripped, start)
     except json.JSONDecodeError:
         # Upstream SpecAgent salvage: if truncation damaged only the trailing replacement_action,
         # keep the core verdict and fall back to Strong repair instead of discarding the verdict.
         matches = list(re.finditer(r',\s*"replacement_action"\s*:', stripped[start:]))
         if not matches:
             raise
-        value = json.loads(stripped[start:start + matches[-1].start()] + '}')
+        value, _ = decoder.raw_decode(stripped[start:start + matches[-1].start()] + '}', 0)
         dropped_replacement = True
     if not isinstance(value, dict):
         raise ValueError('verdict is not a JSON object')
