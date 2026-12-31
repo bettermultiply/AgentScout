@@ -34,7 +34,6 @@ fn selected_file_delta(
     let mut delta = View::new();
     let mut conflicts = Vec::new();
     let dir_without_redirect = |node: &Node| node.kind == NodeKind::Dir && node.redirect.is_none();
-    let plain_dir = |node: &Node| dir_without_redirect(node) && !node.opaque;
     for path in paths {
         for parent in ancestors(path).into_iter().rev() {
             let unsupported = || BackendError::new(format!("unsupported parent directory for {path}: {parent}"));
@@ -50,7 +49,9 @@ fn selected_file_delta(
                 }
                 (None, Some(dir)) if dir_without_redirect(dir) => {}
                 (Some(base), Some(target))
-                    if plain_dir(&source_dir) && plain_dir(base) && plain_dir(target) => {}
+                    if dir_without_redirect(base)
+                        && dir_without_redirect(target)
+                        && (base.opaque || (!source_dir.opaque && !target.opaque)) => {}
                 _ => return Err(unsupported()),
             }
         }
@@ -229,7 +230,32 @@ mod tests {
         replay_delta(&ReplayRoot::Upper(&target.upper), &delta, &[], &[], &mut journal, &target.upper).unwrap();
         assert_eq!(fs::read(target.upper.join("scout/a.txt")).unwrap(), b"a");
 
-        // Opaque directory over an existing base directory is still rejected (source or target).
+        // Inherited opaque base directory (snapshotted from a prior salvage) succeeds
+        // without modifying the parent in delta.
+        let fork_layer = root.path().join("fork-layer");
+        let inherited_base = source.layer_upper(&fork_layer).join("scout");
+        fs::create_dir_all(&inherited_base).unwrap();
+        mark_opaque(&inherited_base);
+        fs::write(inherited_base.join("a.txt"), "a").unwrap();
+        let mut inherited_source = source.clone();
+        inherited_source.lower.push(fork_layer.clone());
+        let mut inherited_target = target.clone();
+        inherited_target.lower.push(fork_layer.clone());
+        assert!(resolve_path_in_layers(&[fork_layer.clone()], &inherited_source, "scout").unwrap().unwrap().opaque);
+        assert!(resolve_path_in_environment(&inherited_source, "scout").unwrap().unwrap().opaque);
+        assert!(resolve_path_in_environment(&inherited_target, "scout").unwrap().unwrap().opaque);
+        let (delta, conflicts) = selected_file_delta(
+            &["scout/b.txt".into()], &[fork_layer], &inherited_source, &inherited_target,
+        ).unwrap();
+        assert!(conflicts.is_empty());
+        assert!(!delta.contains_key("scout"));
+        assert!(delta.contains_key("scout/b.txt"));
+        let mut journal = ReplayJournal::new(root.path().join("journal-inherited")).unwrap();
+        replay_delta(&ReplayRoot::Upper(&inherited_target.upper), &delta, &[], &[], &mut journal, &inherited_target.upper).unwrap();
+        assert_eq!(fs::read(inherited_target.upper.join("scout/b.txt")).unwrap(), b"b");
+        assert_eq!(fs::read(inherited_target.upper.join("scout/a.txt")).unwrap(), b"a");
+
+        // Opaque directory over a non-opaque base directory is still rejected (source or target).
         fs::create_dir(source.target.join("existing")).unwrap();
         fs::create_dir(source.upper.join("existing")).unwrap();
         mark_opaque(&source.upper.join("existing"));
