@@ -1312,22 +1312,78 @@ impl PolicyEngine {
             "invalid files list",
         )?;
         let mut files = BTreeMap::new();
+        let mut local_files = BTreeSet::new();
+        let mut imported_groups = BTreeSet::new();
+        let mut policy_root: Option<File> = None;
         let mut total = 0;
         for name in declared_files {
-            source_path(&name)?;
-            reserve_builtin_path(&name)?;
-            let source = open_source(&root, &name)
-                .and_then(|file| read_limited(file, MAX_BYTES - total))
-                .map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!("Policy source {name} ({}): {e}", path.display()),
-                    )
-                })?;
-            total += source.len();
-            let source = String::from_utf8(source).map_err(invalid)?;
-            require(files.insert(name, source).is_none(), "duplicate file")?;
+            if let Some((group, rel)) = parse_cross_policy_ref(&name)? {
+                let key = format!("{group}/{rel}");
+                source_path(&key)?;
+                reserve_builtin_path(&key)?;
+                let base_dir = match policy_root.as_ref() {
+                    Some(dir) => dir,
+                    None => {
+                        let root_path = source_path_absolute
+                            .parent()
+                            .and_then(Path::parent)
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .ok_or_else(|| invalid("cross-policy reference requires a parent policy root directory"))?;
+                        let opened = File::open(root_path).map_err(|e| {
+                            io::Error::new(
+                                e.kind(),
+                                format!("Policy root for {name} ({}): {e}", path.display()),
+                            )
+                        })?;
+                        policy_root.insert(opened)
+                    }
+                };
+                let source = open_source(base_dir, &key)
+                    .and_then(|file| read_limited(file, MAX_BYTES - total))
+                    .map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!("Policy cross-reference {name} ({}): {e}", path.display()),
+                        )
+                    })?;
+                total += source.len();
+                let source = String::from_utf8(source).map_err(invalid)?;
+                require(
+                    files.insert(key.clone(), source).is_none(),
+                    &format!("duplicate or colliding Policy file: {key}"),
+                )?;
+                imported_groups.insert(group.to_owned());
+            } else {
+                source_path(&name)?;
+                reserve_builtin_path(&name)?;
+                let source = open_source(&root, &name)
+                    .and_then(|file| read_limited(file, MAX_BYTES - total))
+                    .map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!("Policy source {name} ({}): {e}", path.display()),
+                        )
+                    })?;
+                total += source.len();
+                let source = String::from_utf8(source).map_err(invalid)?;
+                require(
+                    files.insert(name.clone(), source).is_none(),
+                    &format!("duplicate or colliding Policy file: {name}"),
+                )?;
+                local_files.insert(name);
+            }
         }
+        for group in &imported_groups {
+            let module_file = format!("{group}.py");
+            let pkg_prefix = format!("{group}/");
+            require(
+                !local_files.contains(&module_file)
+                    && !local_files.iter().any(|local| local.starts_with(&pkg_prefix)),
+                &format!("cross-policy import '@{group}/...' conflicts with local Policy file"),
+            )?;
+            files.entry(format!("{group}/__init__.py")).or_default();
+        }
+        require(files.len() <= MAX_FILES, "invalid file count")?;
         let index = FunctionIndex::scan(&self.python, &files)?;
         normalize_definition(&mut raw, &index)?;
         let definition: Definition = serde_json::from_value(raw).map_err(invalid)?;
@@ -1499,6 +1555,28 @@ impl PolicyEngine {
     }
 }
 
+fn parse_cross_policy_ref(spec: &str) -> io::Result<Option<(&str, &str)>> {
+    let Some(rest) = spec.strip_prefix('@') else {
+        return Ok(None);
+    };
+    let Some((group, rel)) = rest.split_once('/') else {
+        return Err(invalid("cross-policy reference must use @<group>/<relative_path.py>"));
+    };
+    require(
+        !group.is_empty()
+            && group != "."
+            && group != ".."
+            && group.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "cross-policy group must be a single ASCII identifier",
+    )?;
+    require(
+        rel.ends_with(".py"),
+        "cross-policy reference must target a .py file",
+    )?;
+    source_path(rel)?;
+    Ok(Some((group, rel)))
+}
+
 const AST_SCAN_SCRIPT: &str = r#"
 import ast, json, sys
 sources = json.load(sys.stdin)
@@ -1506,6 +1584,9 @@ defs = {}
 for filename, source in sources.items():
     if not filename.endswith('.py'):
         continue
+    if filename.split('/', 1)[0].removesuffix('.py') in sys.stdlib_module_names:
+        sys.stderr.write(f'Policy module shadows Python standard library: {filename}\n')
+        sys.exit(1)
     tree = ast.parse(source, filename='/policy/' + filename)
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and not node.decorator_list:
@@ -1846,5 +1927,49 @@ rules:
         let normalized = normalize_slot(Decision::Effect, Some(value), false, &index).unwrap().unwrap();
         assert_eq!(normalized["file"], "effects.py");
         assert_eq!(normalized["function"], "effect");
+    }
+
+    #[test]
+    fn cross_policy_file_references_import_cleanly_and_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let (lib, app) = (root.path().join("lib_family"), root.path().join("app"));
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(lib.join("helper.py"), "def shared_admit(op):\n    return True\n").unwrap();
+        std::fs::write(app.join("decisions.py"), "from lib_family.helper import shared_admit\n").unwrap();
+        let yaml = |files: &str| format!(
+            "version: 1\nlanguage: python\nfiles: [{files}]\nselect: {{max_active_candidates: 1}}\nrebalance: false\nrules:\n  - name: r\n    admit: {{include: [{{kind: model_inference}}], function: shared_admit}}\n    predict: {{draft: {{model: testing/fake}}}}\n    extent: {{max_steps: 1}}\n    match: {{exact: tool_calls}}\n"
+        );
+        let engine = PolicyEngine::default();
+        let path = app.join("policy.yaml");
+
+        // Valid cross-policy import synthesizes package __init__.py and executes cleanly.
+        std::fs::write(&path, yaml(r#"decisions.py, "@lib_family/helper.py""#)).unwrap();
+        let compiled = engine.compile(&path).unwrap();
+        assert!(compiled.files.contains_key("lib_family/__init__.py"));
+        assert_eq!(engine.evaluate(&compiled, Decision::AdmitCheck, Some("r"), &json!({"op": {"kind": "model_inference"}, "context": {}}), None).unwrap(), json!(true));
+
+        // Traversal, stdlib/builtin shadowing, and symlink escapes must fail closed.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("x.py"), "def shared_admit(op):\n    return True\n").unwrap();
+        symlink(outside.path(), root.path().join("sym_dir")).unwrap();
+        symlink(outside.path().join("x.py"), lib.join("sym.py")).unwrap();
+        std::fs::create_dir_all(root.path().join("math")).unwrap();
+        std::fs::write(root.path().join("math/m.py"), "def shared_admit(op):\n    return True\n").unwrap();
+        for bad in [r#""@../lib_family/helper.py""#, r#""@lib_family/../lib_family/helper.py""#, r#""@ascout_policy/x.py""#, r#""@math/m.py""#, r#""@sym_dir/x.py""#, r#""@lib_family/sym.py""#] {
+            std::fs::write(&path, yaml(&format!("decisions.py, {bad}"))).unwrap();
+            assert!(engine.compile(&path).is_err(), "expected failure for {bad}");
+        }
+
+        // Local name collision and ambiguous top-level function definitions must fail closed.
+        std::fs::write(app.join("lib_family.py"), "X = 1\n").unwrap();
+        std::fs::write(&path, yaml(r#"decisions.py, lib_family.py, "@lib_family/helper.py""#)).unwrap();
+        assert!(engine.compile(&path).unwrap_err().to_string().contains("conflicts with local Policy file"));
+        std::fs::remove_file(app.join("lib_family.py")).unwrap();
+        std::fs::write(app.join("dup.py"), "def shared_admit(op):\n    return False\n").unwrap();
+        std::fs::write(&path, yaml(r#"decisions.py, dup.py, "@lib_family/helper.py""#)).unwrap();
+        assert!(engine.compile(&path).unwrap_err().to_string().contains("ambiguous function 'shared_admit'"));
     }
 }
