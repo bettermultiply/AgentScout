@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from posixpath import normpath
 import re
 from dataclasses import dataclass
 
@@ -190,3 +191,73 @@ def is_literal_readonly(source):
         and '..' not in arg.split('/')
         for arg in args
     )
+
+
+_QUOTE_OR_SPACE_RE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<ws>[ \t]+)""")
+_LEADING_CD_RE = re.compile(
+    r"""^\s*cd\s+(?:'([^']+)'|"([^"]+)"|([^\s;&|]+))\s*&&\s*(.+)$""",
+    re.DOTALL,
+)
+_TRAILING_STDERR_MERGE_RE = re.compile(r'\s+2>&1\s*$')
+_TRAILING_SLICE_PIPE_RE = re.compile(
+    r'^(?P<base>.+?)\s*(?:2>&1\s*)?\|\s*(?P<filter>(?:tail|head)(?:\s+(?:-n\s*\+?\d+|-\d+|-c\s*\+?\d+|-q|--quiet))?)\s*$',
+    re.DOTALL,
+)
+_SIMPLE_SLICE_PIPE_RE = re.compile(
+    r'^(?P<base>.+?)(?P<merge>\s+2>&1)?\s*\|\s*(?P<filter>(?P<kind>tail|head)(?:\s+(?:-n\s*(?P<n1>\d+)|-(?P<n2>\d+)))?)\s*$',
+    re.DOTALL,
+)
+
+
+def normalize_shell_command(command: str, workspace: str = '', *, strip_stderr_merge: bool = True) -> str:
+    """Normalize redundant `cd <workspace> &&`, unquoted whitespace, and optional trailing `2>&1`."""
+    stripped = command.strip()
+    if workspace:
+        ws = normpath(workspace)
+        match = _LEADING_CD_RE.match(stripped)
+        if match:
+            target = match.group(1) or match.group(2) or match.group(3)
+            if target in ('.', './', '$PWD', '${PWD}') or (
+                target.startswith('/') and '..' not in target.split('/') and normpath(target) == ws
+            ):
+                stripped = match.group(4).strip()
+    if '<<' in stripped:
+        return stripped
+    normalized = _QUOTE_OR_SPACE_RE.sub(lambda m: ' ' if m.group('ws') else m.group(0), stripped).strip()
+    if strip_stderr_merge:
+        normalized = _TRAILING_STDERR_MERGE_RE.sub('', normalized).strip()
+    return normalized
+
+
+def split_trailing_slice_pipe(command: str, workspace: str = '') -> tuple[str, str] | None:
+    """Split `<base> [2>&1] | tail/head ...` when `<base>` is an unfiltered command."""
+    normalized = normalize_shell_command(command, workspace, strip_stderr_merge=False)
+    if '\n' in normalized or '<<' in normalized:
+        return None
+    m = _TRAILING_SLICE_PIPE_RE.match(normalized)
+    if not m:
+        return None
+    raw_base = m.group('base').strip()
+    if any(tok['operator'] in ('|', '>', '>>', '&>', '&>>', ';', '&', '\n') for tok in iter_shell_tokens(raw_base)):
+        return None
+    base = normalize_shell_command(raw_base, workspace, strip_stderr_merge=True)
+    pipe_filter = m.group('filter').strip()
+    return (base, pipe_filter) if base and pipe_filter else None
+
+
+def parse_trailing_slice(command: str, workspace: str = '') -> tuple[str, bool, str, int, str] | None:
+    """Parse `<unfiltered_base> [2>&1] | (tail|head) (-N|-n N)` for lossless narrowing comparison."""
+    normalized = normalize_shell_command(command, workspace, strip_stderr_merge=False)
+    if '\n' in normalized or '<<' in normalized:
+        return None
+    m = _SIMPLE_SLICE_PIPE_RE.match(normalized)
+    if not m:
+        return None
+    raw_base = m.group('base').strip()
+    if any(tok['operator'] in ('|', '>', '>>', '&>', '&>>', ';', '&', '\n') for tok in iter_shell_tokens(raw_base)):
+        return None
+    limit = int(m.group('n1') or m.group('n2') or 10)
+    base = normalize_shell_command(raw_base, workspace, strip_stderr_merge=True)
+    if limit <= 0 or not base:
+        return None
+    return base, bool(m.group('merge')), m.group('kind'), limit, m.group('filter').strip()

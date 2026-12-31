@@ -1,0 +1,70 @@
+# SpecAgent+AScout: COW-isolated Weak drafting + eBPF action_writes + non-binary Salvage.
+# Default Strong verifier placeholder (`zai-coding-cn/glm-5.4`) and Weak drafter placeholder
+# (`deepseek/deepseek-flash`) are rewritten automatically by run_live.py (--model / --spec-model).
+version: 1
+language: python
+files: [decisions.py, cow.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
+requires:
+  models: [deepseek/deepseek-flash]
+  runtime_features: [branch_environment]
+policy_model_grant:
+  decisions: [match]
+  models: [zai-coding-cn/glm-5.4]
+  max_requests: 1
+  timeout_ms: 120000
+  max_prompt_bytes: 524288
+select:
+  max_active_candidates: 1
+rebalance: false
+rules:
+  - name: specagent_cow
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      function: specagent_admit
+    launch: lazy
+    predict:
+      draft:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        provenance: {source: draft_model, label: specagent_cow}
+        candidate_guidance: >-
+          You are drafting inside an isolated copy-on-write workspace for up to 8 tool steps.
+          All workspace tools (read, grep, glob, ls, edit, write, and workspace bash commands
+          including targeted tests such as pytest) execute safely inside your isolated overlay.
+          Advance the user task normally: inspect files, apply clean edits, and run targeted
+          verification. External network or out-of-workspace effects are held automatically.
+    extent:
+      function: specagent_extent
+      max_steps: 8
+    effect:
+      # COW overlay permits workspace edits and test execution; external network and
+      # out-of-workspace effects are blocked/denied in specagent_effect() (YAML net_access: block
+      # would stall tools on runtimes without eBPF net_intercept).
+      function: specagent_effect
+      fs_write: allow
+    match:
+      function: specagent_match
+      history: {mode: transcript_tail, max_entries: 64}
+      action_io_scope: since_chance
+      policy_config:
+        max_steps: 8
+        verifier_model: zai-coding-cn/glm-5.4
+        verifier_thinking: "low"
+        verifier_max_tokens: 2048
+        verifier_commit_thinking: "low"
+        verifier_commit_max_tokens: 4096
+        verifier_final_thinking: "low"
+        verifier_final_max_tokens: 4096
+        max_observation_chars: 6000
+        max_history_text_chars: 2000
+        hold_final_answer: true
+    dispose: specagent_dispose
+record: true
+on_task_end: specagent_on_task_end
