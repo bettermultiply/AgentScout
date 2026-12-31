@@ -634,6 +634,200 @@ class TomasuLLMAscoutTests(unittest.TestCase):
         resumed = self.mod.rebalance_runahead(active[:1], paused, sched_free, ap.PolicyState({}), {'max_active_candidates': 3})
         self.assertEqual([(a.branch_id, a.action) for a in resumed], [('p-1', ap.RebalanceOp.RESUME)])
 
+    def test_in_flight_wait_rejects_narrower_pipes_and_broad_suite_stalls(self) -> None:
+        ws = '/work/repo'
+        proposal = ap.ProposalView._from_raw({'rule_name': 'model_action_draft', 'provenance': {'label': 'model_action_draft'}})
+
+        def check_wait(in_cmd: str, auth_cmd: str) -> bool:
+            cand = ap.CandidateFacts._from_raw({
+                'tool_reuse_eligible': True,
+                'speculation_kind': 'model_inference',
+                'active_tools': [{'tool_name': 'bash', 'arguments': {'command': in_cmd}}],
+            })
+            auth = ap.CandidateFacts._from_raw({
+                'tool_calls': [{'id': 'tgt-w', 'name': 'bash', 'arguments': {'command': auth_cmd}}],
+            })
+            m = self.mod.match_runahead(
+                proposal, cand, auth, None, [],
+                ap.ActionReads(), _writes(), _freshness({}, available=False),
+                ap.UnchangedOverlaps((), ()), ap.AuthoritySuffix._from_raw({}),
+                (), (), {}, ws,
+            )
+            return bool(m.details.get('wait_for_tool'))
+
+        # Narrowing pipe mismatch (`tail -4` cannot satisfy `tail -8`, and piped candidate cannot satisfy unfiltered).
+        self.assertFalse(check_wait('pytest testing/test_a.py 2>&1 | tail -4', 'pytest testing/test_a.py 2>&1 | tail -8'))
+        self.assertFalse(check_wait('pytest testing/test_a.py 2>&1 | tail -20', 'pytest testing/test_a.py'))
+        self.assertFalse(check_wait('pytest testing/test_a.py 2>&1 | head -10', 'pytest testing/test_a.py 2>&1 | tail -5'))
+        self.assertFalse(check_wait('pytest testing/test_a.py | tail -10', 'pytest testing/test_a.py 2>&1 | tail -5'))
+        self.assertFalse(check_wait('pytest testing/test_a.py 2>&1 | grep FAILED', 'pytest testing/test_a.py 2>&1 | tail -5'))
+        self.assertFalse(check_wait('echo prep && pytest testing/test_a.py', 'pytest testing/test_a.py'))
+
+        # Wider pipe (`tail -8` satisfies `tail -4`), unfiltered -> piped, and exact match DO Wait().
+        self.assertTrue(check_wait('pytest testing/test_a.py 2>&1 | tail -8', 'pytest testing/test_a.py 2>&1 | tail -4'))
+        self.assertTrue(check_wait('pytest testing/test_a.py', 'pytest testing/test_a.py 2>&1 | tail -8'))
+        self.assertTrue(check_wait('pytest testing/test_a.py 2>&1 | tail -4', 'pytest testing/test_a.py 2>&1 | tail -4'))
+
+        # Symmetry: completed `tail -8` candidate settles as lossless `ToolReuse(output_position='pipe', 'tail -4')`.
+        cand_done = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True, 'speculation_kind': 'model_inference'})
+        src_t8 = _tool_record('t8', 'bash', {'command': 'pytest testing/test_a.py 2>&1 | tail -8'}, output_text='8 lines\n', exit_code=0)
+        auth_t4 = ap.CandidateFacts._from_raw({
+            'tool_calls': [{'id': 'tgt-t4', 'name': 'bash', 'arguments': {'command': 'pytest testing/test_a.py 2>&1 | tail -4'}}],
+        })
+        m_slice = self.mod.match_runahead(
+            proposal, cand_done, auth_t4, None, [src_t8],
+            ap.ActionReads(), _writes(), _freshness({'t8': 'fresh'}),
+            ap.UnchangedOverlaps((), ()), ap.AuthoritySuffix._from_raw({}),
+            (), (), {}, ws,
+        )
+        self.assertEqual(len(m_slice.reusable_tools), 1)
+        self.assertEqual(m_slice.reusable_tools[0].output_position, 'pipe')
+        self.assertEqual(m_slice.reusable_tools[0].arguments, {'command': 'tail -4'})
+
+        # Broad full-repo / directory sweeps MUST NOT stall narrow targeted Authority tests!
+        self.assertFalse(check_wait('pytest testing/', 'pytest testing/test_foo.py'))
+        self.assertFalse(check_wait('pytest', 'pytest testing/test_foo.py'))
+        self.assertFalse(check_wait('pytest testing/', 'pytest testing/ -k test_bar'))
+        self.assertFalse(check_wait('bin/test', 'bin/test sympy/core/tests/test_basic.py'))
+        # Same-scope broad sweep or same-file narrowing DOES Wait().
+        self.assertTrue(check_wait('pytest testing/', 'pytest testing/'))
+        self.assertTrue(check_wait('pytest testing/test_foo.py', 'pytest testing/test_foo.py::test_bar'))
+
+    def test_delivered_files_filters_non_workspace_and_prevents_self_branch_pooling(self) -> None:
+        ws = '/var/tmp/ascout-live/work/output/workspace'
+        proposal = ap.ProposalView._from_raw({'rule_name': 'model_action_draft', 'provenance': {'label': 'model_action_draft'}})
+
+        # 1. Non-workspace .pyxbld / pytest-of-nobody / trailing-slash paths MUST be filtered out of DeliveredResult.files!
+        cmd_args = {'command': 'pytest -q tests/test_doc.py'}
+        src_test = _tool_record('t-1', 'bash', cmd_args, output_text='1 passed in 0.2s\n', exit_code=0)
+        cand = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'candidate-105'},
+            'tool_reuse_eligible': True,
+            'speculation_kind': 'model_inference',
+        })
+        auth = ap.CandidateFacts._from_raw({
+            'tool_calls': [{'id': 'auth-t1', 'name': 'bash', 'arguments': cmd_args}],
+        })
+        dirty_writes = _writes(
+            by_action=[{
+                'action_id': 't-1',
+                'mounts': {
+                    'ws': {
+                        'paths': [
+                            '/var/tmp/ascout-live/work/home/.pyxbld/cython.so',
+                            '/var/tmp/ascout-live/work/output/tmp/pytest-of-nobody/pytest-8/',
+                            '/tmp/scratch.log',
+                        ],
+                        'publish': True,
+                    },
+                },
+            }],
+            published=[
+                '/var/tmp/ascout-live/work/home/.pyxbld/cython.so',
+                '/var/tmp/ascout-live/work/output/tmp/pytest-of-nobody/pytest-8/',
+                '/tmp/scratch.log',
+            ],
+        )
+        m_clean = self.mod.match_runahead(
+            proposal, cand, auth, None, [src_test],
+            ap.ActionReads(), dirty_writes, _freshness({'t-1': 'fresh'}),
+            ap.UnchangedOverlaps((), ()), ap.AuthoritySuffix._from_raw({}),
+            (), (), {}, ws,
+        )
+        self.assertEqual(len(m_clean.reusable_tools), 1)
+        # Zero workspace files were modified -> no bogus non-workspace DeliveredResult.files!
+        self.assertEqual(list(m_clean.salvageable_results), [])
+
+        # 2. Self-branch entry in session_reusable_tools MUST NOT create duplicate self-sources
+        #    and MUST NOT revive an already-reused own action!
+        pytest_out = (
+            '============================= test session starts ==============================\n'
+            'rootdir: /var/tmp/ascout-live/work/output/workspace\n'
+            'collected 1 item\n\n'
+            'tests/test_doc.py::test_ok PASSED                                        [100%]\n\n'
+            '============================== 1 passed in 0.02s ===============================\n'
+        )
+        src_py = _tool_record(
+            'pred-candidate-44-0', 'bash', {'command': 'pytest -v tests/test_doc.py'},
+            output_text=pytest_out, exit_code=0,
+            result={'content': pytest_out, 'exit_code': 0, 'is_error': False},
+        )
+        self_pooled = {
+            'branch_id': 'candidate-44',
+            'action_id': 'pred-candidate-44-0',
+            'tool_name': 'bash',
+            'arguments': {'command': 'pytest -v tests/test_doc.py'},
+            'status': 'succeeded',
+            'is_error': False,
+            'exit_code': 0,
+            'output_text': pytest_out,
+            'result': {'content': pytest_out, 'exit_code': 0, 'is_error': False},
+        }
+        cand_self_dup = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'candidate-44'},
+            'tool_reuse_eligible': True,
+            'speculation_kind': 'model_inference',
+            'session_reusable_tools': [self_pooled],
+        })
+        auth_compound = ap.CandidateFacts._from_raw({
+            'tool_calls': [{'id': 'auth-c44', 'name': 'bash', 'arguments': {'command': 'echo ok && pytest -v tests/test_doc.py'}}],
+        })
+        m_nodup = self.mod.match_runahead(
+            proposal, cand_self_dup, auth_compound, None, [src_py],
+            ap.ActionReads(), _writes(), _freshness({'pred-candidate-44-0': 'fresh'}),
+            ap.UnchangedOverlaps((), ()), ap.AuthoritySuffix._from_raw({}),
+            (), (), {}, ws,
+        )
+        self.assertEqual(len(m_nodup.reusable_tools), 1)
+        self.assertEqual(m_nodup.reusable_tools[0].sources, (ap.ToolReuseSource(action_id='pred-candidate-44-0', branch_id=None),))
+
+        # When own action is already in reused_source_actions (stolen by a sibling), self-branch
+        # entry in session_reusable_tools MUST NOT revive it!
+        cand_revive = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'candidate-9'},
+            'tool_reuse_eligible': True,
+            'speculation_kind': 'model_inference',
+            'reused_source_actions': ['call-own'],
+            'session_reusable_tools': [{
+                'branch_id': 'candidate-9',
+                'action_id': 'call-own',
+                'tool_name': 'bash',
+                'arguments': {'command': 'git status'},
+                'status': 'succeeded',
+                'is_error': False,
+                'output_text': 'clean',
+            }],
+        })
+        src_own = _tool_record('call-own', 'bash', {'command': 'git status'}, output_text='clean', exit_code=0)
+        auth_git = ap.CandidateFacts._from_raw({
+            'tool_calls': [{'id': 'auth-git', 'name': 'bash', 'arguments': {'command': 'git status'}}],
+        })
+        m_no_revive = self.mod.match_runahead(
+            proposal, cand_revive, auth_git, None, [src_own],
+            ap.ActionReads(), _writes(), _freshness({'call-own': 'fresh'}),
+            ap.UnchangedOverlaps((), ()), ap.AuthoritySuffix._from_raw({}),
+            (), (), {}, ws,
+        )
+        self.assertEqual(m_no_revive.reusable_tools, ())
+
+        # Defense in depth: dispose_runahead drops invalid self-branch or already-reused ToolReuse!
+        bad_reuse_match = ap.Match.incompatible(
+            {'mode': self.mod.MODEL_ACTION_DRAFT},
+            reusable_tools=[
+                ap.ToolReuse(sources=(ap.ToolReuseSource('call-own', 'candidate-9'),), target_action_id='auth-git'),
+            ],
+        )
+        dc_bad = ap.DisposeCandidate._from_raw({
+            'branch_id': 'candidate-9',
+            'match': bad_reuse_match.to_dict(),
+            'candidate': {
+                'tool_reuse_eligible': True,
+                'reused_source_actions': ['call-own'],
+                'branch': {'policy_state': {}},
+            },
+        })
+        self.assertEqual(self.mod.dispose_runahead([dc_bad], workspace=ws).to_dict()['candidate-9'], {'intent': 'Discard'})
+
 
 class ComposedAscoutTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -770,6 +964,58 @@ class ComposedAscoutTests(unittest.TestCase):
         g3 = self.decisions.global_dispose([c_w1, c_w2], workspace='/work').to_dict()
         self.assertEqual(g3['w1']['intent'], 'Salvage')
         self.assertEqual(g3['w2']['intent'], 'Discard')
+
+    def test_composed_runahead_wait_and_workspace_write_guards(self) -> None:
+        ws = '/var/tmp/ascout-live/work/output/workspace'
+        proposal = ap.ProposalView._from_raw({'rule_name': 'tomasullm_runahead', 'provenance': {'label': 'tomasullm_runahead'}})
+
+        # Mirror check: narrower pipe & broad-suite stalls rejected in composed_ascout/tomasullm_runahead too.
+        cand_t4 = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'c-t4'},
+            'yielded': True,
+            'tool_reuse_eligible': True,
+            'speculation_kind': 'tool_execution',
+            'active_tools': [{'tool_name': 'bash', 'arguments': {'command': 'pytest testing/test_a.py 2>&1 | tail -4'}}],
+        })
+        auth_t8 = ap.CandidateFacts._from_raw({
+            'tool_calls': [{'id': 'tgt-t8', 'name': 'bash', 'arguments': {'command': 'pytest testing/test_a.py 2>&1 | tail -8'}}],
+        })
+        m_t4 = self.runahead.runahead_match(
+            proposal, cand_t4, auth_t8, None, [],
+            ap.ActionReads(), _writes(), _freshness({}, available=False),
+            ap.UnchangedOverlaps((), ()), ap.AuthoritySuffix._from_raw({}),
+            (), (), {}, ws,
+        )
+        self.assertFalse(m_t4.details.get('wait_for_tool'))
+
+        cand_broad = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'c-broad'},
+            'yielded': True,
+            'tool_reuse_eligible': True,
+            'speculation_kind': 'tool_execution',
+            'active_tools': [{'tool_name': 'bash', 'arguments': {'command': 'pytest testing/'}}],
+        })
+        auth_narrow = ap.CandidateFacts._from_raw({
+            'tool_calls': [{'id': 'tgt-narrow', 'name': 'bash', 'arguments': {'command': 'pytest testing/test_foo.py'}}],
+        })
+        m_broad = self.runahead.runahead_match(
+            proposal, cand_broad, auth_narrow, None, [],
+            ap.ActionReads(), _writes(), _freshness({}, available=False),
+            ap.UnchangedOverlaps((), ()), ap.AuthoritySuffix._from_raw({}),
+            (), (), {}, ws,
+        )
+        self.assertFalse(m_broad.details.get('wait_for_tool'))
+
+        # Mirror check: global_dispose drops invalid self-branch ToolReuse.
+        c_self = ap.DisposeCandidate._from_raw({
+            'branch_id': 'c-97',
+            'rule_name': 'tomasullm_runahead',
+            'is_finished': True,
+            'candidate': {'tool_reuse_eligible': True, 'reused_source_actions': ['a-97']},
+            'match': {'verdict': 'incompatible', 'reusable_tools': [{'sources': [{'action_id': 'a-97', 'branch_id': 'c-97'}], 'target_action_id': 't-97'}]},
+            'local_disposition': {'intent': 'Salvage', 'reuse_tool_result': [{'sources': [{'action_id': 'a-97', 'branch_id': 'c-97'}], 'target_action_id': 't-97'}]},
+        })
+        self.assertEqual(self.decisions.global_dispose([c_self], workspace=ws).to_dict()['c-97'], {'intent': 'Discard'})
 
 
 if __name__ == '__main__':

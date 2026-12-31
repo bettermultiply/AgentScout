@@ -49,7 +49,8 @@ from ascout_policy.info_match import is_readonly_action
 from ascout_policy.readonly_salvage import ReadonlySalvageBatch, truncate_text
 from ascout_policy.repo_profile import RepoProfile, detect_python_test_entry
 from ascout_policy.repo_test_index import RepoTestIndex
-from ascout_policy.shell_parse import entry_output, may_expose_environment
+from ascout_policy.shell_parse import entry_output, iter_shell_tokens, may_expose_environment
+from ascout_policy.shell_split import split_pipeline_stages, top_level_statements
 from ascout_policy.verification import (
     _mutating_git_command,
     contains_verification,
@@ -57,8 +58,10 @@ from ascout_policy.verification import (
     is_non_mutating_verification,
     is_verification_call,
     match_verification_calls,
+    normalize_verification_command,
     verification_entry_outcome,
     verification_outcome,
+    verification_output_covers,
     verification_pipe_filter,
     verification_tail,
 )
@@ -101,6 +104,10 @@ _TRAILING_SLICE_PIPE_RE = re.compile(
     r'^(?P<base>.+?)\s*(?:2>&1\s*)?\|\s*(?P<filter>(?:tail|head)(?:\s+(?:-n\s*\+?\d+|-\d+|-c\s*\+?\d+|-q|--quiet))?)\s*$',
     re.DOTALL,
 )
+_SIMPLE_SLICE_PIPE_RE = re.compile(
+    r'^(?P<base>.+?)(?P<merge>\s+2>&1)?\s*\|\s*(?P<filter>(?P<kind>tail|head)(?:\s+(?:-n\s*(?P<n1>\d+)|-(?P<n2>\d+)))?)\s*$',
+    re.DOTALL,
+)
 _OBS_HEADER = 'Reference\nVerified speculative observation'
 _INDEX_CACHE: dict[str, RepoTestIndex] = {}
 
@@ -132,11 +139,146 @@ def _split_trailing_slice_pipe(command: str, workspace: str = '') -> tuple[str, 
     m = _TRAILING_SLICE_PIPE_RE.match(normalized)
     if not m:
         return None
-    base = _normalize_shell_command(m.group('base'), workspace, strip_stderr_merge=True)
+    raw_base = m.group('base').strip()
+    if any(tok['operator'] in ('|', '>', '>>', '&>', '&>>', ';', '&', '\n') for tok in iter_shell_tokens(raw_base)):
+        return None
+    base = _normalize_shell_command(raw_base, workspace, strip_stderr_merge=True)
     pipe_filter = m.group('filter').strip()
     if not base or not pipe_filter:
         return None
     return base, pipe_filter
+
+
+def _parse_trailing_slice(command: str, workspace: str = '') -> tuple[str, bool, str, int, str] | None:
+    """Parse `<unfiltered_base> [2>&1] | (tail|head) (-N|-n N)` for lossless narrowing comparison."""
+    normalized = _normalize_shell_command(command, workspace, strip_stderr_merge=False)
+    if '\n' in normalized or '<<' in normalized:
+        return None
+    m = _SIMPLE_SLICE_PIPE_RE.match(normalized)
+    if not m:
+        return None
+    raw_base = m.group('base').strip()
+    if any(tok['operator'] in ('|', '>', '>>', '&>', '&>>', ';', '&', '\n') for tok in iter_shell_tokens(raw_base)):
+        return None
+    limit = int(m.group('n1') or m.group('n2') or 10)
+    if limit <= 0:
+        return None
+    base = _normalize_shell_command(raw_base, workspace, strip_stderr_merge=True)
+    if not base:
+        return None
+    return base, bool(m.group('merge')), m.group('kind'), limit, m.group('filter').strip()
+
+
+def _single_verification_statement(command: str, workspace: str = '') -> str | None:
+    """Return the single non-`cd` statement when `command` is a single non-mutating verification check."""
+    if not isinstance(command, str) or not command.strip() or not is_non_mutating_verification(command):
+        return None
+    stmts = top_level_statements(command)
+    if not stmts:
+        return None
+    ws = normpath(workspace) if workspace else ''
+    idx = 0
+    while idx + 1 < len(stmts):
+        sep, stmt = stmts[idx]
+        next_sep, _ = stmts[idx + 1]
+        if sep not in (None, '&&') or next_sep != '&&':
+            return None
+        try:
+            words = shlex.split(stmt, comments=True)
+        except ValueError:
+            return None
+        if len(words) != 2 or words[0] != 'cd' or words[1].startswith('-'):
+            return None
+        if ws and words[1].startswith('/'):
+            target_dir = normpath(words[1])
+            if target_dir != ws and not target_dir.startswith(ws.rstrip('/') + '/'):
+                return None
+        idx += 1
+    if stmts[idx][0] not in (None, '&&'):
+        return None
+    stmt = stmts[idx][1]
+    if any(tok['operator'] in ('>', '>>', '&>', '&>>') for tok in iter_shell_tokens(stmt)):
+        return None
+    return stmt
+
+
+def _is_broader_suite_blocking_narrow_test(in_cmd: str, auth_cmd: str) -> bool:
+    """Return True if `in_cmd` is a broad full-repo/directory sweep while `auth_cmd` asks for a narrow test."""
+    in_norm = normalize_verification_command(in_cmd)
+    auth_norm = normalize_verification_command(auth_cmd)
+    if in_norm is None or auth_norm is None:
+        return False
+    in_name, in_args, in_targets_raw = in_norm
+    auth_name, auth_args, auth_targets_raw = auth_norm
+    if in_name != auth_name:
+        return False
+    in_targets = in_targets_raw[0] if isinstance(in_targets_raw, tuple) else in_targets_raw
+    auth_targets = auth_targets_raw[0] if isinstance(auth_targets_raw, tuple) else auth_targets_raw
+
+    def has_filter(args: Sequence[str]) -> bool:
+        return any(a in ('-k', '-m') or a.startswith(('-k', '-m')) for a in args)
+
+    in_filtered = has_filter(in_args)
+    auth_filtered = has_filter(auth_args)
+
+    if in_targets is not None and auth_targets is not None:
+        def is_broad_dir(target: str) -> bool:
+            return '::' not in target and not target.endswith('.py')
+
+        if not in_targets and not in_filtered and (bool(auth_targets) or auth_filtered):
+            return True
+        if in_targets and all(is_broad_dir(t) for t in in_targets) and not in_filtered:
+            auth_is_narrow_file = any(not is_broad_dir(t) for t in auth_targets)
+            if (auth_is_narrow_file or auth_filtered) and (in_targets != auth_targets or auth_filtered):
+                return True
+        return False
+
+    def positional_targets(name: str, args: Sequence[str]) -> tuple[str, ...]:
+        start = 1 if name == 'python' and args and args[0].endswith('.py') else 0
+        if name in ('cargo', 'go', 'make', 'npm', 'pnpm', 'yarn', 'mvn', 'gradle', 'gradlew') and args:
+            start = 1
+        return tuple(a for a in args[start:] if a and not a.startswith('-'))
+
+    in_pos = positional_targets(in_name, in_args)
+    auth_pos = positional_targets(auth_name, auth_args)
+    return not in_pos and not in_filtered and (bool(auth_pos) or auth_filtered)
+
+
+def _in_flight_output_compatible(in_cmd: str, auth_cmd: str, workspace: str = '') -> bool:
+    """Return True iff in-flight `in_cmd` can satisfy `auth_cmd` upon completion without stalling."""
+    in_stmt = _single_verification_statement(in_cmd, workspace)
+    auth_stmt = _single_verification_statement(auth_cmd, workspace)
+    if in_stmt is None or auth_stmt is None:
+        return False
+    if _is_broader_suite_blocking_narrow_test(in_cmd, auth_cmd):
+        return False
+    in_stages = split_pipeline_stages(in_stmt)
+    auth_stages = split_pipeline_stages(auth_stmt)
+    if not in_stages or not auth_stages:
+        return False
+    if len(in_stages) == 1:
+        if len(auth_stages) == 1:
+            return True
+        return (
+            _split_trailing_slice_pipe(auth_cmd, workspace) is not None
+            or verification_pipe_filter(in_cmd, auth_cmd, workspace, output_text='', truncated=False, succeeded=True) is not None
+        )
+    if len(auth_stages) == 1:
+        return False
+    if verification_output_covers(in_cmd, auth_cmd):
+        return True
+    in_slice = _parse_trailing_slice(in_cmd, workspace)
+    auth_slice = _parse_trailing_slice(auth_cmd, workspace)
+    if in_slice is not None and auth_slice is not None:
+        in_base, in_merge, in_kind, in_limit, _ = in_slice
+        auth_base, auth_merge, auth_kind, auth_limit, _ = auth_slice
+        return (
+            in_base == auth_base
+            and in_merge == auth_merge
+            and in_kind == auth_kind
+            and in_limit >= auth_limit
+        )
+    return False
 
 
 def _path_within_workspace(path: Any, workspace: str = '') -> bool:
@@ -760,6 +902,54 @@ def _in_flight_call(candidate: ap.CandidateFacts) -> Mapping[str, Any] | None:
     return None
 
 
+def _workspace_write_paths(paths: Sequence[str], workspace: str, *, files_only: bool = False) -> tuple[str, ...]:
+    """Filter eBPF write paths to deduplicated workspace writes (dropping /tmp, ~/.pyxbld, and dir entries for files)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for path in paths:
+        if not isinstance(path, str) or not path or '\x00' in path:
+            continue
+        if files_only and path.endswith('/'):
+            continue
+        if workspace:
+            if not is_workspace_write(path, workspace):
+                continue
+        elif is_scratch_write(path, workspace):
+            continue
+        if path not in seen:
+            seen.add(path)
+            out.append(path)
+    return tuple(out)
+
+
+def _valid_reuse_sources(
+    reuse: ap.ToolReuse,
+    own_branch_id: str,
+    reused_source_actions: Sequence[str] = (),
+) -> bool:
+    """Mirror Rust ToolReuse::valid_sources and reject self-branch or already-reused own actions."""
+    if not reuse.sources:
+        return False
+    reused_own = set(reused_source_actions)
+    seen: set[tuple[str, str]] = set()
+    for src in reuse.sources:
+        aid = src.action_id
+        if not isinstance(aid, str) or not aid.strip():
+            return False
+        bid = src.branch_id
+        if bid is not None and not bid.strip():
+            return False
+        if own_branch_id and bid == own_branch_id:
+            return False
+        resolved_branch = bid if bid is not None else own_branch_id
+        if (resolved_branch, aid) in seen:
+            return False
+        seen.add((resolved_branch, aid))
+        if bid is None and aid in reused_own:
+            return False
+    return True
+
+
 def _effective_authority_writes(
     authority_suffix: ap.AuthoritySuffix,
     unchanged_overlaps: ap.UnchangedOverlaps,
@@ -770,8 +960,8 @@ def _effective_authority_writes(
         return ()
     unchanged = set(unchanged_overlaps.files) | set(unchanged_overlaps.dirs)
     return tuple(
-        p for p in writes.paths
-        if not is_scratch_write(p, workspace) and p not in unchanged
+        p for p in _workspace_write_paths(writes.paths, workspace)
+        if p not in unchanged
     )
 
 
@@ -835,6 +1025,18 @@ def _match_single_source_exact_or_pipe(
                     sources=(ref,),
                     target_action_id=target_id,
                     arguments={'command': pipe_filter},
+                    output_position='pipe',
+                )
+        src_slice = _parse_trailing_slice(src_cmd, workspace)
+        tgt_slice = _parse_trailing_slice(tgt_cmd, workspace)
+        if src_slice is not None and tgt_slice is not None:
+            src_base, src_merge, src_kind, src_limit, _ = src_slice
+            tgt_base, tgt_merge, tgt_kind, tgt_limit, tgt_filter = tgt_slice
+            if src_base == tgt_base and src_merge == tgt_merge and src_kind == tgt_kind and src_limit >= tgt_limit:
+                return ap.ToolReuse(
+                    sources=(ref,),
+                    target_action_id=target_id,
+                    arguments={'command': tgt_filter},
                     output_position='pipe',
                 )
     return None
@@ -1102,8 +1304,8 @@ def _match_tool_reuse(
         write_rec = next((entry for entry in action_writes.by_action if entry.action_id == aid), None)
         raw_pub = write_rec.published_paths if write_rec is not None else action_writes.published_paths
         raw_unpub = write_rec.unpublished_paths if write_rec is not None else action_writes.unpublished_paths
-        pub_writes = tuple(p for p in raw_pub if not is_scratch_write(p, workspace))
-        unpub_writes = tuple(p for p in raw_unpub if not is_scratch_write(p, workspace))
+        pub_writes = _workspace_write_paths(raw_pub, workspace, files_only=True)
+        unpub_writes = _workspace_write_paths(raw_unpub, workspace)
         v_effect = (
             (write_rec is None or not write_rec.truncated)
             and not unpub_writes
@@ -1115,12 +1317,15 @@ def _match_tool_reuse(
             own_clean_readonly = not pub_writes and cand_tool.tool_name not in EDIT_TOOLS
 
     # Build eligible cross-turn pooled sources (session_reusable_tools + sibling_reusable_tools).
+    # Never include the candidate's own branch here: own actions go exclusively through `own_source`
+    # (`branch_id=None`), avoiding duplicate self-sources or reviving already-reused own actions.
+    own_branch_id = candidate.branch.branch_id
     pooled_sources: list[tuple[ap.ToolRecord, str]] = []
     if not effective_writes:
         seen_pooled: set[tuple[str, str]] = set()
         for raw in (*(candidate.sibling_reusable_tools or ()), *(candidate.session_reusable_tools or ())):
             bid = raw.get('branch_id')
-            if not isinstance(bid, str) or not bid.strip():
+            if not isinstance(bid, str) or not bid.strip() or (own_branch_id and bid == own_branch_id):
                 continue
             rec = ap.ToolRecord._from_raw(raw)
             if not rec.action_id or (bid, rec.action_id) in seen_pooled:
@@ -1179,7 +1384,7 @@ def _match_tool_reuse(
                 if matched_reuse is not None:
                     break
 
-        if matched_reuse is not None:
+        if matched_reuse is not None and _valid_reuse_sources(matched_reuse, own_branch_id, candidate.reused_source_actions):
             reusable_list.append(matched_reuse)
             claimed.add(target)
 
@@ -1209,7 +1414,9 @@ def _match_tool_reuse(
                     break
                 if (
                     in_name == 'bash' and t_name == 'bash'
+                    and _same_shell_context(in_args, t_args)
                     and covers_verification(str(in_args.get('command') or ''), str(t_args.get('command') or ''), workspace)
+                    and _in_flight_output_compatible(str(in_args.get('command') or ''), str(t_args.get('command') or ''), workspace)
                 ):
                     details['wait_for_tool'] = True
                     break
@@ -1316,6 +1523,8 @@ def dispose_runahead(
             for reuse in entry.match.reusable_tools:
                 target = reuse.target_action_id
                 if target in already_claimed:
+                    continue
+                if not _valid_reuse_sources(reuse, entry.branch_id, entry.candidate.reused_source_actions):
                     continue
                 if any(source.branch_id is None and source.action_id in conflicted_ids for source in reuse.sources):
                     continue

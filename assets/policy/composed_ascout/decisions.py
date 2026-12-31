@@ -8,7 +8,7 @@ from typing import Any
 import ascout_policy as ap
 from ascout_policy.readonly_salvage import ReadonlySalvageBatch
 
-from tomasullm_runahead import TOMASULLM_RUNAHEAD, dispatch_weight
+from tomasullm_runahead import TOMASULLM_RUNAHEAD, _valid_reuse_sources, dispatch_weight
 
 SPECAGENT_COW = 'specagent_cow'
 PENDING_CRITICAL_KEY = 'composed_pending_critical'
@@ -218,6 +218,8 @@ def global_dispose(
             already_claimed = claimed_targets | set(cand.candidate.claimed_targets)
             for reuse in (local.reuse_tool_result or ()):
                 if reuse.target_action_id in already_claimed:
+                    continue
+                if not _valid_reuse_sources(reuse, cand.branch_id, cand.candidate.reused_source_actions):
                     continue
                 if any(
                     src.branch_id is None and cand.conflicts_with_writer(src.action_id, writer_branch_id)
