@@ -2435,4 +2435,44 @@ pub(super) mod delivery_tests {
             assert!(tree.progress(&caps).unwrap().operations.iter().any(|(_, op)| matches!(op, ControlOperation::Establish(_))));
         }
     }
+
+    #[test]
+    fn simulated_tool_resolution_marks_speculation_skipped() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.set_execution_id("task-1".into()).unwrap();
+        tree.create_authority("authority", "").unwrap();
+        let cand = candidate(&mut tree, "model-1");
+        let req = crate::control_plane::gateway::agent::protocol::BeforeActionRequest {
+            task_id: "task-1".into(),
+            policy_digest: None,
+            branch_id: cand.clone(),
+            action_id: "pred-cand-0".into(),
+            action_kind: ActionKind::ToolExecution,
+            name: "update_reservation_flights".into(),
+            arguments: json!({"reservation_id": "R1"}),
+            checkpoint: Some(json!({"kind": "checkpoint", "adapter": "pi", "opaqueId": "c:0"})),
+            workspace: None,
+            collect_yield: false,
+            admit: true,
+            timestamp_ms: 10,
+        };
+        let (work_id, _) = tree.before_action(req).unwrap().operations.pop().unwrap();
+        let actions = tree
+            .complete_work(
+                work_id,
+                Ok(ControlResult::BeforeAction(
+                    crate::control_plane::speculative_tree::actions::BeforeActionOutcome::Simulate,
+                )),
+            )
+            .unwrap();
+        let [AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }] =
+            actions.commands.as_slice()
+        else {
+            panic!("expected single ResolvePending for simulated tool, got {:?}", actions.commands);
+        };
+        assert_eq!(branch_id, &cand);
+        assert_eq!(operation_id, "pred-cand-0");
+        assert_eq!(outcome["phase"], "simulate");
+        assert_eq!(outcome["speculation_skipped"], true);
+    }
 }

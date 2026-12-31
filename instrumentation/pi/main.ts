@@ -998,16 +998,18 @@ function install(session,branch) {
 async function runCheckpointTools(session, branch, assistant) {
     const {runToolCall} = require(resolve(root, 'packages/agent/src/index.ts'));
     const controller = new AbortController();
+    continuations.set(branch, controller);
     try {
         const calls = assistant.content.filter(part => part.type === 'toolCall');
         await Promise.all(calls.map(async toolCall => {
+            if (controller.signal.aborted || cancelled.has(branch) || host.closing) return;
             const outcome = await runToolCall(toolCall, {
                 tools: session.agent.state.tools, assistantMessage: assistant,
                 context: {messages: session.messages, tools: session.agent.state.tools},
                 signal: controller.signal, beforeToolCall: session.agent.beforeToolCall,
                 afterToolCall: session.agent.afterToolCall,
             });
-            if (controller.signal.aborted) return;
+            if (controller.signal.aborted || cancelled.has(branch) || host.closing) return;
             const message = {role: 'toolResult', toolCallId: toolCall.id, toolName: toolCall.name,
                 content: outcome.result.content, isError: outcome.isError, timestamp: Date.now()};
             const entry = tree.append(branch, message);
@@ -1015,8 +1017,9 @@ async function runCheckpointTools(session, branch, assistant) {
             session.agent.state.messages = tree.context(branch).messages;
             await report({message: 'transcript', branch_id: branch, entry: message, session_entry_id: entry});
         }));
-        if (!controller.signal.aborted) await continueSession(session);
+        if (!controller.signal.aborted && !cancelled.has(branch) && !host.closing) await continueSession(session);
     } finally {
+        if (continuations.get(branch) === controller) continuations.delete(branch);
     }
 }
 
@@ -1482,11 +1485,11 @@ async function handle(command) {
         case 'resolve_pending': {
             if (['suspend', 'deny', 'reuse_model_output'].includes(command.outcome?.phase)) return;
             if(command.outcome===undefined)return;
-            if(command.outcome?.phase==='execute'){
+            if(command.outcome?.phase==='execute' || command.outcome?.phase==='simulate'){
                 const actionKey=key(branch,command.operation_id);
                 const checkpoint=checkpoints.get(actionKey);
-                if(checkpoint&&command.outcome.speculation_skipped)checkpoint.speculationSkipped=true;
-                if(!command.outcome.fork_trigger)actions.release(branch, command.operation_id);
+                if(checkpoint&&(command.outcome.speculation_skipped || command.outcome.phase==='simulate'))checkpoint.speculationSkipped=true;
+                if(command.outcome.phase==='execute' && !command.outcome.fork_trigger)actions.release(branch, command.operation_id);
                 return;
             }
             if (command.outcome?.phase === 'continue' || command.outcome?.phase === 'notify') {

@@ -558,10 +558,10 @@ const driver: ProductDriver = {
             case 'pause': case 'resume': case 'local_policy': return;
             case 'resolve_pending': {
                 const outcome = command.outcome as { phase: string; notification?: unknown; yield_candidate?: string; speculation_skipped?: boolean; fork_trigger?: unknown } | undefined;
-                if (outcome?.phase === 'execute' && command.operation_id) {
+                if ((outcome?.phase === 'execute' || outcome?.phase === 'simulate') && command.operation_id) {
                     const cp = branch?.checkpoints.get(command.operation_id);
-                    if (cp && outcome.speculation_skipped) cp.speculationSkipped = true;
-                    if (!outcome.fork_trigger) access.actions.release(id, command.operation_id);
+                    if (cp && (outcome.speculation_skipped || outcome.phase === 'simulate')) cp.speculationSkipped = true;
+                    if (outcome.phase === 'execute' && !outcome.fork_trigger) access.actions.release(id, command.operation_id);
                 }
                 if (branch && (outcome?.phase === 'continue' || outcome?.phase === 'notify')) {
                     if (outcome.yield_candidate) yieldCandidates.set(outcome.yield_candidate, id);
