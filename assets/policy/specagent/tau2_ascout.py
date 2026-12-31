@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import json
+import re
 from typing import Any
 
 import ascout_policy as ap
@@ -53,6 +54,65 @@ def _effective_config(config: Mapping[str, Any]) -> dict[str, Any]:
 def _is_simulated(record: Any) -> bool:
     evidence = record.get('evidence') if isinstance(record, Mapping) else getattr(record, 'evidence', None)
     return isinstance(evidence, Mapping) and evidence.get('simulated') is True
+
+
+def _extract_verdict_json(raw: Any) -> str:
+    """Extract the first JSON object from verifier output, tolerating trailing prose/fences."""
+    text = raw.get('text', raw.get('output_text', raw.get('content', raw.get('result', '')))) if isinstance(raw, Mapping) else raw
+    if isinstance(text, Mapping):
+        text = text.get('text', text.get('content', text.get('output_text', '')))
+    if isinstance(text, list):
+        text = ''.join(str(x.get('text', '')) for x in text if isinstance(x, Mapping))
+    stripped = str(text).strip()
+    if '```' in stripped:
+        fenced = re.search(r'```(?:json)?\s*(.*?)```', stripped, re.DOTALL)
+        if fenced:
+            stripped = fenced.group(1).strip()
+    start = stripped.find('{')
+    if start < 0:
+        raise ValueError('verdict is not a JSON object')
+    decoder = json.JSONDecoder()
+    dropped_replacement = False
+    try:
+        value, _ = decoder.raw_decode(stripped, start)
+    except json.JSONDecodeError:
+        matches = list(re.finditer(r',\s*"replacement_action"\s*:', stripped[start:]))
+        if not matches:
+            raise
+        value, _ = decoder.raw_decode(stripped[start:start + matches[-1].start()] + '}', 0)
+        dropped_replacement = True
+    if not isinstance(value, dict):
+        raise ValueError('verdict is not a JSON object')
+    if dropped_replacement:
+        value.pop('replacement_action', None)
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _action_signature(action: Any) -> tuple[str, str] | None:
+    name = base._tool_name(action)
+    if not name:
+        return None
+    try:
+        return (name, json.dumps(dict(base._args(action)), sort_keys=True, separators=(',', ':'), ensure_ascii=False))
+    except (TypeError, ValueError):
+        return None
+
+
+def _executed_action_signatures(history: Sequence[Any], accepted_results: Sequence[Any]) -> set[tuple[str, str]]:
+    sigs: set[tuple[str, str]] = set()
+    for record in (*history, *accepted_results):
+        if getattr(record, 'kind', '') == 'model_inference':
+            continue
+        raw_status = getattr(record, 'status', None) if not isinstance(record, Mapping) else record.get('status')
+        status = raw_status.value if isinstance(raw_status, ap.ActionStatus) else (str(raw_status) if raw_status is not None else 'succeeded')
+        raw_err = getattr(record, 'is_error', None) if not isinstance(record, Mapping) else record.get('is_error')
+        is_error = bool(raw_err) if raw_err is not None else (status == 'failed')
+        if is_error or status == 'failed':
+            continue
+        sig = _action_signature(record)
+        if sig is not None:
+            sigs.add(sig)
+    return sigs
 
 
 def _verifier_prompt(
@@ -155,7 +215,7 @@ def tau2_match(
     if isinstance(thinking, str) and thinking.strip():
         request['thinking'] = thinking.strip()
     try:
-        verdict = base._verdict(capabilities.model_complete(request), n)
+        verdict = base._verdict(_extract_verdict_json(capabilities.model_complete(request)), n)
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         verdict = {'accepted_steps': 0, 'reason': f'Invalid verifier verdict: {exc}', 'replacement_action': None}
     verdict.update({
@@ -165,6 +225,14 @@ def tau2_match(
 
     if n > 0 and verdict['accepted_steps'] == n:
         return ap.Match.compatible(verdict)
+    # Drop replacement_action if it repeats an already-succeeded call in history or accepted prefix.
+    replacement = verdict.get('replacement_action')
+    if replacement is not None:
+        accepted_prefix = tool_results[:min(verdict['accepted_steps'], executed_count)]
+        repl_sig = _action_signature(replacement)
+        if repl_sig is not None and repl_sig in _executed_action_signatures(history, accepted_prefix):
+            verdict['replacement_action'] = None
+            verdict['dropped_duplicate_replacement'] = True
     # Never salvage unverified simulated mutations: cap accepted_steps at the leading
     # non-simulated prefix so sibling `base.dispose` salvages only safe read steps.
     salvage_count = 0
