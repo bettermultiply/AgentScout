@@ -87,6 +87,13 @@ pub enum ControlOperation {
     SuspendAcceptance(String),
     ResumeAcceptance(String),
     Promote(String, Box<AcceptanceRequest>),
+    ObserveEffect {
+        branch_id: String,
+        action_id: String,
+        tool: String,
+        arguments: Value,
+        result: Value,
+    },
     Cleanup(String),
     DiscardDeferredFork(String),
     Rebalance,
@@ -114,7 +121,7 @@ impl ControlOperation {
             Self::Establish(command) => Some(command.branch_id()),
             Self::Dispose(_, entries) => (entries.len() == 1).then(|| entries[0].as_str()),
             Self::SessionToolMatch(id, _) | Self::Match(id) | Self::SuspendAcceptance(id) | Self::ResumeAcceptance(id)
-            | Self::Promote(id, _) | Self::Cleanup(id) => {
+            | Self::Promote(id, _) | Self::ObserveEffect { branch_id: id, .. } | Self::Cleanup(id) => {
                 Some(id)
             }
         }
@@ -1120,6 +1127,16 @@ impl SpeculativeTree {
             ControlOperation::Promote(candidate, record) => {
                 self.complete_promote(candidate, record, result, &mut actions)?;
             }
+            ControlOperation::ObserveEffect { branch_id, action_id, .. } => {
+                if let Err(reason) = result {
+                    actions.records.push(json!({
+                        "message": "runtime_operation_failed",
+                        "branch_id": branch_id,
+                        "action_id": action_id,
+                        "reason": reason,
+                    }));
+                }
+            }
             ControlOperation::Cleanup(branch) => {
                 self.complete_cleanup(
                     &branch,
@@ -1301,7 +1318,11 @@ impl SpeculativeTree {
                         "fork_at": self.branches[&child].execution_position.transcript_index
                     }));
                     self.record_runtime_state(&child, RuntimeExecutionState::EnvironmentRequested)?;
-                    self.schedule(ControlOperation::Establish(Box::new(command)), actions);
+                    if self.has_pending_effect_observation() {
+                        self.pending_establishments.push(command);
+                    } else {
+                        self.schedule(ControlOperation::Establish(Box::new(command)), actions);
+                    }
                 }
             }
             Err(error) => {
@@ -2677,7 +2698,9 @@ impl SpeculativeTree {
                 actions.commands.extend(self.cancel_acceptance(&candidate, "Execution interrupted before acceptance")?);
                 return Ok(());
             }
-            AcceptanceStage::Preparing { request, acknowledged: true } => {
+            AcceptanceStage::Preparing { request, acknowledged: true }
+                if !self.has_pending_effect_observation() =>
+            {
                 pending.stage = AcceptanceStage::Applying;
                 self.schedule(ControlOperation::Promote(candidate.clone(), request), actions);
             }
@@ -2738,10 +2761,11 @@ impl SpeculativeTree {
                     {
                         return false;
                     }
-                    if self.work_operations().any(|work| {
-                        matches!(work, ControlOperation::Match(id) if id == sibling)
-                            || matches!(work, ControlOperation::Establish(cmd) if cmd.branch_id() == sibling)
-                    }) {
+                    if self.has_pending_establish(sibling)
+                        || self.work_operations().any(|work| {
+                            matches!(work, ControlOperation::Match(id) if id == sibling)
+                        })
+                    {
                         return true;
                     }
                     if !branch.yielded {
@@ -2800,17 +2824,60 @@ impl SpeculativeTree {
     }
 
     pub fn pending_work(&self) -> bool {
-        !self.pending_work.is_empty()
+        !self.pending_work.is_empty() || !self.pending_establishments.is_empty()
     }
 
-    pub fn progress(&mut self, _capabilities: &RuntimeCapabilities) -> io::Result<ControlActions> {
+    pub(super) fn has_pending_establish(&self, branch_id: &str) -> bool {
+        self.pending_establishments
+            .iter()
+            .any(|cmd| cmd.branch_id() == branch_id)
+            || self.work_operations().any(|work| {
+                matches!(work, ControlOperation::Establish(cmd) if cmd.branch_id() == branch_id)
+            })
+    }
+
+    pub(super) fn has_pending_effect_observation(&self) -> bool {
+        !self.pending_effect_observations.is_empty()
+            || self
+                .work_operations()
+                .any(|work| matches!(work, ControlOperation::ObserveEffect { .. }))
+    }
+
+    pub fn progress(&mut self, capabilities: &RuntimeCapabilities) -> io::Result<ControlActions> {
         let mut actions = ControlActions {
             commands: self.check_command_deadlines()?,
             ..Default::default()
         };
+        let observations: Vec<_> = self.pending_effect_observations.drain(..).collect();
+        if capabilities.effect_protection.eec {
+            for observed in observations {
+                self.schedule(
+                    ControlOperation::ObserveEffect {
+                        branch_id: observed.branch_id,
+                        action_id: observed.action_id,
+                        tool: observed.tool,
+                        arguments: observed.arguments,
+                        result: observed.result,
+                    },
+                    &mut actions,
+                );
+            }
+        }
         if self.is_stopping() {
+            self.pending_establishments.clear();
             actions.commands.extend(self.shutdown_cleanup()?);
         } else {
+            if !self.has_pending_effect_observation() {
+                for command in std::mem::take(&mut self.pending_establishments) {
+                    if self
+                        .branches
+                        .get(command.branch_id())
+                        .is_some_and(|branch| !branch.status.is_discarded())
+                    {
+                        self.schedule(ControlOperation::Establish(Box::new(command)), &mut actions);
+                    }
+                }
+            }
             self.progress_acceptance(&mut actions)?;
         }
         if self.task_finishing() && !self.authority_running() && !self.acceptance_busy() {

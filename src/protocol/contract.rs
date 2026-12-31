@@ -186,6 +186,12 @@ pub enum Operation {
     EstablishEnvironment,
     BindEffectRules { branch_id: String, rules: DomainEffectRules },
     CommitEffects { receipt: Option<crate::runtime::eec::ReplayReceipt> },
+    ObserveEffect {
+        action_id: String,
+        tool: String,
+        arguments: Value,
+        result: Value,
+    },
     LaunchAgent {
         agent: AgentLaunch,
     },

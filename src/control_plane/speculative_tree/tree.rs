@@ -251,10 +251,7 @@ impl SpeculativeTree {
         if branch.cleanup_state == CleanupState::Pending
             && self.agent_cleanup_confirmed(branch)
             && (branch.execution_state.runtime == RuntimeExecutionState::Cleaned
-                || (branch.environment_id.is_none()
-                    && !self.work_operations().any(|work| {
-                        matches!(work, ControlOperation::Establish(cmd) if cmd.branch_id() == id)
-                    })))
+                || (branch.environment_id.is_none() && !self.has_pending_establish(id)))
         {
             self.change_cleanup_state(id, CleanupState::Done, "Branch resources released")?;
         }

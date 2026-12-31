@@ -549,11 +549,8 @@ impl SpeculativeTree {
             let chance = self.chance(&id)?;
             let mark_needed = self.work_operations().any(|work| {
                 work.references_chance(&id, &self.branches)
-                    || matches!(work, ControlOperation::Establish(command) if matches!(
-                        command.as_ref(),
-                        AgentCommand::StartCandidate { branch_id, .. } if chance.branch_ids.contains(branch_id)
-                    ))
-            }) || chance.branch_ids.iter().any(|branch_id| {
+            }) || chance.branch_ids.iter().any(|branch_id| self.has_pending_establish(branch_id))
+                || chance.branch_ids.iter().any(|branch_id| {
                     self.branches.get(branch_id).is_some_and(|branch| {
                         (branch.status.is_live_candidate() || branch.status == BranchStatus::Promoting)
                             && branch.environment_id.is_none()
@@ -576,11 +573,8 @@ impl SpeculativeTree {
                     || self.work_operations().any(|work| {
                         work.references_chance(&id, &self.branches)
                             || matches!(work, ControlOperation::Select(ids) if ids.iter().any(|cid| cid == &id))
-                            || matches!(work, ControlOperation::Establish(command) if matches!(
-                                command.as_ref(),
-                                AgentCommand::StartCandidate { branch_id, .. } if chance.branch_ids.contains(branch_id)
-                            ))
                     })
+                    || chance.branch_ids.iter().any(|branch_id| self.has_pending_establish(branch_id))
                     || chance.branch_ids.iter().any(|branch_id| {
                         self.branches.get(branch_id).is_some_and(|branch| {
                             (branch.status.is_live_candidate() || branch.status == BranchStatus::Promoting)

@@ -177,6 +177,15 @@ pub(super) struct DeferredAdmit {
     pub admitted: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ObservedEffect {
+    pub branch_id: String,
+    pub action_id: String,
+    pub tool: String,
+    pub arguments: Value,
+    pub result: Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PendingDeferredFork {
     pub rule_name: String,
@@ -837,6 +846,10 @@ pub struct SpeculativeTree {
     pub(super) deferred_admits: BTreeMap<(String, String), DeferredAdmit>,
     #[serde(skip)]
     pub(super) pending_deferred_forks: BTreeMap<(String, String), PendingDeferredFork>,
+    #[serde(skip)]
+    pub(super) pending_effect_observations: Vec<ObservedEffect>,
+    #[serde(skip)]
+    pub(super) pending_establishments: Vec<AgentCommand>,
 }
 
 impl SpeculativeTree {
@@ -894,6 +907,8 @@ impl SpeculativeTree {
             tree_usage: TreeUsageTotals::default(),
             deferred_admits: BTreeMap::new(),
             pending_deferred_forks: BTreeMap::new(),
+            pending_effect_observations: Vec::new(),
+            pending_establishments: Vec::new(),
         }
     }
 

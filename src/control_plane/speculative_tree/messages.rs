@@ -540,6 +540,24 @@ impl SpeculativeTree {
         let mut pending_commands = Vec::new();
         match (action_kind, status) {
             (ActionKind::ToolExecution, status) => {
+                if status == ActionStatus::Succeeded
+                    && self.authority_branch_id.as_deref() == Some(branch_id.as_str())
+                    && evidence.as_ref().and_then(|v| v.get("simulated")).and_then(Value::as_bool) != Some(true)
+                    && evidence.as_ref().and_then(|v| v.get("reused_tool_result")).and_then(Value::as_bool) != Some(true)
+                    && let Some(action) = self.branches.get(&branch_id).and_then(|b| b.active_actions.get(&action_id))
+                {
+                    self.pending_effect_observations.push(ObservedEffect {
+                        branch_id: branch_id.clone(),
+                        action_id: action_id.clone(),
+                        tool: action.name.clone(),
+                        arguments: action
+                            .arguments
+                            .clone()
+                            .or_else(|| result.get("arguments").cloned())
+                            .unwrap_or_else(|| serde_json::json!({})),
+                        result: result.clone(),
+                    });
+                }
                 self.handle_tool_outcome(
                     &branch_id,
                     &action_id,
@@ -2368,5 +2386,53 @@ pub(super) mod delivery_tests {
         assert_eq!(record["validation_id"], 18);
         assert_eq!(record["target_action_id"], json!(operation_id));
         assert_eq!(record["part"]["model_action_id"], "held-model-action");
+    }
+
+    #[test]
+    fn candidate_establish_waits_for_pending_authority_observe_effect() {
+        for observe_result in [Ok(ControlResult::Completed), Err("observe failed".into())] {
+            let mut tree = SpeculativeTree::new("agent".into());
+            tree.set_execution_id("task-1".into()).unwrap();
+            tree.create_authority("authority", "").unwrap();
+            tree.bind_environment("authority", "env-auth".into()).unwrap();
+            tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+            tree.handle_message(AgentMessage::ActionStarted {
+                task_id: "task-1".into(), branch_id: "authority".into(), action_id: "tool-1".into(),
+                action_kind: ActionKind::ToolExecution, name: "cancel_reservation".into(),
+                parent_action_id: None, arguments: json!({"reservation_id": "R1"}), checkpoint: None, timestamp_ms: 1,
+            }).unwrap();
+            tree.handle_message(AgentMessage::ActionFinished {
+                task_id: "task-1".into(), branch_id: "authority".into(), action_id: "tool-1".into(),
+                action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+                result: json!({"is_error": false}), evidence: None, timestamp_ms: 2,
+            }).unwrap();
+
+            let mut caps = crate::protocol::contract::RuntimeCapabilities::default();
+            caps.effect_protection.eec = true;
+            let observe_id = tree.progress(&caps).unwrap().operations.iter()
+                .find_map(|(id, op)| matches!(op, ControlOperation::ObserveEffect { .. }).then_some(*id))
+                .expect("expected ObserveEffect");
+
+            tree.register_action("authority", "model-2".into(), ActionRecord {
+                action_kind: ActionKind::ModelInference, name: "model".into(),
+                parent_action_id: None, arguments: None, started_at_ms: Some(3), progress: None,
+            }).unwrap();
+            let chance_id = tree.admit_chance("authority", "model-2", "model", None, json!({}), None, Some(3)).unwrap();
+            tree.change_chance_stage(&chance_id, ChanceStage::Running, "Selected").unwrap();
+            let mut predict_actions = ControlActions::default();
+            tree.schedule(ControlOperation::Predict(ToolPending {
+                chance_id, branch_id: "authority".into(), operation_id: "model-2".into(),
+                tool_name: "model".into(), arguments: json!({}),
+            }), &mut predict_actions);
+            let after_predict = tree.complete_work(
+                predict_actions.operations[0].0,
+                Ok(ControlResult::Predictions(vec![json!({"kind": "model_output"})])),
+            ).unwrap();
+            assert!(!after_predict.operations.iter().any(|(_, op)| matches!(op, ControlOperation::Establish(_))));
+            assert!(!tree.progress(&caps).unwrap().operations.iter().any(|(_, op)| matches!(op, ControlOperation::Establish(_))));
+
+            tree.complete_work(observe_id, observe_result).unwrap();
+            assert!(tree.progress(&caps).unwrap().operations.iter().any(|(_, op)| matches!(op, ControlOperation::Establish(_))));
+        }
     }
 }
