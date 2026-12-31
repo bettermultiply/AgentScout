@@ -481,4 +481,105 @@ for line in sys.stdin:
         };
         assert!(report.error.as_deref().is_some_and(|e| e.contains("diverged")));
     }
+
+    #[test]
+    fn stdio_adapter_runs_tau2_airline_end_to_end_under_seccomp() {
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tools/tau2-bench/tau2_eec_adapter.py");
+        assert!(script.is_file(), "missing {}", script.display());
+        let adapter = StdioAdapter::spawn(&ServiceAdapterConfig {
+            id: "tau2-airline".into(),
+            command: "/usr/bin/python3".into(),
+            args: vec![
+                script.to_string_lossy().into_owned(),
+                "--domain".into(),
+                "airline".into(),
+            ],
+            timeout_ms: 5000,
+        })
+        .expect("spawn tau2_eec_adapter.py under disable_sockets seccomp");
+
+        let coordinator = Coordinator::default();
+        coordinator
+            .register("tau2-airline".into(), Box::new(adapter))
+            .expect("register tau2-airline adapter");
+
+        coordinator.fork(None, "auth").expect("fork auth");
+        coordinator.fork(Some("auth"), "branch-stale").expect("fork stale");
+        let _ = coordinator
+            .simulate(
+                "branch-stale",
+                Invocation::Tool {
+                    action_id: "a-stale".into(),
+                    tool: "cancel_reservation".into(),
+                    arguments: json!({"reservation_id": "RES001"}),
+                },
+            )
+            .expect("simulate stale cancel");
+
+        // Direct authority mutation via observe updates baseline & invalidates stale branch.
+        coordinator
+            .observe(
+                Invocation::Tool {
+                    action_id: "auth-bag".into(),
+                    tool: "update_reservation_baggages".into(),
+                    arguments: json!({
+                        "reservation_id": "RES001",
+                        "total_baggages": 2,
+                        "nonfree_baggages": 1,
+                        "payment_id": "gift_card_2001"
+                    }),
+                },
+                json!({"is_error": false}),
+            )
+            .expect("observe authority baggage update");
+
+        // Stale branch rejects cleanly with conflict WITHOUT killing the adapter process.
+        let CommitProgress::Finished { report: stale_report } =
+            coordinator.commit("branch-stale", None).expect("commit stale")
+        else {
+            panic!("expected conflict report");
+        };
+        assert!(stale_report.error.is_some());
+
+        // New branch forked from auth sees the observed baggage update (2) and commits cleanly.
+        coordinator.fork(Some("auth"), "branch-fresh").expect("fork fresh");
+        let read = coordinator
+            .simulate(
+                "branch-fresh",
+                Invocation::Tool {
+                    action_id: "a-read".into(),
+                    tool: "get_reservation_details".into(),
+                    arguments: json!({"reservation_id": "RES001"}),
+                },
+            )
+            .expect("read post-observe reservation");
+        assert_eq!(read.result["details"]["value"]["total_baggages"], json!(2));
+
+        let sim_cancel = coordinator
+            .simulate(
+                "branch-fresh",
+                Invocation::Tool {
+                    action_id: "a-cancel".into(),
+                    tool: "cancel_reservation".into(),
+                    arguments: json!({"reservation_id": "RES001"}),
+                },
+            )
+            .expect("simulate cancel on fresh branch");
+        let CommitProgress::Replay { op_id, tool, .. } =
+            coordinator.commit("branch-fresh", None).expect("commit fresh")
+        else {
+            panic!("expected Replay progress");
+        };
+        assert_eq!(op_id, sim_cancel.op_id);
+        assert_eq!(tool, "cancel_reservation");
+        let CommitProgress::Finished { report } = coordinator
+            .commit("branch-fresh", Some(ReplayReceipt { op_id: op_id.clone(), error: None }))
+            .expect("finish fresh commit")
+        else {
+            panic!("expected Finished progress");
+        };
+        assert_eq!(report.error, None);
+        assert_eq!(report.committed_ops, vec![op_id]);
+    }
 }
