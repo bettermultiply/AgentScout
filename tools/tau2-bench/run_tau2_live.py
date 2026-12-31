@@ -192,11 +192,21 @@ def stage_policy(
         for rule in data.get("rules") or ():
             if not isinstance(rule, dict):
                 continue
+            predict = rule.get("predict")
+            if isinstance(predict, dict) and isinstance(predict.get("draft"), dict):
+                predict["draft"]["candidate_guidance"] = (
+                    "Advance the τ²-Bench Airline/Retail customer request normally using the available domain tools. "
+                    "Read-only queries execute speculatively; any state-changing action will be intercepted for Strong review automatically."
+                )
             for section in ("effect", "match"):
                 block = rule.get(section)
                 if isinstance(block, dict) and isinstance(block.get("policy_config"), dict):
                     block["policy_config"]["adapter"] = "tau2"
                     block["policy_config"]["hold_final_answer"] = False
+                    ro = list(block["policy_config"].get("readonly_tools") or [])
+                    if "calculate" not in ro:
+                        ro.append("calculate")
+                        block["policy_config"]["readonly_tools"] = ro
                     # Ensure coding fs writes cannot escape during tau2 runs.
                     if section == "effect":
                         block.setdefault("fs_write", "deny")
@@ -523,14 +533,21 @@ class OpenAIUserSimulator:
 
 
 def _extract_assistant_texts(conversation: Any) -> list[str]:
-    """Extract ordered assistant text messages from AScout's `/conversation` payload."""
+    """Extract ordered assistant text messages from AScout's `/conversation` payload.
+
+    Combines `inherited` (parent lineage messages before promotion) and `messages`
+    (messages on the active authority branch) so assistant history stays monotonic
+    across branch promotions.
+    """
     if isinstance(conversation, dict):
-        entries = (
+        inherited = conversation.get("inherited")
+        own = (
             conversation.get("messages")
             or conversation.get("entries")
             or conversation.get("conversation")
             or []
         )
+        entries = [*(inherited if isinstance(inherited, list) else []), *(own if isinstance(own, list) else [])]
     elif isinstance(conversation, list):
         entries = conversation
     else:
@@ -559,7 +576,7 @@ def _extract_assistant_texts(conversation: Any) -> list[str]:
 
 
 def extract_ascout_metrics(events_path: Path) -> dict[str, Any]:
-    """Extract timing, cost, settlement, EEC, and policy_error metrics from `events.jsonl`."""
+    """Extract timing, cost, verifier, settlement, EEC, and policy_error metrics from `events.jsonl`."""
     settlements: Counter[str] = Counter()
     policy_errors = 0
     authority = "authority"
@@ -567,9 +584,13 @@ def extract_ascout_metrics(events_path: Path) -> dict[str, Any]:
     authority_tool_calls = 0
     authority_model_ms = 0
     authority_tool_ms = 0
+    verifier_calls = 0
+    verifier_ms = 0
     candidate_starts = 0
     simulated_tools = 0
     eec_commits = 0
+    eec_committed_ops = 0
+    eec_replay_effects = 0
     eec_discards = 0
     cost_usd = 0.0
     starts: dict[tuple[str, str], tuple[str, int]] = {}
@@ -585,11 +606,14 @@ def extract_ascout_metrics(events_path: Path) -> dict[str, Any]:
             except json.JSONDecodeError:
                 continue
             obs = ev.get("observation") if isinstance(ev.get("observation"), dict) else {}
-            msg = ev.get("message") or obs.get("event")
+            raw_msg = ev.get("message")
+            msg = raw_msg or obs.get("event")
             branch = ev.get("branch_id") or obs.get("branch_id")
             ts = obs.get("timestamp_ms")
             if ts is None:
                 ts = ev.get("timestamp_ms")
+            if ts is None:
+                ts = ev.get("t_ms")
             if isinstance(ts, (int, float)):
                 ts_int = int(ts)
                 first_ts = ts_int if first_ts is None else min(first_ts, ts_int)
@@ -597,14 +621,23 @@ def extract_ascout_metrics(events_path: Path) -> dict[str, Any]:
 
             if msg == "policy_error" or ev.get("policy_error") is not None:
                 policy_errors += 1
-            if msg == "branch_created" and branch and branch != authority:
+            if raw_msg == "branch_created" and branch and branch != authority:
                 candidate_starts += 1
-            if msg == "branch_promoted" and branch:
-                authority = branch
-            if msg == "branch_discarded":
+            if (raw_msg == "branch_promoted" or obs.get("event") == "authority_changed") and branch:
+                authority = str(branch)
+            if raw_msg == "branch_discarded":
                 eec_discards += 1
 
-            usage = ev.get("usage") or (ev.get("result") or {}).get("usage") if isinstance(ev.get("result"), dict) else ev.get("usage")
+            if raw_msg == "policy_model_usage":
+                verifier_calls += 1
+                if isinstance(ev.get("duration_ms"), (int, float)):
+                    verifier_ms += int(ev["duration_ms"])
+
+            usage = (
+                ev.get("usage") or (ev.get("result") or {}).get("usage")
+                if isinstance(ev.get("result"), dict)
+                else ev.get("usage")
+            )
             if isinstance(usage, dict):
                 c = usage.get("cost")
                 if isinstance(c, dict) and isinstance(c.get("total"), (int, float)):
@@ -614,9 +647,9 @@ def extract_ascout_metrics(events_path: Path) -> dict[str, Any]:
 
             action_id = ev.get("action_id")
             action_kind = ev.get("action_kind")
-            if msg == "action_started" and branch and action_id and isinstance(ts, (int, float)):
+            if raw_msg == "action_started" and branch and action_id and isinstance(ts, (int, float)):
                 starts[(str(branch), str(action_id))] = (str(action_kind or ""), int(ts))
-            elif msg == "action_finished" and branch and action_id:
+            elif raw_msg == "action_finished" and branch and action_id:
                 evidence = ev.get("evidence")
                 if isinstance(evidence, dict) and evidence.get("simulated") is True:
                     simulated_tools += 1
@@ -631,10 +664,40 @@ def extract_ascout_metrics(events_path: Path) -> dict[str, Any]:
                         authority_tool_calls += 1
                         authority_tool_ms += dur
 
-            if msg in ("effect_committed", "effects_committed"):
+            if raw_msg in ("effect_committed", "effects_committed"):
                 eec_commits += 1
 
-            # Settlement trace entries emitted by control plane
+            # Real EEC runtime_event CommitProgress payloads (replay / finished)
+            if raw_msg == "runtime_event":
+                stdout = (
+                    ((ev.get("event") or {}).get("payload") or {})
+                    .get("result", {})
+                    .get("output", {})
+                    .get("stdout")
+                )
+                if isinstance(stdout, str) and stdout.startswith("{"):
+                    try:
+                        progress = json.loads(stdout)
+                    except json.JSONDecodeError:
+                        progress = None
+                    if isinstance(progress, dict):
+                        phase = progress.get("phase")
+                        if phase == "replay":
+                            eec_replay_effects += 1
+                        elif phase == "finished" and isinstance(progress.get("report"), dict):
+                            ops = progress["report"].get("committed_ops")
+                            if isinstance(ops, list) and ops:
+                                eec_commits += 1
+                                eec_committed_ops += len(ops)
+
+            # Real control-plane settlement records (top-level line without `message`)
+            if raw_msg is None and isinstance(ev.get("disposition"), str):
+                disp = ev["disposition"]
+                settlements[disp] += 1
+                if disp == "Discard":
+                    eec_discards += 1
+
+            # Legacy/synthetic settlement trace entries
             answers = ev.get("answers") or obs.get("answers")
             if isinstance(answers, list):
                 for item in answers:
@@ -655,12 +718,16 @@ def extract_ascout_metrics(events_path: Path) -> dict[str, Any]:
         "authority_tool_calls": authority_tool_calls,
         "authority_model_seconds": round(authority_model_ms / 1000.0, 3),
         "authority_tool_seconds": round(authority_tool_ms / 1000.0, 3),
+        "verifier_calls": verifier_calls,
+        "verifier_seconds": round(verifier_ms / 1000.0, 3),
         "candidate_starts": candidate_starts,
         "cost_usd": round(cost_usd, 6),
         "settlements": dict(settlements),
         "eec": {
             "simulated_tools": simulated_tools,
             "commit_events": eec_commits,
+            "committed_ops": eec_committed_ops,
+            "replay_effects": eec_replay_effects,
             "discard_events": eec_discards,
         },
         "policy_errors": policy_errors,
@@ -671,6 +738,13 @@ def _resolve_authority_branch(control_port: int, run_id: str, fallback: str = "a
     try:
         state = http_json(control_port, f"/api/runs/{run_id}/state-event-set")
         if isinstance(state, dict):
+            events = state.get("events")
+            if isinstance(events, list):
+                for ev in reversed(events):
+                    if isinstance(ev, dict) and ev.get("event") == "authority_changed":
+                        bid = ev.get("branch_id")
+                        if isinstance(bid, str) and bid:
+                            return bid
             for key in ("authority_branch_id", "authority_branch", "authority"):
                 val = state.get(key)
                 if isinstance(val, str) and val:
@@ -868,6 +942,7 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
         extension_dir=pi_state_ext_dir,
     )
 
+    runtime_state_dir = Path(args.runtime_state_dir) if args.runtime_state_dir else (task_out / "fs-state")
     runtime_toml_path = task_out / "runtime.toml"
     runtime_toml_path.write_text(
         render_runtime_toml(
@@ -878,7 +953,7 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
             init_actions_json=init_actions_json,
             api_latency_ms=args.api_latency_ms,
             timeout_ms=max(5000, args.api_latency_ms + 3000),
-            state_dir=task_out / "fs-state",
+            state_dir=runtime_state_dir,
             enable_eec=use_eec,
         ),
         encoding="utf-8",
@@ -929,6 +1004,52 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
     if nearby_adapter.is_file():
         env.setdefault("ASCOUT_RUNTIME_ADAPTER", str(nearby_adapter.resolve()))
 
+    run_uid: int | None = None
+    run_gid: int | None = None
+    if args.run_as_uid_gid:
+        uid_s, sep, gid_s = args.run_as_uid_gid.partition(":")
+        if not sep:
+            raise ValueError("--run-as-uid-gid must be formatted as <uid>:<gid>")
+        run_uid, run_gid = int(uid_s), int(gid_s)
+        for root_dir, dirs, files in os.walk(task_out):
+            os.chown(root_dir, run_uid, run_gid)
+            for name in (*dirs, *files):
+                p = Path(root_dir) / name
+                if not p.is_symlink():
+                    os.chown(p, run_uid, run_gid)
+
+    effective_runtime_endpoint = args.runtime_endpoint
+    adapter_proc: subprocess.Popen[Any] | None = None
+    adapter_sock_path: Path | None = None
+    adapter_log: Any = None
+    adapter_uses_sudo = False
+    if not effective_runtime_endpoint and (args.runtime_adapter_sudo or args.per_task_runtime_adapter):
+        adapter_bin = str(nearby_adapter.resolve()) if nearby_adapter.is_file() else "ascout-runtime-adapter"
+        sock_dir = Path(args.runtime_socket_dir)
+        sock_dir.mkdir(parents=True, exist_ok=True)
+        adapter_sock_path = sock_dir / f"tau2-{args.domain}-{task_id}-{os.getpid()}.sock"
+        if adapter_sock_path.exists():
+            adapter_sock_path.unlink()
+        effective_runtime_endpoint = f"unix://{adapter_sock_path}"
+        adapter_log = (task_out / "runtime-adapter.log").open("wb")
+        caller_uid = run_uid if run_uid is not None else os.getuid()
+        caller_gid = run_gid if run_gid is not None else os.getgid()
+        adapter_uses_sudo = args.runtime_adapter_sudo and os.geteuid() != 0
+        adapter_cmd = [
+            *(["sudo", "-n"] if adapter_uses_sudo else []),
+            adapter_bin,
+            "--config",
+            str(runtime_toml_path.resolve()),
+            "--listen",
+            effective_runtime_endpoint,
+            "--state-dir",
+            str(runtime_state_dir.resolve()),
+            "--caller",
+            f"{caller_uid}:{caller_gid}",
+        ]
+    else:
+        adapter_cmd = None
+
     control_cmd = [
         str(args.ascout_bin),
         *([] if not args.pi_root else [str(args.pi_root)]),
@@ -943,8 +1064,8 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
         control_cmd.extend(["--model", args.model])
     if args.thinking:
         control_cmd.extend(["--thinking", args.thinking])
-    if args.runtime_endpoint:
-        control_cmd.extend(["--runtime-endpoint", args.runtime_endpoint])
+    if effective_runtime_endpoint:
+        control_cmd.extend(["--runtime-endpoint", effective_runtime_endpoint])
     else:
         control_cmd.extend(["--runtime-config", str(runtime_toml_path)])
 
@@ -958,10 +1079,17 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
     session_info: dict[str, Any] = {"turns": 0, "stop_reason": "error", "transcript": [], "assistant_messages": []}
     bridge_state: dict[str, Any] = {"db_hash": None, "calls": []}
     error: str | None = None
+    unpriv_kwargs: dict[str, Any] = (
+        {"user": run_uid, "group": run_gid} if (run_uid is not None and run_gid is not None) else {}
+    )
 
     try:
         server_proc = subprocess.Popen(
-            server_cmd, stdin=subprocess.DEVNULL, stdout=server_log, stderr=subprocess.STDOUT
+            server_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=server_log,
+            stderr=subprocess.STDOUT,
+            **unpriv_kwargs,
         )
         bridge_client = Tau2HttpClient(server_url)
         _wait_for(
@@ -971,8 +1099,25 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
             lambda: (bridge_client.health() if _safe_health(bridge_client) else None),
         )
 
+        if adapter_cmd is not None and adapter_sock_path is not None:
+            adapter_proc = subprocess.Popen(
+                adapter_cmd, stdin=subprocess.DEVNULL, stdout=adapter_log, stderr=subprocess.STDOUT
+            )
+            _wait_for(
+                adapter_proc,
+                20.0,
+                "per-task ascout-runtime-adapter socket",
+                lambda: True if adapter_sock_path.exists() else None,
+            )
+
         control_proc = subprocess.Popen(
-            control_cmd, cwd=workspace, env=env, stdin=subprocess.DEVNULL, stdout=control_log, stderr=subprocess.STDOUT
+            control_cmd,
+            cwd=workspace,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=control_log,
+            stderr=subprocess.STDOUT,
+            **unpriv_kwargs,
         )
         banner = f"AScout browser UI: http://127.0.0.1:{control_port}"
         _wait_for(
@@ -999,7 +1144,25 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
         wall_seconds = round(time.monotonic() - started, 3)
         if control_proc is not None:
             _shutdown_control_plane(control_proc, control_port)
+        if adapter_proc is not None:
+            if adapter_uses_sudo:
+                if adapter_proc.poll() is None:
+                    subprocess.run(["sudo", "-n", "kill", "-TERM", str(adapter_proc.pid)], check=False)
+                    try:
+                        adapter_proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        subprocess.run(["sudo", "-n", "kill", "-KILL", str(adapter_proc.pid)], check=False)
+                        adapter_proc.wait(timeout=5)
+            else:
+                _terminate_proc(adapter_proc)
+        if adapter_sock_path is not None and adapter_sock_path.exists():
+            try:
+                adapter_sock_path.unlink()
+            except OSError:
+                pass
         _terminate_proc(server_proc)
+        if adapter_log is not None:
+            adapter_log.close()
         control_log.close()
         server_log.close()
 
@@ -1091,6 +1254,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pi-root", default=os.environ.get("ASCOUT_PI_ROOT"))
     parser.add_argument("--python-bin", default="/usr/bin/python3")
     parser.add_argument("--runtime-endpoint", default=None)
+    parser.add_argument(
+        "--per-task-runtime-adapter",
+        action="store_true",
+        help="Start a per-task privileged ascout-runtime-adapter directly (as root) loaded with the task runtime.toml",
+    )
+    parser.add_argument(
+        "--runtime-adapter-sudo",
+        action="store_true",
+        help="Start a per-task privileged ascout-runtime-adapter via `sudo -n` loaded with the task runtime.toml",
+    )
+    parser.add_argument(
+        "--run-as-uid-gid",
+        default=None,
+        help="Drop privileges to <uid>:<gid> for tau2_server and ascout-control-plane while running ascout-runtime-adapter as root",
+    )
+    parser.add_argument(
+        "--runtime-state-dir",
+        default=None,
+        help="Optional btrfs state directory passed to runtime.toml / per-task runtime-adapter",
+    )
+    parser.add_argument(
+        "--runtime-socket-dir",
+        default="/run/ascout",
+        help="Directory for per-task unix sockets when --runtime-adapter-sudo is set",
+    )
     eec_group = parser.add_mutually_exclusive_group()
     eec_group.add_argument("--enable-eec", dest="enable_eec", action="store_true", default=None)
     eec_group.add_argument("--no-eec", dest="enable_eec", action="store_false")
