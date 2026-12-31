@@ -255,7 +255,8 @@ class SpecAgentAscoutTests(unittest.TestCase):
         self.assertNotIn('FINAL PRE-SUBMISSION AUDIT', edit_req['prompt'])
 
         # Held final answer review (even with 0 edits in current chunk — e.g. edit promoted earlier)
-        # -> Option A upgrades ONLY final-answer review to thinking='high', max_tokens=16384 + final-audit prompt!
+        # -> defaults to fast thinking='low', max_tokens=4096 with FINAL PRE-SUBMISSION AUDIT,
+        # while explicit config override to thinking='high' / max_tokens=16384 still works cleanly.
         capabilities.reset_mock()
         capabilities.model_complete.return_value = {
             'text': '{"reason": null, "accepted_steps": 2, "replacement_action": null}',
@@ -271,16 +272,32 @@ class SpecAgentAscoutTests(unittest.TestCase):
         cfg_yaml = _load_yaml('specagent_ascout')
         self.assertEqual(cfg_yaml['policy_model_grant']['timeout_ms'], 120000)
         mcfg = cfg_yaml['rules'][0]['match']['policy_config']
+        self.assertEqual(mcfg['verifier_final_thinking'], 'low')
+        self.assertEqual(mcfg['verifier_final_max_tokens'], 4096)
         self.mod.match(fin_cand, final_results, _writes(), _freshness({'r1': 'fresh'}), mcfg, capabilities, workspace=ws)
         fin_req = capabilities.model_complete.call_args.args[0]
-        self.assertEqual(fin_req['thinking'], 'high')
-        self.assertEqual(fin_req['max_tokens'], 16384)
+        self.assertEqual(fin_req['thinking'], 'low')
+        self.assertEqual(fin_req['max_tokens'], 4096)
         self.assertIn('FINAL PRE-SUBMISSION AUDIT', fin_req['prompt'])
+
+        # Explicit override to high/16384 still works cleanly!
+        capabilities.reset_mock()
+        capabilities.model_complete.return_value = {
+            'text': '{"reason": null, "accepted_steps": 2, "replacement_action": null}',
+        }
+        hi_cfg = {**mcfg, 'verifier_final_thinking': 'high', 'verifier_final_max_tokens': 16384}
+        self.mod.match(fin_cand, final_results, _writes(), _freshness({'r1': 'fresh'}), hi_cfg, capabilities, workspace=ws)
+        hi_req = capabilities.model_complete.call_args.args[0]
+        self.assertEqual(hi_req['thinking'], 'high')
+        self.assertEqual(hi_req['max_tokens'], 16384)
+        self.assertIn('FINAL PRE-SUBMISSION AUDIT', hi_req['prompt'])
 
         # Mirror check on composed_ascout/specagent_cow.py & policy.yaml
         comp_yaml = _load_yaml('composed_ascout')
         self.assertEqual(comp_yaml['policy_model_grant']['timeout_ms'], 120000)
         comp_mcfg = comp_yaml['rules'][0]['match']['policy_config']
+        self.assertEqual(comp_mcfg['verifier_final_thinking'], 'low')
+        self.assertEqual(comp_mcfg['verifier_final_max_tokens'], 4096)
         comp_mod = _load_module('composed_ascout', 'specagent_cow.py')
         capabilities.reset_mock()
         capabilities.model_complete.return_value = {
@@ -288,8 +305,8 @@ class SpecAgentAscoutTests(unittest.TestCase):
         }
         comp_mod.specagent_match(fin_cand, final_results, _writes(), _freshness({'r1': 'fresh'}), comp_mcfg, capabilities, workspace=ws)
         comp_fin_req = capabilities.model_complete.call_args.args[0]
-        self.assertEqual(comp_fin_req['thinking'], 'high')
-        self.assertEqual(comp_fin_req['max_tokens'], 16384)
+        self.assertEqual(comp_fin_req['thinking'], 'low')
+        self.assertEqual(comp_fin_req['max_tokens'], 4096)
         self.assertIn('FINAL PRE-SUBMISSION AUDIT', comp_fin_req['prompt'])
 
     def test_nonbinary_salvage_keeps_pre_edit_reads_and_drops_bad_cow_edits(self) -> None:

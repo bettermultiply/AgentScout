@@ -676,8 +676,8 @@ def match(
     is_final_review = held_final is not None
     has_workspace_edit = bool(published_writes) or any(_tool_name(r) in WRITE_TOOLS for r in tool_results)
     if is_final_review:
-        max_tokens = int(config.get('verifier_final_max_tokens', 16384))
-        thinking = config.get('verifier_final_thinking', 'high')
+        max_tokens = int(config.get('verifier_final_max_tokens', 4096))
+        thinking = config.get('verifier_final_thinking', 'low')
     elif has_workspace_edit:
         max_tokens = int(config.get('verifier_commit_max_tokens', 4096))
         thinking = config.get('verifier_commit_thinking', 'low')
