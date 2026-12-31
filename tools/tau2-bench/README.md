@@ -7,7 +7,9 @@ External-API-Bound benchmark tooling for evaluating **Serial**, **SpecAgent-Vani
 - [`tau2_domain.py`](tau2_domain.py): Pure-stdlib Airline & Retail domain engine with per-record COW snapshots, canonical SHA-256 DB hashing matching official `tau2-bench`, and built-in offline fixtures.
 - [`tau2_eec_adapter.py`](tau2_eec_adapter.py): Real AScout EEC `StdioAdapter` speaking line-delimited JSON-RPC 2.0 (`describe`, `fork`, `simulate`, `commit`, `discard`) over stdin/stdout with zero socket imports (runs natively inside `StdioAdapter`'s `disable_sockets` seccomp sandbox).
 - [`tau2_server.py`](tau2_server.py): Local stateful HTTP/JSON tool bridge exposing the authoritative DB to agent runs and AScout host `replay_effect`.
-- [`run_tau2.py`](run_tau2.py): Task subset selector, AScout `runtime.toml` generator, official DB-state/action/communicate evaluator, and offline gold-action replay verifier.
+- [`pi-extension/tau2-tools.ts`](pi-extension/tau2-tools.ts): Workspace Pi extension that registers the 14 Airline or 16 Retail tools as real host tools, hides Pi's built-in coding tools via `pi.setActiveTools(...)`, and injects the official `τ²-Bench` customer-service system prompt + domain `policy.md`.
+- [`run_tau2.py`](run_tau2.py): Task subset selector, AScout `runtime.toml` generator (with `--task-id` initialization parity), official DB-state/action/communicate evaluator, and offline gold-action replay verifier.
+- [`run_tau2_live.py`](run_tau2_live.py): Multi-turn live orchestrator driving `ascout-control-plane --web` + `tau2_server.py` + an OpenAI-compatible (or scripted) `τ²-Bench` User Simulator locally with zero VMs required.
 
 ## Setup (Pinning Official `sierra-research/tau2-bench`)
 
@@ -67,6 +69,31 @@ ascout-control-plane \
   --policy assets/policy/specagent_tau2_ascout/policy.yaml \
   ...
 ```
+
+## Multi-Turn Live Orchestrator (`run_tau2_live.py`)
+
+Run all 5 policies (`serial-baseline`, `specagent`, `spec_actions`, `specagent_tau2_ascout`, `spec_actions_ascout`) locally over AScout's `--web` HTTP API (no Cloud Hypervisor VMs needed):
+
+```bash
+export TAU2_BENCH_ROOT=/home/betmul/.cache/ascout/tau2-bench
+export SPECAGENT_JUDGE_BASE_URL=http://127.0.0.1:8000/v1
+export SPECAGENT_JUDGE_MODEL=deepseek-v4-flash-0731
+export SPECAGENT_JUDGE_API_KEY=...
+
+python3 tools/tau2-bench/run_tau2_live.py \
+  --domain airline \
+  --policy specagent_tau2_ascout \
+  --model zai-coding-cn/glm-5.4 \
+  --spec-model deepseek/deepseek-flash \
+  --api-latency-ms 1000 \
+  --split test --num-tasks 10 --seed 42 \
+  --out-dir /tmp/tau2-runs/airline-specagent-ascout
+```
+
+- Automatically enables EEC (`[[service_adapters]]`) for `specagent_tau2_ascout` / `spec_actions_ascout` and disables it for non-EEC baselines (`--enable-eec` / `--no-eec` overrides).
+- Stages policies into `--out-dir` without mutating repository files (and configures `adapter: tau2`, `hold_final_answer: false` for vanilla `specagent`).
+- Applies each task's `initial_state.initialization_actions` identically to both `tau2_server.py` and `tau2_eec_adapter.py`.
+- Supports `--scripted-user <json-or-file>` for deterministic zero-LLM integration testing.
 
 ## Scoring & Offline Verification (Zero LLM Calls)
 

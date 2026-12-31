@@ -1368,47 +1368,525 @@ def load_domain_splits(
     return {"base": ids, "test": ids, "train": []}
 
 
+def extract_initialization_actions(task: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract `initial_state.initialization_actions` from a τ²-Bench task dict."""
+    if not isinstance(task, dict):
+        return []
+    init_state = task.get("initial_state")
+    if not isinstance(init_state, dict):
+        return []
+    actions = init_state.get("initialization_actions")
+    if not isinstance(actions, list):
+        return []
+    return [dict(a) for a in actions if isinstance(a, dict)]
+
+
+def load_task_initialization_actions(
+    domain: str,
+    task_id: str | None,
+    *,
+    tau2_root: str | Path | None = None,
+    tasks_path: str | Path | None = None,
+    init_actions_json: str | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve initialization_actions from explicit JSON or a task_id in tasks.json."""
+    actions: list[dict[str, Any]] = []
+    if task_id is not None:
+        tasks = load_domain_tasks(domain, tasks_path=tasks_path, tau2_root=tau2_root)
+        task = next((t for t in tasks if str(t.get("id")) == str(task_id)), None)
+        if task is None:
+            raise ValueError(f"Task {task_id!r} not found in domain {domain!r}")
+        actions.extend(extract_initialization_actions(task))
+    if init_actions_json:
+        parsed = json.loads(init_actions_json)
+        if not isinstance(parsed, list):
+            raise ValueError("init_actions_json must be a JSON array of action objects")
+        for item in parsed:
+            if not isinstance(item, dict) or "name" not in item:
+                raise ValueError("Each initialization action must be an object with a 'name' key")
+            actions.append(dict(item))
+    return actions
+
+
+def apply_initialization_actions(
+    engine: Tau2DomainEngine, actions: list[dict[str, Any]] | None
+) -> None:
+    """Apply task initialization_actions deterministically to a Tau2DomainEngine."""
+    for action in actions or ():
+        name = action.get("name") or action.get("tool")
+        if not name:
+            continue
+        engine.execute(str(name), dict(action.get("arguments") or {}))
+
+
+def _obj_schema(
+    properties: dict[str, Any],
+    required: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(required),
+        "additionalProperties": False,
+    }
+
+
+_PASSENGER_SCHEMA: dict[str, Any] = _obj_schema(
+    {
+        "first_name": {"type": "string", "description": "Passenger's first name."},
+        "last_name": {"type": "string", "description": "Passenger's last name."},
+        "dob": {"type": "string", "description": "Date of birth in YYYY-MM-DD format."},
+    },
+    ("first_name", "last_name", "dob"),
+)
+
+_FLIGHT_INFO_SCHEMA: dict[str, Any] = _obj_schema(
+    {
+        "flight_number": {"type": "string", "description": "Flight number, such as 'HAT001'."},
+        "date": {"type": "string", "description": "Flight date in YYYY-MM-DD format."},
+    },
+    ("flight_number", "date"),
+)
+
+_AIRLINE_PAYMENT_SCHEMA: dict[str, Any] = _obj_schema(
+    {
+        "payment_id": {"type": "string", "description": "User payment method ID."},
+        "amount": {"type": "integer", "description": "Payment amount in dollars."},
+    },
+    ("payment_id", "amount"),
+)
+
+_ADDRESS_PROPERTIES: dict[str, Any] = {
+    "address1": {"type": "string", "description": "First line of the address, e.g. '123 Main St'."},
+    "address2": {"type": "string", "description": "Second line of the address, e.g. 'Apt 1' or ''."},
+    "city": {"type": "string", "description": "City name, e.g. 'San Francisco'."},
+    "state": {"type": "string", "description": "State or province code, e.g. 'CA'."},
+    "country": {"type": "string", "description": "Country name, e.g. 'USA'."},
+    "zip": {"type": "string", "description": "Postal / ZIP code, e.g. '12345'."},
+}
+
+
 def tool_definitions(domain: str) -> list[dict[str, Any]]:
-    """Return structured tool metadata (name, mutating flag, description) for a domain."""
+    """Return structured tool metadata + JSON Schema parameters matching official τ²-Bench."""
     if domain == "airline":
-        specs = [
-            ("book_reservation", True, "Book a new flight reservation and process payment."),
-            ("calculate", False, "Evaluate a basic arithmetic expression."),
-            ("cancel_reservation", True, "Cancel an existing reservation and issue payment refunds."),
-            ("get_flight_status", False, "Look up the status of a flight on a given date."),
-            ("get_reservation_details", False, "Fetch full details of a reservation by ID."),
-            ("get_user_details", False, "Fetch user profile, payment methods, and reservations."),
-            ("list_all_airports", False, "List all supported airport IATA codes and city names."),
-            ("search_direct_flight", False, "Search direct available flights between two airports."),
-            ("search_onestop_flight", False, "Search one-stop available flights between two airports."),
-            ("send_certificate", True, "Issue a compensation certificate to a user."),
-            ("transfer_to_human_agents", True, "Transfer the customer to a human support agent."),
-            ("update_reservation_baggages", True, "Update baggage counts and process baggage fees."),
-            ("update_reservation_flights", True, "Update reservation flights/cabin and settle fare diff."),
-            ("update_reservation_passengers", True, "Update passenger details on a reservation."),
+        specs: list[tuple[str, bool, str, dict[str, Any]]] = [
+            (
+                "book_reservation",
+                True,
+                "Book a new flight reservation and process payment.",
+                _obj_schema(
+                    {
+                        "user_id": {"type": "string", "description": "User ID, such as 'sara_doe_496'."},
+                        "origin": {"type": "string", "description": "Origin airport IATA code, such as 'SFO'."},
+                        "destination": {"type": "string", "description": "Destination airport IATA code, such as 'JFK'."},
+                        "flight_type": {
+                            "type": "string",
+                            "enum": ["one_way", "round_trip"],
+                            "description": "Trip type: 'one_way' or 'round_trip'.",
+                        },
+                        "cabin": {
+                            "type": "string",
+                            "enum": ["basic_economy", "economy", "business"],
+                            "description": "Cabin class.",
+                        },
+                        "flights": {
+                            "type": "array",
+                            "items": _FLIGHT_INFO_SCHEMA,
+                            "description": "List of flight segments with flight_number and date.",
+                        },
+                        "passengers": {
+                            "type": "array",
+                            "items": _PASSENGER_SCHEMA,
+                            "description": "List of passengers.",
+                        },
+                        "payment_methods": {
+                            "type": "array",
+                            "items": _AIRLINE_PAYMENT_SCHEMA,
+                            "description": "List of payment methods and dollar amounts summing to total price.",
+                        },
+                        "total_baggages": {"type": "integer", "description": "Total number of bags."},
+                        "nonfree_baggages": {"type": "integer", "description": "Number of paid bags."},
+                        "insurance": {
+                            "type": "string",
+                            "enum": ["yes", "no"],
+                            "description": "Whether travel insurance is included ('yes' or 'no').",
+                        },
+                    },
+                    (
+                        "user_id",
+                        "origin",
+                        "destination",
+                        "flight_type",
+                        "cabin",
+                        "flights",
+                        "passengers",
+                        "payment_methods",
+                        "total_baggages",
+                        "nonfree_baggages",
+                        "insurance",
+                    ),
+                ),
+            ),
+            (
+                "calculate",
+                False,
+                "Calculate the result of a mathematical expression containing numbers, +, -, *, /, parentheses, and spaces.",
+                _obj_schema(
+                    {"expression": {"type": "string", "description": "Arithmetic expression, such as '2 + 2'."}},
+                    ("expression",),
+                ),
+            ),
+            (
+                "cancel_reservation",
+                True,
+                "Cancel an existing reservation and issue payment refunds.",
+                _obj_schema(
+                    {"reservation_id": {"type": "string", "description": "Reservation ID, such as 'ZFA04Y'."}},
+                    ("reservation_id",),
+                ),
+            ),
+            (
+                "get_flight_status",
+                False,
+                "Get the status of a flight on a specific date.",
+                _obj_schema(
+                    {
+                        "flight_number": {"type": "string", "description": "Flight number, such as 'HAT001'."},
+                        "date": {"type": "string", "description": "Flight date in YYYY-MM-DD format."},
+                    },
+                    ("flight_number", "date"),
+                ),
+            ),
+            (
+                "get_reservation_details",
+                False,
+                "Get the full details of a reservation by ID.",
+                _obj_schema(
+                    {"reservation_id": {"type": "string", "description": "Reservation ID, such as '8JX2WO'."}},
+                    ("reservation_id",),
+                ),
+            ),
+            (
+                "get_user_details",
+                False,
+                "Get the details of a user, including their payment methods and reservations.",
+                _obj_schema(
+                    {"user_id": {"type": "string", "description": "User ID, such as 'sara_doe_496'."}},
+                    ("user_id",),
+                ),
+            ),
+            (
+                "list_all_airports",
+                False,
+                "Return a list of all available airports (IATA code and city name).",
+                _obj_schema({}),
+            ),
+            (
+                "search_direct_flight",
+                False,
+                "Search for available direct flights between two airports on a specific date.",
+                _obj_schema(
+                    {
+                        "origin": {"type": "string", "description": "Origin IATA code, such as 'JFK'."},
+                        "destination": {"type": "string", "description": "Destination IATA code, such as 'LAX'."},
+                        "date": {"type": "string", "description": "Date in YYYY-MM-DD format."},
+                    },
+                    ("origin", "destination", "date"),
+                ),
+            ),
+            (
+                "search_onestop_flight",
+                False,
+                "Search for available one-stop flights between two airports on a specific date.",
+                _obj_schema(
+                    {
+                        "origin": {"type": "string", "description": "Origin IATA code, such as 'JFK'."},
+                        "destination": {"type": "string", "description": "Destination IATA code, such as 'LAX'."},
+                        "date": {"type": "string", "description": "Date in YYYY-MM-DD format."},
+                    },
+                    ("origin", "destination", "date"),
+                ),
+            ),
+            (
+                "send_certificate",
+                True,
+                "Send a compensation certificate of the given dollar amount to a user.",
+                _obj_schema(
+                    {
+                        "user_id": {"type": "string", "description": "User ID, such as 'sara_doe_496'."},
+                        "amount": {"type": "integer", "description": "Certificate amount in dollars."},
+                    },
+                    ("user_id", "amount"),
+                ),
+            ),
+            (
+                "transfer_to_human_agents",
+                True,
+                "Transfer the user to a human agent with a summary of the user's issue.",
+                _obj_schema(
+                    {"summary": {"type": "string", "description": "Summary of the user's issue."}},
+                    ("summary",),
+                ),
+            ),
+            (
+                "update_reservation_baggages",
+                True,
+                "Update baggage counts of a reservation and charge any additional baggage fee.",
+                _obj_schema(
+                    {
+                        "reservation_id": {"type": "string", "description": "Reservation ID, such as 'ZFA04Y'."},
+                        "total_baggages": {"type": "integer", "description": "Updated total baggage count."},
+                        "nonfree_baggages": {"type": "integer", "description": "Updated non-free baggage count."},
+                        "payment_id": {"type": "string", "description": "User payment method ID for any fee."},
+                    },
+                    ("reservation_id", "total_baggages", "nonfree_baggages", "payment_id"),
+                ),
+            ),
+            (
+                "update_reservation_flights",
+                True,
+                "Update flight segments and cabin class of a reservation (pass all segments of the entire new reservation).",
+                _obj_schema(
+                    {
+                        "reservation_id": {"type": "string", "description": "Reservation ID, such as 'ZFA04Y'."},
+                        "cabin": {
+                            "type": "string",
+                            "enum": ["basic_economy", "economy", "business"],
+                            "description": "Cabin class of the reservation.",
+                        },
+                        "flights": {
+                            "type": "array",
+                            "items": _FLIGHT_INFO_SCHEMA,
+                            "description": "All flight segments in the updated reservation.",
+                        },
+                        "payment_id": {"type": "string", "description": "User payment method ID for price difference."},
+                    },
+                    ("reservation_id", "cabin", "flights", "payment_id"),
+                ),
+            ),
+            (
+                "update_reservation_passengers",
+                True,
+                "Update the passenger details on a reservation (passenger count must remain unchanged).",
+                _obj_schema(
+                    {
+                        "reservation_id": {"type": "string", "description": "Reservation ID, such as 'ZFA04Y'."},
+                        "passengers": {
+                            "type": "array",
+                            "items": _PASSENGER_SCHEMA,
+                            "description": "Updated passenger objects.",
+                        },
+                    },
+                    ("reservation_id", "passengers"),
+                ),
+            ),
         ]
     elif domain == "retail":
         specs = [
-            ("calculate", False, "Evaluate a basic arithmetic expression."),
-            ("cancel_pending_order", True, "Cancel a pending order and refund payment methods."),
-            ("exchange_delivered_order_items", True, "Request exchange for items in a delivered order."),
-            ("find_user_id_by_email", False, "Find a customer user_id by email address."),
-            ("find_user_id_by_name_zip", False, "Find a customer user_id by name and zip code."),
-            ("get_item_details", False, "Fetch variant details by item_id."),
-            ("get_order_details", False, "Fetch full details of an order by order_id."),
-            ("get_product_details", False, "Fetch product metadata and all variants by product_id."),
-            ("get_user_details", False, "Fetch user profile, payment methods, and order IDs."),
-            ("list_all_product_types", False, "List all product names and product_ids in the store."),
-            ("modify_pending_order_address", True, "Change shipping address on a pending order."),
-            ("modify_pending_order_items", True, "Replace items in a pending order and settle price diff."),
-            ("modify_pending_order_payment", True, "Switch payment method on a pending order."),
-            ("modify_user_address", True, "Update a user's default shipping address."),
-            ("return_delivered_order_items", True, "Request return for items in a delivered order."),
-            ("transfer_to_human_agents", True, "Transfer the customer to a human support agent."),
+            (
+                "calculate",
+                False,
+                "Calculate the result of a mathematical expression containing numbers, +, -, *, /, parentheses, and spaces.",
+                _obj_schema(
+                    {"expression": {"type": "string", "description": "Arithmetic expression, such as '2 + 2'."}},
+                    ("expression",),
+                ),
+            ),
+            (
+                "cancel_pending_order",
+                True,
+                "Cancel a pending order and refund its payment methods.",
+                _obj_schema(
+                    {
+                        "order_id": {"type": "string", "description": "Order ID including leading '#', e.g. '#W0000000'."},
+                        "reason": {
+                            "type": "string",
+                            "enum": ["no longer needed", "ordered by mistake"],
+                            "description": "Cancellation reason.",
+                        },
+                    },
+                    ("order_id", "reason"),
+                ),
+            ),
+            (
+                "exchange_delivered_order_items",
+                True,
+                "Exchange items in a delivered order for new variants of the same product.",
+                _obj_schema(
+                    {
+                        "order_id": {"type": "string", "description": "Order ID including leading '#', e.g. '#W0000000'."},
+                        "item_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Item IDs to be exchanged.",
+                        },
+                        "new_item_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Replacement item IDs matching each position in item_ids.",
+                        },
+                        "payment_method_id": {"type": "string", "description": "Payment method ID for price difference."},
+                    },
+                    ("order_id", "item_ids", "new_item_ids", "payment_method_id"),
+                ),
+            ),
+            (
+                "find_user_id_by_email",
+                False,
+                "Find a customer user_id by email address.",
+                _obj_schema(
+                    {"email": {"type": "string", "description": "Customer email address."}},
+                    ("email",),
+                ),
+            ),
+            (
+                "find_user_id_by_name_zip",
+                False,
+                "Find a customer user_id by first name, last name, and zip code.",
+                _obj_schema(
+                    {
+                        "first_name": {"type": "string", "description": "Customer first name."},
+                        "last_name": {"type": "string", "description": "Customer last name."},
+                        "zip": {"type": "string", "description": "Customer ZIP code."},
+                    },
+                    ("first_name", "last_name", "zip"),
+                ),
+            ),
+            (
+                "get_item_details",
+                False,
+                "Get the inventory details of a specific item variant by item_id.",
+                _obj_schema(
+                    {"item_id": {"type": "string", "description": "Variant item ID, e.g. '1008292230'."}},
+                    ("item_id",),
+                ),
+            ),
+            (
+                "get_order_details",
+                False,
+                "Get the status and full details of an order by order_id.",
+                _obj_schema(
+                    {"order_id": {"type": "string", "description": "Order ID including leading '#', e.g. '#W0000000'."}},
+                    ("order_id",),
+                ),
+            ),
+            (
+                "get_product_details",
+                False,
+                "Get product metadata and all variant details by product_id.",
+                _obj_schema(
+                    {"product_id": {"type": "string", "description": "Product ID, e.g. '6086499569'."}},
+                    ("product_id",),
+                ),
+            ),
+            (
+                "get_user_details",
+                False,
+                "Get the details of a user, including payment methods and order IDs.",
+                _obj_schema(
+                    {"user_id": {"type": "string", "description": "User ID, e.g. 'sara_doe_496'."}},
+                    ("user_id",),
+                ),
+            ),
+            (
+                "list_all_product_types",
+                False,
+                "List the name and product_id of all product types in the store.",
+                _obj_schema({}),
+            ),
+            (
+                "modify_pending_order_address",
+                True,
+                "Modify the shipping address of a pending order.",
+                _obj_schema(
+                    {
+                        "order_id": {"type": "string", "description": "Order ID including leading '#', e.g. '#W0000000'."},
+                        **_ADDRESS_PROPERTIES,
+                    },
+                    ("order_id", "address1", "address2", "city", "state", "country", "zip"),
+                ),
+            ),
+            (
+                "modify_pending_order_items",
+                True,
+                "Modify items in a pending order to new variants of the same product type.",
+                _obj_schema(
+                    {
+                        "order_id": {"type": "string", "description": "Order ID including leading '#', e.g. '#W0000000'."},
+                        "item_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Existing item IDs to replace.",
+                        },
+                        "new_item_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "New item IDs matching each position in item_ids.",
+                        },
+                        "payment_method_id": {"type": "string", "description": "Payment method ID for price difference."},
+                    },
+                    ("order_id", "item_ids", "new_item_ids", "payment_method_id"),
+                ),
+            ),
+            (
+                "modify_pending_order_payment",
+                True,
+                "Modify the payment method of a pending order.",
+                _obj_schema(
+                    {
+                        "order_id": {"type": "string", "description": "Order ID including leading '#', e.g. '#W0000000'."},
+                        "payment_method_id": {"type": "string", "description": "New payment method ID."},
+                    },
+                    ("order_id", "payment_method_id"),
+                ),
+            ),
+            (
+                "modify_user_address",
+                True,
+                "Modify the default shipping address of a user.",
+                _obj_schema(
+                    {
+                        "user_id": {"type": "string", "description": "User ID, e.g. 'sara_doe_496'."},
+                        **_ADDRESS_PROPERTIES,
+                    },
+                    ("user_id", "address1", "address2", "city", "state", "country", "zip"),
+                ),
+            ),
+            (
+                "return_delivered_order_items",
+                True,
+                "Request a return for items in a delivered order.",
+                _obj_schema(
+                    {
+                        "order_id": {"type": "string", "description": "Order ID including leading '#', e.g. '#W0000000'."},
+                        "item_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Item IDs to return.",
+                        },
+                        "payment_method_id": {"type": "string", "description": "Refund payment method ID."},
+                    },
+                    ("order_id", "item_ids", "payment_method_id"),
+                ),
+            ),
+            (
+                "transfer_to_human_agents",
+                True,
+                "Transfer the user to a human agent with a summary of the user's issue.",
+                _obj_schema(
+                    {"summary": {"type": "string", "description": "Summary of the user's issue."}},
+                    ("summary",),
+                ),
+            ),
         ]
     else:
         raise ValueError(f"Unsupported domain: {domain}")
     return [
-        {"name": name, "mutating": mutating, "description": desc}
-        for name, mutating, desc in specs
+        {
+            "name": name,
+            "mutating": mutating,
+            "description": desc,
+            "parameters": params,
+        }
+        for name, mutating, desc, params in specs
     ]

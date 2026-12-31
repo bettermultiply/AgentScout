@@ -24,10 +24,13 @@ if str(_THIS_DIR) not in sys.path:
 from tau2_domain import (  # noqa: E402
     DOMAINS,
     Tau2DomainEngine,
+    apply_initialization_actions,
+    extract_initialization_actions,
     is_mutating_tool,
     load_domain_db,
     load_domain_splits,
     load_domain_tasks,
+    load_task_initialization_actions,
 )
 from tau2_server import Tau2HttpClient, Tau2HttpServer, Tau2ToolState  # noqa: E402
 
@@ -106,12 +109,10 @@ def evaluate_task(
     communicate_info = criteria.get("communicate_info") or []
     reward_basis = list(criteria.get("reward_basis") or ["DB"])
 
-    init_state = task.get("initial_state") or {}
-    init_actions = init_state.get("initialization_actions") or []
+    init_actions = extract_initialization_actions(task)
 
     gold_engine = Tau2DomainEngine(domain, base_db)
-    for action in init_actions:
-        gold_engine.execute(action["name"], action.get("arguments") or {})
+    apply_initialization_actions(gold_engine, init_actions)
     gold_errors: list[str] = []
     for action in golden_actions:
         try:
@@ -123,8 +124,7 @@ def evaluate_task(
     replay_errors: list[str] = []
     if final_db_hash is None:
         pred_engine = Tau2DomainEngine(domain, base_db)
-        for action in init_actions:
-            pred_engine.execute(action["name"], action.get("arguments") or {})
+        apply_initialization_actions(pred_engine, init_actions)
         for action in executed_actions:
             name = action.get("name") or action.get("tool")
             if not name:
@@ -205,28 +205,17 @@ def render_runtime_toml(
     python_bin: str = "/usr/bin/python3",
     db_path: str | Path | None = None,
     tau2_root: str | Path | None = None,
+    task_id: str | None = None,
+    init_actions_json: str | None = None,
     api_latency_ms: int = 0,
     timeout_ms: int = 5000,
     state_dir: str | Path | None = None,
     http_host: str | None = None,
+    enable_eec: bool = True,
 ) -> str:
-    """Render an AScout runtime.toml registering tau2_eec_adapter.py via [[service_adapters]]."""
+    """Render an AScout runtime.toml (with [[service_adapters]] when enable_eec=True)."""
     if domain not in DOMAINS:
         raise ValueError(f"Unsupported domain: {domain}")
-    script = (adapter_script or (_THIS_DIR / "tau2_eec_adapter.py")).resolve()
-    args = [str(script), "--domain", domain]
-    if db_path is not None:
-        args.extend(["--db-path", str(Path(db_path).resolve())])
-    elif tau2_root is not None:
-        args.extend(["--tau2-root", str(Path(tau2_root).resolve())])
-    if api_latency_ms > 0:
-        args.extend(["--api-latency-ms", str(api_latency_ms)])
-    if http_host:
-        args.extend(["--http-host", http_host])
-
-    effective_timeout = max(int(timeout_ms), int(api_latency_ms) + 2000)
-    effective_timeout = min(effective_timeout, 30_000)
-
     lines = [
         f'adapter_instance = "tau2-{domain}"',
         "",
@@ -242,18 +231,36 @@ def render_runtime_toml(
                 f"state_directory = {_toml_quote(str(Path(state_dir).resolve()))}",
             ]
         )
-    formatted_args = ", ".join(_toml_quote(item) for item in args)
-    lines.extend(
-        [
-            "",
-            "[[service_adapters]]",
-            f'id = "tau2-{domain}"',
-            f"command = {_toml_quote(python_bin)}",
-            f"args = [{formatted_args}]",
-            f"timeout_ms = {effective_timeout}",
-            "",
-        ]
-    )
+    if enable_eec:
+        script = (adapter_script or (_THIS_DIR / "tau2_eec_adapter.py")).resolve()
+        args = [str(script), "--domain", domain]
+        if db_path is not None:
+            args.extend(["--db-path", str(Path(db_path).resolve())])
+        elif tau2_root is not None:
+            args.extend(["--tau2-root", str(Path(tau2_root).resolve())])
+        if task_id is not None:
+            args.extend(["--task-id", str(task_id)])
+        if init_actions_json:
+            args.extend(["--init-actions-json", init_actions_json])
+        if api_latency_ms > 0:
+            args.extend(["--api-latency-ms", str(api_latency_ms)])
+        if http_host:
+            args.extend(["--http-host", http_host])
+
+        effective_timeout = max(int(timeout_ms), int(api_latency_ms) + 2000)
+        effective_timeout = min(effective_timeout, 30_000)
+        formatted_args = ", ".join(_toml_quote(item) for item in args)
+        lines.extend(
+            [
+                "",
+                "[[service_adapters]]",
+                f'id = "tau2-{domain}"',
+                f"command = {_toml_quote(python_bin)}",
+                f"args = [{formatted_args}]",
+                f"timeout_ms = {effective_timeout}",
+            ]
+        )
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -267,12 +274,15 @@ def replay_gold_via_eec(
 ) -> dict[str, Any]:
     """Replay golden actions through the real tau2_eec_adapter.py JSON-RPC 2.0 + HTTP bridge."""
     base_db = load_domain_db(domain, db_path=db_path, tau2_root=tau2_root)
+    init_actions = extract_initialization_actions(task)
     adapter_script = _THIS_DIR / "tau2_eec_adapter.py"
     cmd = [sys.executable, str(adapter_script), "--domain", domain]
     if db_path is not None:
         cmd.extend(["--db-path", str(db_path)])
     elif tau2_root is not None:
         cmd.extend(["--tau2-root", str(tau2_root)])
+    if init_actions:
+        cmd.extend(["--init-actions-json", json.dumps(init_actions, separators=(",", ":"))])
     if api_latency_ms > 0:
         cmd.extend(["--api-latency-ms", str(api_latency_ms)])
 
@@ -345,7 +355,12 @@ def replay_gold_via_eec(
 
     # Replay actions against the authoritative HTTP tool bridge (matching official
     # tau2 EnvironmentEvaluator, which logs and continues past expected lookup/guard errors).
-    state = Tau2ToolState(domain, base_db, api_latency_ms=api_latency_ms)
+    state = Tau2ToolState(
+        domain,
+        base_db,
+        api_latency_ms=api_latency_ms,
+        initialization_actions=init_actions,
+    )
     with Tau2HttpServer(state, host="127.0.0.1", port=0) as server:
         client = Tau2HttpClient(server.base_url)
         for action in actions:
@@ -399,11 +414,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--output", required=True)
     p_cfg.add_argument("--tau2-root", default=None)
     p_cfg.add_argument("--db-path", default=None)
+    p_cfg.add_argument("--task-id", default=None)
+    p_cfg.add_argument("--init-actions-json", default=None)
     p_cfg.add_argument("--python-bin", default="/usr/bin/python3")
     p_cfg.add_argument("--api-latency-ms", type=int, default=0)
     p_cfg.add_argument("--timeout-ms", type=int, default=5000)
     p_cfg.add_argument("--state-dir", default=None)
     p_cfg.add_argument("--http-host", default=None)
+    p_cfg.add_argument("--no-eec", action="store_true", help="Omit [[service_adapters]] for non-EEC baseline runs")
 
     p_serve = sub.add_parser("serve", help="Run the local stateful τ²-Bench HTTP tool bridge")
     p_serve.add_argument("--domain", required=True, choices=DOMAINS)
@@ -411,6 +429,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--tau2-root", default=None)
     p_serve.add_argument("--db-path", default=None)
+    p_serve.add_argument("--task-id", default=None)
+    p_serve.add_argument("--init-actions-json", default=None)
     p_serve.add_argument("--api-latency-ms", type=int, default=0)
 
     p_score = sub.add_parser("score", help="Score a recorded trajectory JSON against a τ²-Bench task")
@@ -468,10 +488,13 @@ def main(argv: list[str] | None = None) -> int:
             python_bin=args.python_bin,
             db_path=args.db_path,
             tau2_root=tau2_root,
+            task_id=args.task_id,
+            init_actions_json=args.init_actions_json,
             api_latency_ms=args.api_latency_ms,
             timeout_ms=args.timeout_ms,
             state_dir=args.state_dir,
             http_host=args.http_host,
+            enable_eec=not args.no_eec,
         )
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -481,7 +504,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "serve":
         db = load_domain_db(args.domain, db_path=args.db_path, tau2_root=tau2_root)
-        state = Tau2ToolState(args.domain, db, api_latency_ms=args.api_latency_ms)
+        init_actions = load_task_initialization_actions(
+            args.domain,
+            args.task_id,
+            tau2_root=tau2_root,
+            init_actions_json=args.init_actions_json,
+        )
+        state = Tau2ToolState(
+            args.domain,
+            db,
+            api_latency_ms=args.api_latency_ms,
+            initialization_actions=init_actions,
+        )
         server = Tau2HttpServer(state, host=args.host, port=args.port)
         print(f"TAU2_SERVER_LISTENING {server.base_url} domain={args.domain}", flush=True)
         try:

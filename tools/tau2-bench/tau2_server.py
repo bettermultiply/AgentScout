@@ -27,8 +27,10 @@ if _THIS_DIR not in sys.path:
 from tau2_domain import (  # noqa: E402
     DOMAINS,
     Tau2DomainEngine,
+    apply_initialization_actions,
     is_mutating_tool,
     load_domain_db,
+    load_task_initialization_actions,
     tool_definitions,
 )
 
@@ -42,9 +44,11 @@ class Tau2ToolState:
         initial_db: dict[str, Any],
         *,
         api_latency_ms: int = 0,
+        initialization_actions: list[dict[str, Any]] | None = None,
     ) -> None:
         self.domain = domain
         self._initial = Tau2DomainEngine(domain, initial_db)
+        apply_initialization_actions(self._initial, initialization_actions)
         self._engine = self._initial.clone()
         self.api_latency_ms = max(0, int(api_latency_ms))
         self._lock = threading.Lock()
@@ -54,8 +58,7 @@ class Tau2ToolState:
         with self._lock:
             self._engine = self._initial.clone()
             self._calls.clear()
-            for action in initialization_actions or ():
-                self._engine.execute(action["name"], action.get("arguments") or {})
+            apply_initialization_actions(self._engine, initialization_actions)
             return {"domain": self.domain, "db_hash": self._engine.hash(), "calls": 0}
 
     def invoke(self, tool_name: str, arguments: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
@@ -286,6 +289,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db-path", default=None)
     parser.add_argument("--tau2-root", default=None)
+    parser.add_argument("--task-id", default=None)
+    parser.add_argument("--init-actions-json", default=None)
     parser.add_argument("--api-latency-ms", type=int, default=0)
     return parser
 
@@ -293,7 +298,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     db = load_domain_db(args.domain, db_path=args.db_path, tau2_root=args.tau2_root)
-    state = Tau2ToolState(args.domain, db, api_latency_ms=args.api_latency_ms)
+    init_actions = load_task_initialization_actions(
+        args.domain,
+        args.task_id,
+        tau2_root=args.tau2_root,
+        init_actions_json=args.init_actions_json,
+    )
+    state = Tau2ToolState(
+        args.domain,
+        db,
+        api_latency_ms=args.api_latency_ms,
+        initialization_actions=init_actions,
+    )
     server = Tau2HttpServer(state, host=args.host, port=args.port)
     print(f"TAU2_SERVER_LISTENING {server.base_url} domain={args.domain}", flush=True)
     try:

@@ -30,8 +30,10 @@ if _THIS_DIR not in sys.path:
 from tau2_domain import (  # noqa: E402
     DOMAINS,
     Tau2DomainEngine,
+    apply_initialization_actions,
     is_mutating_tool,
     load_domain_db,
+    load_task_initialization_actions,
 )
 
 
@@ -64,6 +66,7 @@ class Tau2EecAdapter:
         *,
         api_latency_ms: int = 0,
         http_host: str | None = None,
+        initialization_actions: list[dict[str, Any]] | None = None,
     ) -> None:
         if domain not in DOMAINS:
             raise ValueError(f"Unsupported domain: {domain}")
@@ -71,6 +74,7 @@ class Tau2EecAdapter:
             raise ValueError("api_latency_ms must be >= 0")
         self.domain = domain
         self.authority = Tau2DomainEngine(domain, initial_db)
+        apply_initialization_actions(self.authority, initialization_actions)
         self.authority_version = 0
         self.api_latency_ms = api_latency_ms
         self.http_host = http_host
@@ -322,6 +326,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--domain", required=True, choices=DOMAINS)
     parser.add_argument("--db-path", default=None, help="Explicit path to tau2 db.json")
     parser.add_argument("--tau2-root", default=None, help="Path to sierra-research/tau2-bench checkout")
+    parser.add_argument("--task-id", default=None, help="Task ID whose initial_state.initialization_actions should be applied")
+    parser.add_argument("--init-actions-json", default=None, help="Optional JSON array of initialization actions to apply")
     parser.add_argument(
         "--api-latency-ms",
         type=int,
@@ -339,11 +345,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     db = load_domain_db(args.domain, db_path=args.db_path, tau2_root=args.tau2_root)
+    init_actions = load_task_initialization_actions(
+        args.domain,
+        args.task_id,
+        tau2_root=args.tau2_root,
+        init_actions_json=args.init_actions_json,
+    )
     adapter = Tau2EecAdapter(
         args.domain,
         db,
         api_latency_ms=args.api_latency_ms,
         http_host=args.http_host,
+        initialization_actions=init_actions,
     )
     adapter.serve_stdio()
     return 0
