@@ -192,12 +192,6 @@ def stage_policy(
         for rule in data.get("rules") or ():
             if not isinstance(rule, dict):
                 continue
-            predict = rule.get("predict")
-            if isinstance(predict, dict) and isinstance(predict.get("draft"), dict):
-                predict["draft"]["candidate_guidance"] = (
-                    "Advance the τ²-Bench Airline/Retail customer request normally using the available domain tools. "
-                    "Read-only queries execute speculatively; any state-changing action will be intercepted for Strong review automatically."
-                )
             for section in ("effect", "match"):
                 block = rule.get(section)
                 if isinstance(block, dict) and isinstance(block.get("policy_config"), dict):

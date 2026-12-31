@@ -34,12 +34,6 @@ rules:
         model: deepseek/deepseek-flash
         thinking: "low"
         provenance: {source: draft_model, label: specagent_cow}
-        candidate_guidance: >-
-          You are drafting inside an isolated copy-on-write workspace for up to 8 tool steps.
-          All workspace tools (read, grep, glob, ls, edit, write, and workspace bash commands
-          including targeted tests such as pytest) execute safely inside your isolated overlay.
-          Advance the user task normally: inspect files, apply clean edits, and run targeted
-          verification. External network or out-of-workspace effects are held automatically.
     extent:
       function: specagent_extent
       max_steps: 8
