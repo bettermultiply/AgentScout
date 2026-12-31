@@ -826,3 +826,51 @@ class TomasuLLMVanillaTests(unittest.TestCase):
         self.assertEqual(len(nested_pred.result.proposals), 1)
         self.assertEqual(nested_pred.result.proposals[0].provenance.extra, {'rank': 1})
 
+
+class TestTransparentIsolationNoGuidance(unittest.TestCase):
+    """COW/EEC/speculation isolation must remain transparent to draft models."""
+
+    POLICY_FILES = (
+        'specagent/ascout.yaml',
+        'specagent/tau2_ascout.yaml',
+        'composed_ascout/policy.yaml',
+        'specagent/policy.yaml',
+    )
+
+    def test_no_candidate_guidance_in_specagent_and_composed_policies(self):
+        for rel in self.POLICY_FILES:
+            path = POLICIES / rel
+            cfg = yaml.safe_load(path.read_text(encoding='utf-8'))
+            for rule in cfg.get('rules') or ():
+                predict = rule.get('predict') or {}
+                self.assertNotIn('candidate_guidance', predict, rel)
+                for block_name in ('draft', 'defaults'):
+                    block = predict.get(block_name)
+                    if isinstance(block, dict):
+                        self.assertNotIn('candidate_guidance', block, f'{rel} ({block_name})')
+
+    def test_tau2_live_stage_policy_does_not_inject_candidate_guidance(self):
+        import tempfile
+
+        mod_path = POLICIES.parents[1] / 'tools' / 'tau2-bench' / 'run_tau2_live.py'
+        spec = importlib.util.spec_from_file_location('run_tau2_live_test', mod_path)
+        assert spec and spec.loader
+        run_tau2_live = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(run_tau2_live)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, staged_root, _ = run_tau2_live.stage_policy(
+                'specagent',
+                Path(tmp),
+                model='mock/strong',
+                spec_model='mock/weak',
+            )
+            staged = yaml.safe_load((staged_root / 'specagent' / 'policy.yaml').read_text(encoding='utf-8'))
+            for rule in staged.get('rules') or ():
+                predict = rule.get('predict') or {}
+                self.assertNotIn('candidate_guidance', predict)
+                draft = predict.get('draft')
+                if isinstance(draft, dict):
+                    self.assertNotIn('candidate_guidance', draft)
+
+
