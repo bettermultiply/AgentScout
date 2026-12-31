@@ -4,7 +4,7 @@ External-API-Bound benchmark tooling for evaluating **Serial**, **SpecAgent**, *
 
 ## Setup (Official `sierra-research/tau2-bench`)
 
-Offline tests work with zero network access using built-in fixtures (`fixtures.py`). For full benchmark runs, clone `tau2-bench` at the pinned commit:
+Clone `tau2-bench` at the pinned commit:
 
 ```bash
 git clone https://github.com/sierra-research/tau2-bench.git "$HOME/.cache/ascout/tau2-bench"
@@ -61,7 +61,6 @@ python3 tools/tau2-bench/run_tau2_live.py \
 ## Offline Verification (Zero LLM Calls)
 
 ```bash
-python3 tools/tau2-bench/run_tau2.py replay-gold --domain airline
-python3 tools/tau2-bench/run_tau2.py replay-gold --domain retail
-python3 -W error::ResourceWarning -m unittest discover -s tools/tau2-bench/tests -v
+python3 tools/tau2-bench/run_tau2.py replay-gold --domain airline --tau2-root "$TAU2_BENCH_ROOT" --task-id 1
+python3 tools/tau2-bench/run_tau2.py replay-gold --domain retail --tau2-root "$TAU2_BENCH_ROOT" --task-id 0
 ```

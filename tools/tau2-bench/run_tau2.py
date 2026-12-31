@@ -2,9 +2,8 @@
 """τ²-Bench (Airline & Retail) task harness, runtime.toml generator, and scorer.
 
 Integrates τ²-Bench tasks with AScout's real EEC StdioAdapter (`tau2_eec_adapter.py`)
-and local stateful tool bridge (`tau2_server.py`). Supports both official
-`sierra-research/tau2-bench` checkouts (pinned commit a2c024725189473d2d7cea3a5cfdbcc67478e41f)
-and zero-network built-in fixtures.
+and local stateful tool bridge (`tau2_server.py`) using a pinned
+`sierra-research/tau2-bench` checkout (`a2c024725189473d2d7cea3a5cfdbcc67478e41f`).
 """
 from __future__ import annotations
 

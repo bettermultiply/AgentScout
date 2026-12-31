@@ -1064,7 +1064,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tau2-root",
         default=os.environ.get("TAU2_BENCH_ROOT")
         or (str(DEFAULT_TAU2_ROOT) if DEFAULT_TAU2_ROOT.is_dir() else None),
-        help="Path to pinned sierra-research/tau2-bench checkout (uses built-in fixtures if omitted)",
+        help="Path to pinned sierra-research/tau2-bench checkout (defaults to TAU2_BENCH_ROOT or ~/.cache/ascout/tau2-bench)",
     )
     parser.add_argument("--task-ids", nargs="*", default=None)
     parser.add_argument("--split", default="test", choices=("test", "train", "base"))

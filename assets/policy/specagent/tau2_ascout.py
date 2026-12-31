@@ -1,15 +1,9 @@
 """EEC-accelerated SpecAgent variant for τ²-Bench (Airline & Retail).
 
-Reuses shared SpecAgent helpers from sibling `decisions.py` while letting Weak
-simulate configured τ²-Bench domain mutations inside AScout's External Effect
-Coordinator (`Effect.simulate`):
-  - Read-only domain tools execute with `Effect.allow()`.
-  - Mutating domain tools execute with `Effect.simulate(...)` in the candidate's
-    private EEC COW snapshot so Weak sees post-write observations.
-  - Irrevocable tools (`transfer_to_human_agents`) remain `Effect.block(...)`.
-  - Strong verifies the full trajectory: full accept -> `Promote()` (EEC commit
-    + replay); rejection -> `Salvage` only non-simulated leading read-only steps
-    plus optional fused replacement, or `Discard()` (EEC drops the branch).
+Reuses `admit`, `extent`, `dispose`, `on_task_end`, and verdict/payload helpers
+directly from sibling `decisions.py`; only overrides `effect` (to simulate
+configured domain mutations in EEC) and `match` (to tag simulated steps for
+Strong review and cap rejection salvage at the leading non-simulated prefix).
 """
 from __future__ import annotations
 
@@ -18,12 +12,10 @@ import json
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.guards import is_readonly_bash
 import decisions as base
 
 _DEFAULT_READONLY_TOOLS = frozenset({
-    'read', 'grep', 'glob', 'ls',
-    'calculate',
+    'read', 'grep', 'glob', 'ls', 'calculate',
     'get_flight_status', 'get_reservation_details', 'get_user_details',
     'list_all_airports', 'search_direct_flight', 'search_onestop_flight',
     'find_user_id_by_email', 'find_user_id_by_name_zip', 'get_item_details',
@@ -45,34 +37,22 @@ def _tool_set(config: Mapping[str, Any], key: str, default: frozenset[str]) -> s
     return {str(v) for v in values} if values is not None else set(default)
 
 
+def _effective_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Build config populated with τ²-Bench defaults so `base._is_readonly` and `base._valid_replacement` work directly."""
+    return {
+        **config,
+        'readonly_tools': list(_tool_set(config, 'readonly_tools', _DEFAULT_READONLY_TOOLS)),
+        'readonly_prefixes': list(config.get('readonly_prefixes', _DEFAULT_READONLY_PREFIXES)),
+        'write_tools': list(
+            _tool_set(config, 'simulate_tools', _DEFAULT_SIMULATE_TOOLS)
+            | _tool_set(config, 'block_tools', _DEFAULT_BLOCK_TOOLS)
+        ),
+    }
+
+
 def _is_simulated(record: Any) -> bool:
     evidence = record.get('evidence') if isinstance(record, Mapping) else getattr(record, 'evidence', None)
     return isinstance(evidence, Mapping) and evidence.get('simulated') is True
-
-
-def _is_readonly(action: Any, config: Mapping[str, Any]) -> bool:
-    name = base._tool_name(action)
-    if not name:
-        return False
-    if name in _tool_set(config, 'block_tools', _DEFAULT_BLOCK_TOOLS):
-        return False
-    if name in _tool_set(config, 'simulate_tools', _DEFAULT_SIMULATE_TOOLS):
-        return False
-    if name == 'bash':
-        return is_readonly_bash(base._args(action).get('command'))
-    if name in _tool_set(config, 'readonly_tools', _DEFAULT_READONLY_TOOLS):
-        return True
-    prefixes = tuple(str(v) for v in config.get('readonly_prefixes', _DEFAULT_READONLY_PREFIXES))
-    return any(name.startswith(prefix) for prefix in prefixes)
-
-
-def _leading_nonsimulated_count(records: Sequence[ap.ToolRecord], limit: int) -> int:
-    count = 0
-    for item in records[:limit]:
-        if _is_simulated(item):
-            break
-        count += 1
-    return count
 
 
 def _verifier_prompt(
@@ -120,16 +100,6 @@ def _verifier_prompt(
     return rendered
 
 
-def tau2_admit(op: ap.AdmitOp) -> bool:
-    return True
-
-
-def tau2_extent(
-    progress: ap.Progress, result_facts: ap.ResultFacts, semantic_facts: ap.SemanticFacts
-) -> ap.Extent:
-    return ap.Extent.CONTINUE
-
-
 def tau2_effect(effect: ap.EffectAction, policy_config: Mapping[str, Any] | None = None) -> ap.Effect:
     config = base._cfg(policy_config)
     name = base._tool_name(effect)
@@ -137,9 +107,7 @@ def tau2_effect(effect: ap.EffectAction, policy_config: Mapping[str, Any] | None
         return ap.Effect.block('specagent_irrevocable_action_held')
     if name in _tool_set(config, 'simulate_tools', _DEFAULT_SIMULATE_TOOLS):
         return ap.Effect.simulate('specagent_eec_simulated_mutation')
-    if _is_readonly(effect, config):
-        return ap.Effect.allow()
-    return ap.Effect.block('specagent_pending_strong_review')
+    return base.effect(effect, _effective_config(config))
 
 
 def tau2_match(
@@ -150,7 +118,7 @@ def tau2_match(
     history: ap.History = (),
     user_task: ap.UserTask | None = None,
 ) -> ap.Match:
-    config = base._cfg(policy_config)
+    eff_cfg = _effective_config(base._cfg(policy_config))
     tool_results = [
         r for r in candidate_results
         if getattr(r, 'kind', '') != 'model_inference' and base._tool_name(r)
@@ -159,16 +127,10 @@ def tau2_match(
     held_tool = base._held_tool_action(candidate, executed_ids)
     executed_count = len(tool_results)
     simulated_count = sum(1 for r in tool_results if _is_simulated(r))
-    readonly_count = sum(1 for r in tool_results if not _is_simulated(r) and _is_readonly(r, config))
+    readonly_count = sum(1 for r in tool_results if not _is_simulated(r) and base._is_readonly(r, eff_cfg))
     n = executed_count + (1 if held_tool is not None else 0)
 
-    if (
-        held_tool is None
-        and simulated_count == 0
-        and n >= int(config.get('max_steps', 6))
-        and n > 0
-        and readonly_count == n
-    ):
+    if held_tool is None and simulated_count == 0 and n >= int(eff_cfg.get('max_steps', 6)) and n > 0 and readonly_count == n:
         return ap.Match.compatible({
             'accepted_steps': n, 'candidate_length': n, 'executed_steps': executed_count,
             'simulated_steps': 0, 'reason': None, 'replacement_action': None,
@@ -177,22 +139,19 @@ def tau2_match(
     if n == 0 or capabilities is None:
         return ap.Match.incompatible({
             'accepted_steps': 0, 'candidate_length': n, 'executed_steps': executed_count,
-            'simulated_steps': simulated_count,
-            'reason': 'empty_draft' if n == 0 else 'missing verifier',
-            'replacement_action': None, 'strong_review': n > 0, 'policy_config': dict(config),
+            'simulated_steps': simulated_count, 'reason': 'empty_draft' if n == 0 else 'missing verifier',
+            'replacement_action': None, 'strong_review': n > 0, 'policy_config': eff_cfg,
         })
 
-    verifier_model = str(config.get('verifier_model', 'zai-coding-cn/glm-5.4'))
-    provider, sep, model = verifier_model.partition('/')
+    provider, sep, model = str(eff_cfg.get('verifier_model', 'zai-coding-cn/glm-5.4')).partition('/')
     if not sep:
         provider, model = 'deepseek', provider
     request: dict[str, Any] = {
-        'provider': provider,
-        'model': model,
-        'prompt': _verifier_prompt(tool_results, held_tool, config, history, user_task),
-        'max_tokens': int(config.get('verifier_max_tokens', 2048)),
+        'provider': provider, 'model': model,
+        'prompt': _verifier_prompt(tool_results, held_tool, eff_cfg, history, user_task),
+        'max_tokens': int(eff_cfg.get('verifier_max_tokens', 2048)),
     }
-    thinking = config.get('verifier_thinking', 'low')
+    thinking = eff_cfg.get('verifier_thinking', 'low')
     if isinstance(thinking, str) and thinking.strip():
         request['thinking'] = thinking.strip()
     try:
@@ -200,116 +159,24 @@ def tau2_match(
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         verdict = {'accepted_steps': 0, 'reason': f'Invalid verifier verdict: {exc}', 'replacement_action': None}
     verdict.update({
-        'strong_review': True,
-        'candidate_length': n,
-        'executed_steps': executed_count,
-        'simulated_steps': simulated_count,
-        'has_held_action': held_tool is not None,
-        'policy_config': dict(config),
+        'strong_review': True, 'candidate_length': n, 'executed_steps': executed_count,
+        'simulated_steps': simulated_count, 'has_held_action': held_tool is not None, 'policy_config': eff_cfg,
     })
 
     if n > 0 and verdict['accepted_steps'] == n:
         return ap.Match.compatible(verdict)
-    # Never salvage unverified simulated mutations; EEC drops them cleanly on discard.
-    salvage_count = _leading_nonsimulated_count(tool_results, min(verdict['accepted_steps'], executed_count))
-    verdict['salvageable_prefix'] = salvage_count
-    if salvage_count > 0:
-        salvageable = [
-            ap.DeliveredResult(
-                id=str(item.action_id),
-                notification=f'SpecAgent-EEC accepted read step: {base._tool_name(item)}',
-                files=(),
-            )
-            for item in tool_results[:salvage_count]
-            if getattr(item, 'action_id', None)
-        ]
-        return ap.Match.incompatible(verdict, salvageable_results=salvageable)
-    return ap.Match.incompatible(verdict)
-
-
-def tau2_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
-    output: dict[str, ap.Disposition] = {}
-    for cand in candidates:
-        details = cand.match.details or {}
-        j = int(details.get('accepted_steps', 0))
-        records = [
-            r for r in (getattr(cand, 'candidate_results', ()) or ())
-            if getattr(r, 'kind', '') != 'model_inference' and base._tool_name(r)
-        ]
-        total_steps = int(details.get('candidate_length', len(records)))
-        if details.get('readonly_commit') or (
-            cand.match.premise_compatible and total_steps > 0 and j == total_steps
-        ):
-            output[cand.branch_id] = ap.Promote()
-            continue
-
-        reason = str(details.get('reason') or 'Strong rejected the simulated trajectory.')
-        replacement = details.get('replacement_action')
-        config = base._cfg(details.get('policy_config'))
-        salvage_count = int(details.get(
-            'salvageable_prefix', _leading_nonsimulated_count(records, min(max(j, 0), len(records)))
-        ))
-        results = [
-            ap.DeliveredResult(
-                id=str(item.action_id),
-                notification=f'SpecAgent-EEC accepted read step: {base._tool_name(item)}',
-                files=(),
-            )
-            for item in records[:salvage_count]
-            if getattr(item, 'action_id', None)
-        ]
-        replacement_cfg = {
-            **config,
-            'readonly_tools': list(_tool_set(config, 'readonly_tools', _DEFAULT_READONLY_TOOLS)),
-            'readonly_prefixes': list(config.get('readonly_prefixes', _DEFAULT_READONLY_PREFIXES)),
-            'write_tools': list(
-                _tool_set(config, 'simulate_tools', _DEFAULT_SIMULATE_TOOLS)
-                | _tool_set(config, 'block_tools', _DEFAULT_BLOCK_TOOLS)
-            ),
-        }
-        can_fuse = cand.candidate.model_output_eligible and cand.deferred_model_output_safe
-        if base._valid_replacement(replacement, replacement_cfg) and can_fuse:
-            output[cand.branch_id] = ap.Salvage(
-                results=results,
-                model_output=ap.ModelOutput(
-                    kind='tool_calls',
-                    tool_calls=[{'name': base._tool_name(replacement), 'arguments': dict(base._args(replacement))}],
-                ),
-            )
-        elif results:
-            last = results[-1]
-            results[-1] = ap.DeliveredResult(
-                id=last.id, notification=f'{last.notification} {reason}'.strip(), files=last.files
-            )
-            output[cand.branch_id] = ap.Salvage(results=results, model_output=None)
-        else:
-            output[cand.branch_id] = ap.Discard(notification=reason)
-    return ap.Dispose(output)
-
-
-def tau2_on_task_end(
-    task: Any,
-    authority_actions: Sequence[Any],
-    speculations: Sequence[Any],
-    meta: Any,
-    capabilities: ap.Capabilities,
-) -> None:
-    rows = [
-        item
-        for spec in speculations
-        if isinstance(spec, Mapping)
-        for item in (spec.get('settlements', ()) if isinstance(spec.get('settlements'), Sequence) else ())
+    # Never salvage unverified simulated mutations: cap accepted_steps at the leading
+    # non-simulated prefix so sibling `base.dispose` salvages only safe read steps.
+    salvage_count = 0
+    for item in tool_results[:min(verdict['accepted_steps'], executed_count)]:
+        if _is_simulated(item):
+            break
+        salvage_count += 1
+    verdict['raw_accepted_steps'] = verdict['accepted_steps']
+    verdict['accepted_steps'] = salvage_count
+    salvageable = [
+        ap.DeliveredResult(id=str(item.action_id), notification=f'SpecAgent accepted step: {base._tool_name(item)}', files=())
+        for item in tool_results[:salvage_count]
+        if getattr(item, 'action_id', None)
     ]
-    counts = {'Promote': 0, 'Salvage': 0, 'Discard': 0}
-    for item in rows:
-        kind = item.get('disposition', item.get('kind')) if isinstance(item, Mapping) else type(item).__name__
-        if kind in counts:
-            counts[kind] += 1
-    total = sum(counts.values())
-    capabilities.record_write('specagent/tau2_ascout/latest', {
-        'accepted_steps': counts['Promote'],
-        'review_calls': total,
-        'repair_calls': counts['Salvage'],
-        'settlements': counts,
-        'acceptance_rate': counts['Promote'] / total if total else 0.0,
-    })
+    return ap.Match.incompatible(verdict, salvageable_results=salvageable) if salvageable else ap.Match.incompatible(verdict)

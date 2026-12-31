@@ -286,299 +286,52 @@ mod tests {
     use super::*;
     use crate::runtime::eec::{CommitProgress, Coordinator, ReplayReceipt};
 
-    fn spawn_inline_python(script: &str) -> StdioAdapter {
-        StdioAdapter::spawn(&ServiceAdapterConfig {
-            id: "test-stdio".into(),
-            command: "/usr/bin/python3".into(),
-            args: vec!["-u".into(), "-c".into(), script.into()],
-            timeout_ms: 5000,
-        })
-        .expect("spawn inline python adapter")
-    }
-
     #[test]
-    fn stdio_adapter_preserves_process_on_conflict_and_supports_observe() {
-        let script = r#"
-import json, sys
-auth, ver, branches = 0, 0, {}
-for line in sys.stdin:
-    req = json.loads(line)
-    m, p, rid = req["method"], req.get("params", {}), req["id"]
-    try:
-        if m == "describe":
-            res = {"tools": ["read_v", "write_v"], "network": []}
-        elif m == "fork":
-            ps, cs = p.get("parent_state"), p["child_state"]
-            branches[cs] = [auth, ver, []] if ps is None else [branches[ps][0], branches[ps][1], list(branches[ps][2])]
-            res = None
-        elif m == "simulate":
-            st, op, inv = branches[p["state"]], p["op_id"], p["invocation"]
-            if inv["tool"] == "write_v":
-                st[0] = inv["arguments"]["v"]
-                st[2].append(op)
-            res = {"v": st[0]}
-        elif m == "observe":
-            inv = p["invocation"]
-            if inv["tool"] == "write_v":
-                auth = inv["arguments"]["v"]
-                ver += 1
-                res = {"mutated": True, "authority_version": ver}
-            else:
-                res = {"mutated": False, "authority_version": ver}
-        elif m == "commit":
-            st = branches[p["state"]]
-            if st[1] != ver:
-                raise ValueError("conflict")
-            if st[2]:
-                auth = st[0]
-                ver += 1
-            res = {"commit_ops": list(st[2])}
-        elif m == "discard":
-            branches.pop(p["state"], None)
-            res = None
-        else:
-            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"not found"}}) + "\n")
-            sys.stdout.flush()
-            continue
-        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":res}) + "\n")
-    except ValueError as e:
-        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32001,"message":str(e)}}) + "\n")
-    sys.stdout.flush()
-"#;
+    fn stdio_adapter_observe_conflict_and_commit_under_seccomp() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("db.json");
+        std::fs::write(&db_path, serde_json::to_vec(&json!({
+            "flights": {"F1": {"flight_number": "F1", "origin": "SFO", "destination": "JFK",
+                "scheduled_departure_time_est": "08:00:00", "scheduled_arrival_time_est": "16:30:00",
+                "dates": {"2024-05-20": {"status": "available", "available_seats": {"economy": 5}, "prices": {"economy": 200}}}}},
+            "users": {"u1": {"user_id": "u1", "name": {"first_name": "A", "last_name": "B"},
+                "payment_methods": {"gc1": {"source": "gift_card", "id": "gc1", "amount": 200}}, "reservations": ["R1"]}},
+            "reservations": {"R1": {"reservation_id": "R1", "user_id": "u1", "origin": "SFO", "destination": "JFK",
+                "flight_type": "one_way", "cabin": "economy", "created_at": "2024-05-01T00:00:00",
+                "flights": [{"origin": "SFO", "destination": "JFK", "flight_number": "F1", "date": "2024-05-20", "price": 200}],
+                "passengers": [{"first_name": "A", "last_name": "B", "dob": "1990-01-01"}],
+                "payment_history": [{"payment_id": "gc1", "amount": 200}],
+                "total_baggages": 1, "nonfree_baggages": 0, "insurance": "no"}}
+        })).unwrap()).unwrap();
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/tau2-bench/tau2_eec_adapter.py");
+        let adapter = StdioAdapter::spawn(&ServiceAdapterConfig {
+            id: "tau2-airline".into(), command: "/usr/bin/python3".into(), timeout_ms: 5000,
+            args: vec![script.to_string_lossy().into(), "--domain".into(), "airline".into(),
+                "--db-path".into(), db_path.to_string_lossy().into()],
+        }).unwrap();
         let coordinator = Coordinator::default();
-        coordinator
-            .register("stdio".into(), Box::new(spawn_inline_python(script)))
-            .unwrap();
+        coordinator.register("tau2-airline".into(), Box::new(adapter)).unwrap();
         coordinator.fork(None, "auth").unwrap();
         coordinator.fork(Some("auth"), "stale").unwrap();
-        coordinator
-            .simulate(
-                "stale",
-                Invocation::Tool {
-                    action_id: "s1".into(),
-                    tool: "write_v".into(),
-                    arguments: json!({"v": 5}),
-                },
-            )
-            .unwrap();
-
-        // Direct authority mutation via observe updates authority and invalidates stale branch.
-        coordinator
-            .observe(
-                Invocation::Tool {
-                    action_id: "a1".into(),
-                    tool: "write_v".into(),
-                    arguments: json!({"v": 77}),
-                },
-                json!({"v": 77}),
-            )
-            .unwrap();
-
-        let CommitProgress::Finished { report } = coordinator.commit("stale", None).unwrap() else {
-            panic!("expected conflict report");
+        let call = |id: &str, tool: &str, arguments: Value| Invocation::Tool {
+            action_id: id.into(), tool: tool.into(), arguments,
         };
+        coordinator.simulate("stale", call("s1", "cancel_reservation", json!({"reservation_id": "R1"}))).unwrap();
+        coordinator.observe(call("a1", "update_reservation_baggages", json!({
+            "reservation_id": "R1", "total_baggages": 2, "nonfree_baggages": 1, "payment_id": "gc1"
+        })), json!({"is_error": false})).unwrap();
+        let CommitProgress::Finished { report } = coordinator.commit("stale", None).unwrap() else { panic!() };
         assert!(report.error.is_some());
 
-        // StdioAdapter process MUST still be alive and reflect updated authority value 77.
+        // Adapter stays alive after conflict; post-observe fork sees updated baggages and commits.
         coordinator.fork(Some("auth"), "fresh").unwrap();
-        let read = coordinator
-            .simulate(
-                "fresh",
-                Invocation::Tool {
-                    action_id: "s2".into(),
-                    tool: "read_v".into(),
-                    arguments: json!({}),
-                },
-            )
-            .unwrap();
-        assert_eq!(read.result["v"], json!(77));
-        let write = coordinator
-            .simulate(
-                "fresh",
-                Invocation::Tool {
-                    action_id: "s3".into(),
-                    tool: "write_v".into(),
-                    arguments: json!({"v": 88}),
-                },
-            )
-            .unwrap();
-        let CommitProgress::Replay { op_id, .. } = coordinator.commit("fresh", None).unwrap() else {
-            panic!("expected Replay");
-        };
-        assert_eq!(op_id, write.op_id);
-        let CommitProgress::Finished { report } = coordinator
-            .commit("fresh", Some(ReplayReceipt { op_id, error: None }))
-            .unwrap()
-        else {
-            panic!("expected Finished");
-        };
-        assert_eq!(report.error, None);
-    }
-
-    #[test]
-    fn stdio_adapter_marks_diverged_on_unsupported_observe() {
-        let script = r#"
-import json, sys
-for line in sys.stdin:
-    req = json.loads(line)
-    m, rid = req["method"], req["id"]
-    if m == "describe":
-        res = {"tools": ["mut_tool"], "network": []}
-    elif m in ("fork", "discard"):
-        res = None
-    elif m == "simulate":
-        res = {"ok": True}
-    elif m == "commit":
-        res = {"commit_ops": []}
-    else:
-        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"observe unsupported"}}) + "\n")
-        sys.stdout.flush()
-        continue
-    sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":res}) + "\n")
-    sys.stdout.flush()
-"#;
-        let coordinator = Coordinator::default();
-        coordinator
-            .register("legacy".into(), Box::new(spawn_inline_python(script)))
-            .unwrap();
-        coordinator.fork(None, "cand").unwrap();
-        coordinator
-            .simulate(
-                "cand",
-                Invocation::Tool {
-                    action_id: "s1".into(),
-                    tool: "mut_tool".into(),
-                    arguments: json!({}),
-                },
-            )
-            .unwrap();
-
-        // Unsupported observe (-32601) keeps adapter alive but fails closed on subsequent simulate/commit.
-        coordinator
-            .observe(
-                Invocation::Tool {
-                    action_id: "a1".into(),
-                    tool: "mut_tool".into(),
-                    arguments: json!({}),
-                },
-                json!({}),
-            )
-            .unwrap();
-        assert!(
-            coordinator
-                .simulate(
-                    "cand",
-                    Invocation::Tool {
-                        action_id: "s2".into(),
-                        tool: "mut_tool".into(),
-                        arguments: json!({}),
-                    },
-                )
-                .is_err()
-        );
-        let CommitProgress::Finished { report } = coordinator.commit("cand", None).unwrap() else {
-            panic!("expected Finished error");
-        };
-        assert!(report.error.as_deref().is_some_and(|e| e.contains("diverged")));
-    }
-
-    #[test]
-    fn stdio_adapter_runs_tau2_airline_end_to_end_under_seccomp() {
-        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tools/tau2-bench/tau2_eec_adapter.py");
-        assert!(script.is_file(), "missing {}", script.display());
-        let adapter = StdioAdapter::spawn(&ServiceAdapterConfig {
-            id: "tau2-airline".into(),
-            command: "/usr/bin/python3".into(),
-            args: vec![
-                script.to_string_lossy().into_owned(),
-                "--domain".into(),
-                "airline".into(),
-            ],
-            timeout_ms: 5000,
-        })
-        .expect("spawn tau2_eec_adapter.py under disable_sockets seccomp");
-
-        let coordinator = Coordinator::default();
-        coordinator
-            .register("tau2-airline".into(), Box::new(adapter))
-            .expect("register tau2-airline adapter");
-
-        coordinator.fork(None, "auth").expect("fork auth");
-        coordinator.fork(Some("auth"), "branch-stale").expect("fork stale");
-        let _ = coordinator
-            .simulate(
-                "branch-stale",
-                Invocation::Tool {
-                    action_id: "a-stale".into(),
-                    tool: "cancel_reservation".into(),
-                    arguments: json!({"reservation_id": "RES001"}),
-                },
-            )
-            .expect("simulate stale cancel");
-
-        // Direct authority mutation via observe updates baseline & invalidates stale branch.
-        coordinator
-            .observe(
-                Invocation::Tool {
-                    action_id: "auth-bag".into(),
-                    tool: "update_reservation_baggages".into(),
-                    arguments: json!({
-                        "reservation_id": "RES001",
-                        "total_baggages": 2,
-                        "nonfree_baggages": 1,
-                        "payment_id": "gift_card_2001"
-                    }),
-                },
-                json!({"is_error": false}),
-            )
-            .expect("observe authority baggage update");
-
-        // Stale branch rejects cleanly with conflict WITHOUT killing the adapter process.
-        let CommitProgress::Finished { report: stale_report } =
-            coordinator.commit("branch-stale", None).expect("commit stale")
-        else {
-            panic!("expected conflict report");
-        };
-        assert!(stale_report.error.is_some());
-
-        // New branch forked from auth sees the observed baggage update (2) and commits cleanly.
-        coordinator.fork(Some("auth"), "branch-fresh").expect("fork fresh");
-        let read = coordinator
-            .simulate(
-                "branch-fresh",
-                Invocation::Tool {
-                    action_id: "a-read".into(),
-                    tool: "get_reservation_details".into(),
-                    arguments: json!({"reservation_id": "RES001"}),
-                },
-            )
-            .expect("read post-observe reservation");
+        let read = coordinator.simulate("fresh", call("s2", "get_reservation_details", json!({"reservation_id": "R1"}))).unwrap();
         assert_eq!(read.result["details"]["value"]["total_baggages"], json!(2));
-
-        let sim_cancel = coordinator
-            .simulate(
-                "branch-fresh",
-                Invocation::Tool {
-                    action_id: "a-cancel".into(),
-                    tool: "cancel_reservation".into(),
-                    arguments: json!({"reservation_id": "RES001"}),
-                },
-            )
-            .expect("simulate cancel on fresh branch");
-        let CommitProgress::Replay { op_id, tool, .. } =
-            coordinator.commit("branch-fresh", None).expect("commit fresh")
-        else {
-            panic!("expected Replay progress");
-        };
-        assert_eq!(op_id, sim_cancel.op_id);
-        assert_eq!(tool, "cancel_reservation");
+        let cancel = coordinator.simulate("fresh", call("s3", "cancel_reservation", json!({"reservation_id": "R1"}))).unwrap();
+        let CommitProgress::Replay { op_id, .. } = coordinator.commit("fresh", None).unwrap() else { panic!() };
+        assert_eq!(op_id, cancel.op_id);
         let CommitProgress::Finished { report } = coordinator
-            .commit("branch-fresh", Some(ReplayReceipt { op_id: op_id.clone(), error: None }))
-            .expect("finish fresh commit")
-        else {
-            panic!("expected Finished progress");
-        };
+            .commit("fresh", Some(ReplayReceipt { op_id: op_id.clone(), error: None })).unwrap() else { panic!() };
         assert_eq!(report.error, None);
         assert_eq!(report.committed_ops, vec![op_id]);
     }

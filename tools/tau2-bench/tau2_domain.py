@@ -1,4 +1,4 @@
-"""Pure-stdlib τ²-Bench Airline & Retail domain engine, fixtures, and DB hashing.
+"""Pure-stdlib τ²-Bench Airline & Retail domain engine, schemas, and DB hashing.
 
 Designed to run cleanly inside AScout's StdioAdapter seccomp sandbox
 (`disable_sockets`, cleared environment): uses only pure Python standard
@@ -883,20 +883,6 @@ class Tau2DomainEngine:
         return copy.deepcopy(order_mut)
 
 
-def builtin_fixture_db(domain: str) -> dict[str, Any]:
-    """Return a compact, deterministic Airline or Retail DB for offline testing."""
-    from fixtures import raw_fixture_db
-
-    return normalize_db(domain, raw_fixture_db(domain))
-
-
-def builtin_fixture_tasks(domain: str) -> list[dict[str, Any]]:
-    """Return deterministic offline Airline or Retail evaluation tasks."""
-    from fixtures import builtin_fixture_tasks as _fixture_tasks
-
-    return _fixture_tasks(domain)
-
-
 def resolve_domain_data_dir(domain: str, tau2_root: str | Path | None) -> Path | None:
     """Resolve `<tau2_root>/data/tau2/domains/<domain>` (or `<tau2_root>/domains/<domain>`)."""
     if tau2_root is None:
@@ -913,19 +899,30 @@ def resolve_domain_data_dir(domain: str, tau2_root: str | Path | None) -> Path |
     return None
 
 
+def _require_domain_data_dir(domain: str, tau2_root: str | Path | None) -> Path:
+    data_dir = resolve_domain_data_dir(domain, tau2_root)
+    if data_dir is None:
+        raise FileNotFoundError(
+            f"τ²-Bench {domain} dataset not found (tau2_root={tau2_root!r}); "
+            "pass --db-path or --tau2-root / TAU2_BENCH_ROOT pointing to a real tau2-bench checkout"
+        )
+    return data_dir
+
+
 def load_domain_db(
     domain: str,
     *,
     db_path: str | Path | None = None,
     tau2_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Load real tau2-bench db.json if provided/present, else built-in offline fixture."""
+    """Load real tau2-bench db.json from --db-path or --tau2-root."""
     if db_path is not None:
-        return normalize_db(domain, json.loads(Path(db_path).read_text(encoding="utf-8")))
-    data_dir = resolve_domain_data_dir(domain, tau2_root)
-    if data_dir is not None:
-        return normalize_db(domain, json.loads((data_dir / "db.json").read_text(encoding="utf-8")))
-    return builtin_fixture_db(domain)
+        path = Path(db_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"τ²-Bench db.json not found: {path}")
+        return normalize_db(domain, json.loads(path.read_text(encoding="utf-8")))
+    data_dir = _require_domain_data_dir(domain, tau2_root)
+    return normalize_db(domain, json.loads((data_dir / "db.json").read_text(encoding="utf-8")))
 
 
 def load_domain_tasks(
@@ -934,13 +931,17 @@ def load_domain_tasks(
     tasks_path: str | Path | None = None,
     tau2_root: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Load real tau2-bench tasks.json if provided/present, else built-in offline fixtures."""
+    """Load real tau2-bench tasks.json from --tasks-path or --tau2-root."""
     if tasks_path is not None:
-        return json.loads(Path(tasks_path).read_text(encoding="utf-8"))
-    data_dir = resolve_domain_data_dir(domain, tau2_root)
-    if data_dir is not None and (data_dir / "tasks.json").is_file():
-        return json.loads((data_dir / "tasks.json").read_text(encoding="utf-8"))
-    return builtin_fixture_tasks(domain)
+        path = Path(tasks_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"τ²-Bench tasks.json not found: {path}")
+        return json.loads(path.read_text(encoding="utf-8"))
+    data_dir = _require_domain_data_dir(domain, tau2_root)
+    tasks_file = data_dir / "tasks.json"
+    if not tasks_file.is_file():
+        raise FileNotFoundError(f"τ²-Bench tasks.json not found: {tasks_file}")
+    return json.loads(tasks_file.read_text(encoding="utf-8"))
 
 
 def load_domain_splits(
@@ -948,12 +949,11 @@ def load_domain_splits(
     *,
     tau2_root: str | Path | None = None,
 ) -> dict[str, list[str]]:
-    data_dir = resolve_domain_data_dir(domain, tau2_root)
-    if data_dir is not None and (data_dir / "split_tasks.json").is_file():
-        return json.loads((data_dir / "split_tasks.json").read_text(encoding="utf-8"))
-    tasks = builtin_fixture_tasks(domain)
-    ids = [str(t["id"]) for t in tasks]
-    return {"base": ids, "test": ids, "train": []}
+    data_dir = _require_domain_data_dir(domain, tau2_root)
+    splits_file = data_dir / "split_tasks.json"
+    if not splits_file.is_file():
+        raise FileNotFoundError(f"τ²-Bench split_tasks.json not found: {splits_file}")
+    return json.loads(splits_file.read_text(encoding="utf-8"))
 
 
 def extract_initialization_actions(task: dict[str, Any] | None) -> list[dict[str, Any]]:

@@ -21,7 +21,7 @@ rules:
   - name: specagent_tau2_ascout
     admit:
       include: [{kind: model_inference, max_depth: 1}]
-      function: tau2_admit
+      function: admit
     launch: lazy
     predict:
       draft:
@@ -33,7 +33,7 @@ rules:
           AScout's isolated EEC snapshot so you can observe post-mutation results and continue
           drafting up to the chunk horizon. Final authority commit happens only after Strong review.
     extent:
-      function: tau2_extent
+      function: extent
       max_steps: 6
     effect:
       function: tau2_effect
@@ -51,6 +51,6 @@ rules:
         verifier_model: zai-coding-cn/glm-5.4
         verifier_thinking: "low"
         verifier_max_tokens: 2048
-    dispose: tau2_dispose
+    dispose: dispose
 record: true
-on_task_end: tau2_on_task_end
+on_task_end: on_task_end

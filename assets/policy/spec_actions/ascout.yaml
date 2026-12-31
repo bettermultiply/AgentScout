@@ -37,7 +37,7 @@ rules:
         thinking: low
         gate: {mode: fixed, delta: 0.0, cost: 0.0}
     extent:
-      function: ascout_extent
+      function: extent
       max_steps: 2
     effect:
       function: ascout_effect
