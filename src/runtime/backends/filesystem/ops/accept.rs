@@ -33,14 +33,20 @@ fn selected_file_delta(
 ) -> Result<(View, Vec<crate::protocol::contract::FilesystemConflict>), BackendError> {
     let mut delta = View::new();
     let mut conflicts = Vec::new();
+    let plain_dir = |node: &Node| node.kind == NodeKind::Dir && !node.opaque && node.redirect.is_none();
     for path in paths {
-        for parent in ancestors(path) {
-            for entry in [resolve_path_in_layers(base_layers, source, &parent)?,
-                resolve_path_in_environment(source, &parent)?,
-                resolve_path_in_environment(target, &parent)?] {
-                if !entry.is_some_and(|node| node.kind == NodeKind::Dir && !node.opaque && node.redirect.is_none()) {
-                    return Err(BackendError::new(format!("unsupported parent directory for {path}: {parent}")));
-                }
+        for parent in ancestors(path).into_iter().rev() {
+            let unsupported = || BackendError::new(format!("unsupported parent directory for {path}: {parent}"));
+            let source_dir = resolve_path_in_environment(source, &parent)?
+                .filter(|node| plain_dir(node) && node.mode & 0o7000 == 0)
+                .ok_or_else(unsupported)?;
+            let base = resolve_path_in_layers(base_layers, source, &parent)?;
+            let target = resolve_path_in_environment(target, &parent)?;
+            match (base.as_ref(), target.as_ref()) {
+                (None, None) => { delta.entry(parent).or_insert(source_dir); }
+                (None, Some(dir)) if plain_dir(dir) => {}
+                (Some(base), Some(target)) if plain_dir(base) && plain_dir(target) => {}
+                _ => return Err(unsupported()),
             }
         }
         let base = resolve_path_in_layers(base_layers, source, path)?;
@@ -70,6 +76,85 @@ fn selected_file_delta(
         }
     }
     Ok((delta, conflicts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn selection_fixture(root: &Path) -> (MountUnit, MountUnit) {
+        let mount = |name| MountUnit {
+            target: root.join("base"),
+            root_permissions: (0o755, 0, 0),
+            upper: root.join(name),
+            work: root.join("unused"),
+            lower: vec![],
+            layer_key: "mount".into(),
+        };
+        let (source, target) = (mount("source"), mount("target"));
+        for path in [&source.target, &source.upper, &target.upper] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::create_dir_all(source.upper.join("scout/sub")).unwrap();
+        for (path, value) in [("a.txt", "a"), ("b.txt", "b"), ("sub/b.txt", "nested"), ("unselected.txt", "private")] {
+            fs::write(source.upper.join("scout").join(path), value).unwrap();
+        }
+        (source, target)
+    }
+
+    #[test]
+    fn selective_salvage_creates_nested_parents_and_rolls_them_back() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, target) = selection_fixture(root.path());
+        let (delta, conflicts) = selected_file_delta(
+            &["scout/sub/b.txt".into(), "scout/a.txt".into()], &[], &source, &target,
+        ).unwrap();
+        assert!(conflicts.is_empty());
+        assert_eq!(delta.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["scout", "scout/a.txt", "scout/sub", "scout/sub/b.txt"]);
+        let mut journal = ReplayJournal::new(root.path().join("journal")).unwrap();
+        replay_delta(&ReplayRoot::Upper(&target.upper), &delta, &[], &[], &mut journal, &target.upper).unwrap();
+        assert_eq!(fs::read(target.upper.join("scout/a.txt")).unwrap(), b"a");
+        assert_eq!(fs::read(target.upper.join("scout/sub/b.txt")).unwrap(), b"nested");
+        assert!(!target.upper.join("scout/unselected.txt").exists());
+        assert!(journal.rollback().0.is_empty());
+        assert!(!target.upper.join("scout").exists());
+    }
+
+    #[test]
+    fn selective_salvage_preserves_independently_created_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, target) = selection_fixture(root.path());
+        let existing = target.upper.join("scout");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(existing.join("a.txt"), "target").unwrap();
+        let (delta, conflicts) = selected_file_delta(&["scout/b.txt".into()], &[], &source, &target).unwrap();
+        assert!(conflicts.is_empty());
+        assert!(!delta.contains_key("scout"));
+        let mut journal = ReplayJournal::new(root.path().join("journal")).unwrap();
+        replay_delta(&ReplayRoot::Upper(&target.upper), &delta, &[], &[], &mut journal, &target.upper).unwrap();
+        assert_eq!(fs::read(existing.join("a.txt")).unwrap(), b"target");
+        assert_eq!(fs::read(existing.join("b.txt")).unwrap(), b"b");
+        assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn selective_salvage_rejects_replaced_or_deleted_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, target) = selection_fixture(root.path());
+        let path = ["scout/a.txt".into()];
+        fs::write(target.upper.join("scout"), "file").unwrap();
+        let error = selected_file_delta(&path, &[], &source, &target).unwrap_err();
+        assert!(error.to_string().contains("unsupported parent directory"));
+        fs::remove_file(target.upper.join("scout")).unwrap();
+
+        let base = root.path().join("fork-layer");
+        fs::create_dir_all(source.layer_upper(&base).join("scout")).unwrap();
+        let error = selected_file_delta(&path, &[base], &source, &target).unwrap_err();
+        assert!(error.to_string().contains("unsupported parent directory"));
+    }
 }
 
 impl FilesystemBackend {

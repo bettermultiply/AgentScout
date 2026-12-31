@@ -3168,6 +3168,80 @@ mod cohort_tests {
     }
 
     #[test]
+    fn collect_yield_admits_authority_after_empty_yield_from_live_candidates() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        tree.rebalance_disabled = true;
+        let chance = tree.admit_chance("authority", "prior-model", "model", None, json!({}), None, Some(100)).unwrap();
+        tree.chance_mut(&chance).unwrap().speculation_kind = Some(ActionKind::ModelInference);
+        // The Authority has finished the tool requested by this earlier model.
+        // Its old tool calls are still in the Chance, but no reuse gate is open.
+        tree.record_authority_outcome(&chance, json!({
+            "tool_calls":[{"id":"authority-tool", "name":"bash"}]
+        }), None).unwrap();
+        let fact = |id: &str| ActionFinishedFact {
+            usage: None, action_id: id.into(), action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded, timestamp_ms: 2, started_at_ms: None,
+            result: Some(json!({"tool_name":"bash"})), evidence: None, tool_calls: None,
+        };
+        let candidates: [String; 2] = std::array::from_fn(|index| {
+            let command = tree.create_candidate(&chance, None, &json!({"kind":"model_output"})).unwrap();
+            let id = command.branch_id().to_owned();
+            let branch = tree.branch_mut(&id).unwrap();
+            branch.status = BranchStatus::Running;
+            branch.execution_state.agent = AgentExecutionState::Running;
+            branch.execution_state.turn_active = true;
+            branch.environment_id = Some(format!("env-{id}"));
+            branch.yielded = true;
+            branch.reattached = true;
+            let prior_yield = tree.yield_progress(&id);
+            let branch = tree.branch_mut(&id).unwrap();
+            branch.deferred_validation = Some(prior_yield);
+            let action = format!("candidate-tool-{index}");
+            branch.action_facts.insert(action.clone(), fact(&action));
+            id
+        });
+        tree.branch_mut("authority").unwrap().action_facts.insert("authority-tool".into(), fact("authority-tool"));
+        let request: BeforeActionRequest = serde_json::from_value(json!({
+            "task_id":tree.execution_id(), "branch_id":"authority", "action_id":"next-model",
+            "action_kind":"model_inference", "name":"model", "collect_yield":true, "timestamp_ms":3,
+        })).unwrap();
+        assert!(tree.before_action(request).unwrap().operations.is_empty());
+        let capabilities = RuntimeCapabilities::default();
+        let matches = tree.progress(&capabilities).unwrap().operations;
+        assert!(!matches.is_empty());
+        for (work, operation) in matches {
+            assert!(matches!(operation, ControlOperation::Match(_)));
+            let outcome = serde_json::from_value(json!({"verdict":"incompatible"})).unwrap();
+            tree.complete_work(work, Ok(ControlResult::Match(outcome))).unwrap();
+        }
+        let dispose = tree.progress(&capabilities).unwrap().operations;
+        let [(work, ControlOperation::Dispose(_, entries))] = dispose.as_slice() else {
+            panic!("expected one Dispose, got {dispose:?}");
+        };
+        let dispositions = entries.iter().map(|branch_id| BranchDispositionOutcome {
+            branch_id: branch_id.clone(),
+            outcome: ValidationOutcome {
+                compatible: false, verdict: "incompatible".into(), validated_at_ms: None,
+                validation_duration_ms: None, audit: None, policy_error: None,
+                intent: DispositionIntent::Yield(PartialDisposition::default(), YieldOptions {
+                    survive_promotion: true, ..Default::default()
+                }),
+            },
+        }).collect();
+        assert!(tree.complete_work(*work, Ok(ControlResult::Dispositions(dispositions))).unwrap().settlement_applied);
+        let operations = tree.progress(&capabilities).unwrap().operations;
+        assert!(matches!(operations.as_slice(), [(_, ControlOperation::EvaluateBeforeAction(request))]
+            if request.action_id == "next-model"), "expected model admission, got {operations:?}");
+        assert!(tree.pending_model_admission.is_none());
+        assert!(candidates.iter().all(|id| {
+            let branch = &tree.branches[id];
+            branch.status == BranchStatus::Running && branch.execution_state.turn_active && branch.survive_promotion
+        }));
+    }
+
+    #[test]
     fn same_cohort_yield_survives_active_non_replacement_promotion() {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.create_authority("authority", "").unwrap();

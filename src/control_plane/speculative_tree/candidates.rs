@@ -463,13 +463,22 @@ impl SpeculativeTree {
         let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };
         let Some(parent) = self.chance_parent(candidate) else { return false };
         let pending = self.pending_tool_reuse.as_ref();
-        !self.parent_is_in_flight(parent)
+        // The candidate's original model outcome remains visible after the tool gate
+        // closes, but only an open gate can record that a candidate was evaluated.
+        let unevaluated = match pending {
+            Some(pending) => pending.parent_branch_id == parent
+                && pending.model_action_id == model_action_id
+                && !pending.evaluated_candidates.contains(&candidate.branch_id),
+            None => self.lazy_tool_reuse_chance(parent).is_some_and(|chance| {
+                chance.operation_id == model_action_id
+                    && !chance.lazy_evaluated_candidates.contains(&candidate.branch_id)
+            }),
+        };
+        unevaluated
+            && !self.parent_is_in_flight(parent)
             && candidate.is_pending_candidate()
             && candidate.is_decidable()
             && candidate.yielded
-            && pending.as_ref().is_none_or(|pending| !pending.evaluated_candidates.contains(&candidate.branch_id))
-            && (pending.is_some() || self.lazy_tool_reuse_chance(parent)
-                .is_none_or(|chance| !chance.lazy_evaluated_candidates.contains(&candidate.branch_id)))
             && calls.iter().any(|call| call["id"].as_str().is_some_and(|id| {
                 pending.is_none_or(|pending| pending.model_action_id != model_action_id || !pending.claimed_targets.contains(id))
             }))
