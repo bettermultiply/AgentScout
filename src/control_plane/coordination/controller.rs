@@ -239,8 +239,8 @@ impl SpeculationCoordinator {
             ControlOperation::SessionToolMatch(parent, model) => {
                 let rule = policy.session_tool_reuse_rule()
                     .ok_or("No session tool reuse rule configured")?;
-                let pending = tree.pending_tool_reuse.as_ref().filter(|pending| {
-                    pending.parent_branch_id == *parent && pending.model_action_id == *model
+                let pending = tree.pending_tool_reuse.get(parent).filter(|pending| {
+                    pending.model_action_id == *model
                 }).ok_or("Session tool reuse boundary expired")?;
                 let mut context = ContextBuilder::build_at(&ContextScope {
                     tree, policy, decision: Decision::Match, rule_name: Some(rule),
@@ -1354,7 +1354,11 @@ impl SpeculationCoordinator {
                         "preview_truncated": preview_truncated, "truncated": preview_truncated || source_truncated}})
             }).collect();
             candidate_facts["sibling_reusable_tools"] = json!(sources);
-            candidate_facts["session_reusable_tools"] = session_tool_facts(tree);
+            candidate_facts["session_reusable_tools"] = if parent == tree.authority_branch_id.as_deref() {
+                session_tool_facts(tree)
+            } else {
+                json!([])
+            };
         }
         let active_tool_batch = tree.tool_reuse_boundary(branch)
             .filter(|_| branch.yielded || chance_id.and_then(|id| tree.chances.get(id)).is_some_and(|c|
@@ -1377,7 +1381,12 @@ impl SpeculationCoordinator {
         if let Some((model_action_id, tool_calls)) = active_tool_batch {
             authority_facts["tool_calls"] = json!(tool_calls);
             authority_facts["claimed_targets"] = json!(tool_calls.iter().filter_map(|call| call["id"].as_str())
-                .filter(|target| !tree.tool_reuse_target_available(model_action_id, target)).collect::<Vec<_>>());
+                .filter(|target| parent.is_some_and(|p| !tree.tool_reuse_target_available(p, model_action_id, target)))
+                .collect::<Vec<_>>());
+        } else if let Some((model_action_id, tool_calls)) = reuse_boundary {
+            authority_facts["claimed_targets"] = json!(tool_calls.iter().filter_map(|call| call["id"].as_str())
+                .filter(|target| parent.is_some_and(|p| !tree.tool_reuse_target_available(p, model_action_id, target)))
+                .collect::<Vec<_>>());
         } else if current_chance.is_none() {
             authority_facts["tool_calls"] = json!([]);
         }
@@ -1759,12 +1768,14 @@ impl SpeculationCoordinator {
                 for (source, fact) in tree.sibling_tool_sources(branch) {
                     sibling_sources.entry(source.to_owned()).or_default().insert(fact.action_id.clone());
                 }
-                for tool in &tree.session_reusable_tools {
-                    sibling_sources.entry(tool.branch_id.clone()).or_default().insert(tool.action_id.clone());
+                if parent == tree.authority_branch_id.as_deref() {
+                    for tool in &tree.session_reusable_tools {
+                        sibling_sources.entry(tool.branch_id.clone()).or_default().insert(tool.action_id.clone());
+                    }
                 }
                 let (targets, claimed_targets) = targets.difference(&repeated)
                     .map(|target| (*target).to_owned())
-                    .partition(|target| tree.tool_reuse_target_available(id, target));
+                    .partition(|target| parent.is_some_and(|p| tree.tool_reuse_target_available(p, id, target)));
                 ToolReuseBoundary {
                     model_action_id: id.to_owned(),
                     targets,
@@ -3054,7 +3065,7 @@ mod policy_span_tests {
         let policy = PolicyEngine::offline().compile(&std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets/policy/coding/policy.yaml")).unwrap();
         let (tree, branch_id) = lazy_tool_reuse_tree();
-        assert!(tree.pending_tool_reuse.is_none());
+        assert!(tree.pending_tool_reuse.is_empty());
         let mut work = SpeculationCoordinator::prepare_match(&policy, &tree, &branch_id,
             tree.branch_proposal(&branch_id).unwrap(), "model", &Value::Null, &Value::Null, 3).unwrap();
         work.probe(|_| None, &[], |context| {
@@ -3074,7 +3085,7 @@ mod policy_span_tests {
             &chance_id, None, &json!({"kind":"tool_result"}),
         ).unwrap() else { unreachable!() };
         assert!(!tree.branch(&branch_id).unwrap().yielded);
-        assert!(tree.pending_tool_reuse.is_none());
+        assert!(tree.pending_tool_reuse.is_empty());
         let mut work = SpeculationCoordinator::prepare_match(&policy, &tree, &branch_id,
             tree.branch_proposal(&branch_id).unwrap(), "target", &Value::Null, &Value::Null, 3).unwrap();
         work.probe(|_| None, &[], |context| {

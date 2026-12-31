@@ -178,6 +178,7 @@ impl SpeculativeTree {
     }
 
     fn handle_turn_completed(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
+        self.pending_tool_reuse.remove(branch_id);
         let branch = self.branch_mut(branch_id)?;
         let active = branch.execution_state.turn_active;
         branch.execution_state.turn_active = false;
@@ -568,10 +569,17 @@ impl SpeculativeTree {
                 )?;
             }
             (ActionKind::ModelInference, ActionStatus::Succeeded) => {
-                if arbitration_waiting && self.authority_branch_id.as_deref() == Some(branch_id.as_str()) {
+                let accepts_tool_reuse = self.branches.get(&branch_id).is_some_and(|branch| {
+                    self.authority_branch_id.as_deref() == Some(branch_id.as_str())
+                        && branch.status.is_live_authority()
+                        || branch.role == BranchRole::Candidate
+                            && branch.is_decidable()
+                            && !branch.status.is_discarded()
+                });
+                if arbitration_waiting && accepts_tool_reuse {
                     let tool_calls = self.branch(&branch_id)?.action_facts[&action_id].tool_calls.as_ref()
                         .and_then(Value::as_array).cloned().unwrap_or_default();
-                    self.pending_tool_reuse = Some(PendingToolReuse {
+                    self.pending_tool_reuse.insert(branch_id.clone(), PendingToolReuse {
                         parent_branch_id: branch_id.clone(), model_action_id: action_id.clone(), tool_calls,
                         claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
                         session_matched: false, release_needed: true,
@@ -694,6 +702,9 @@ impl SpeculativeTree {
         }) {
             self.pending_model_admission = None;
             self.clear_yield_boundaries();
+        }
+        if self.pending_tool_reuse.get(branch_id).is_some_and(|pending| pending.model_action_id == action_id) {
+            self.pending_tool_reuse.remove(branch_id);
         }
         if arbitration_waiting.unwrap_or(release) && self.branch(branch_id)?.status != BranchStatus::Discarded {
             // A failed stream can leave the adapter's post-inference hold in place.
@@ -984,6 +995,7 @@ impl SpeculativeTree {
         branch_id: &str,
         reason: String,
     ) -> io::Result<Vec<AgentCommand>> {
+        self.pending_tool_reuse.remove(branch_id);
         self.record_session_interruption(Some(branch_id), "Branch failed");
         let status = self.branch(branch_id)?.status;
         if status.is_discarded() {
@@ -1180,7 +1192,7 @@ impl SpeculativeTree {
                 }
                 let part = !matches!(outcome, Acceptance::Full);
                 let invalidated = self.authority_branch_id.as_deref() != Some(&old)
-                    && self.acceptance_target(self.branch(branch_id)?).is_none();
+                    && self.transfer_target(self.branch(branch_id)?, part).is_none();
                 if !part && !kept_source_environment {
                     let target = self.branch_mut(&old)?.environment_id.take();
                     let source = std::mem::replace(&mut self.branch_mut(branch_id)?.environment_id, target);
@@ -1197,7 +1209,7 @@ impl SpeculativeTree {
                         true,
                     );
                 }
-                if let Some(pending) = self.pending_tool_reuse.as_mut().filter(|pending| pending.parent_branch_id == old) {
+                if let Some(pending) = self.pending_tool_reuse.get_mut(&old) {
                     pending.claimed_targets.extend(reuse.iter().filter(|mapping| mapping.model_action_id.as_deref() == Some(&pending.model_action_id))
                         .map(|mapping| mapping.target_action_id.clone()));
                 }
@@ -1503,6 +1515,7 @@ impl SpeculativeTree {
         parent: &str,
         preserve_candidates: bool,
     ) -> io::Result<Vec<AgentCommand>> {
+        self.pending_tool_reuse.remove(parent);
         self.change_status(parent, BranchStatus::Discarded, "Parent continuation replaced")?;
         let mut commands = vec![self.make_discard_command(parent)?];
         let obsolete: Vec<_> = self
@@ -1964,7 +1977,7 @@ pub(super) mod delivery_tests {
                 });
             }
         }
-        tree.pending_tool_reuse = Some(PendingToolReuse {
+        tree.pending_tool_reuse.insert("authority".into(), PendingToolReuse {
             parent_branch_id: "authority".into(), model_action_id: "current".into(),
             tool_calls: vec![json!({"id":"target", "name":"bash"})],
             claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
@@ -2028,7 +2041,7 @@ pub(super) mod delivery_tests {
     fn no_live_candidate_releases_arbitration_immediately() {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.create_authority("authority", "").unwrap();
-        tree.pending_tool_reuse = Some(PendingToolReuse {
+        tree.pending_tool_reuse.insert("authority".into(), PendingToolReuse {
             parent_branch_id: "authority".into(), model_action_id: "model".into(),
             tool_calls: vec![json!({"id":"target","name":"bash"})],
             claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
@@ -2064,7 +2077,7 @@ pub(super) mod delivery_tests {
             action_reads: json!({"paths":["/work/a"],"truncated":true}),
             read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(), reads_incomplete: true,
         });
-        let pending = tree.pending_tool_reuse.as_mut().unwrap();
+        let pending = tree.pending_tool_reuse.get_mut("authority").unwrap();
         pending.release_needed = true;
         for hit in [true, false] {
             let mut tree = tree.clone();
@@ -2078,7 +2091,7 @@ pub(super) mod delivery_tests {
             let mappings = if hit { json!([{"sources":[{"branch_id":donor,"action_id":"a"}], "target_action_id":"target"}]) } else { json!([]) };
             let outcome = serde_json::from_value(json!({"verdict":"incompatible", "reusable_tools":mappings})).unwrap();
             let actions = tree.complete_work(*work, Ok(ControlResult::Match(outcome))).unwrap();
-            assert!(tree.pending_tool_reuse.is_none());
+            assert!(tree.pending_tool_reuse.is_empty());
             assert!(actions.commands.iter().any(|command| matches!(command,
                 AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
                 if branch_id == "authority" && operation_id == "current" && outcome["phase"] == "continue"
@@ -2262,7 +2275,7 @@ pub(super) mod delivery_tests {
     #[test]
     fn progress_matches_yielded_candidate_at_lazy_tool_boundary() {
         let (mut tree, winner) = lazy_tool_reuse_tree();
-        assert!(tree.pending_tool_reuse.is_none());
+        assert!(tree.pending_tool_reuse.is_empty());
 
         let actions = tree.progress(&crate::protocol::contract::RuntimeCapabilities::default()).unwrap();
 
@@ -2474,5 +2487,281 @@ pub(super) mod delivery_tests {
         assert_eq!(operation_id, "pred-cand-0");
         assert_eq!(outcome["phase"], "simulate");
         assert_eq!(outcome["speculation_skipped"], true);
+    }
+
+    fn nested_candidate_tree() -> (SpeculativeTree, String, String, String) {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.set_execution_id("task-1".into()).unwrap();
+        tree.create_authority("authority", "/work").unwrap();
+        tree.bind_environment("authority", "env-auth".into()).unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+
+        // Depth-1 candidate B1 (e.g., specagent_cow) under Authority's held model_inference.
+        let b1 = candidate(&mut tree, "auth-model-1");
+        tree.bind_environment(&b1, "env-b1".into()).unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: b1.clone() }).unwrap();
+        tree.branch_mut(&b1).unwrap().status = BranchStatus::Running;
+
+        // Depth-2 candidate B2 (e.g., tomasullm_model_runahead) under B1's model_inference.
+        tree.register_action(&b1, "b1-model-2".into(), ActionRecord {
+            action_kind: ActionKind::ModelInference, name: "model".into(),
+            parent_action_id: None, arguments: None, started_at_ms: Some(110), progress: None,
+        }).unwrap();
+        let inner_chance = tree.admit_chance(&b1, "b1-model-2", "model", None, json!({}), None, Some(110)).unwrap();
+        let AgentCommand::StartCandidate { branch_id: b2, .. } = tree
+            .create_candidate(&inner_chance, None, &json!({"kind": "predicted_tool_calls"}))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        tree.bind_environment(&b2, "env-b2".into()).unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: b2.clone() }).unwrap();
+        let b2_rec = tree.branch_mut(&b2).unwrap();
+        b2_rec.status = BranchStatus::Finished;
+        b2_rec.execution_state.turn_active = false;
+        b2_rec.action_facts.insert("b2-test".into(), ActionFinishedFact {
+            action_id: "b2-test".into(),
+            action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded,
+            timestamp_ms: 120,
+            started_at_ms: Some(115),
+            result: Some(json!({"tool_name": "bash", "arguments": {"command": "pytest tests/test_a.py"}, "content": [{"type": "text", "text": "1 passed"}]})),
+            evidence: None,
+            tool_calls: None,
+            usage: None,
+        });
+        (tree, b1, b2, inner_chance)
+    }
+
+    #[test]
+    fn nested_tool_reuse_into_active_candidate_parent() {
+        let (mut tree, b1, b2, inner_chance) = nested_candidate_tree();
+        // B1's model_inference finishes with tool_calls and arbitration_waiting=true.
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(),
+            branch_id: b1.clone(),
+            action_id: "b1-model-2".into(),
+            action_kind: ActionKind::ModelInference,
+            status: ActionStatus::Succeeded,
+            result: json!({"tool_calls": [{"id": "b1-call-1", "name": "bash", "arguments": {"command": "pytest tests/test_a.py"}}]}),
+            evidence: Some(json!({"arbitration_waiting": true})),
+            timestamp_ms: 125,
+        }).unwrap();
+
+        // Per-branch pending_tool_reuse opened for B1 (not Authority).
+        assert!(tree.pending_tool_reuse.contains_key(&b1));
+        assert!(!tree.pending_tool_reuse.contains_key("authority"));
+
+        // B2 gets a valid tool_reuse_boundary targeting B1's model_inference tool_calls.
+        let boundary = tree.tool_reuse_boundary(tree.branch(&b2).unwrap()).expect("nested model_inference reuse boundary");
+        assert_eq!(boundary.0, "b1-model-2");
+        assert_eq!(boundary.1[0]["id"], "b1-call-1");
+        let reuse: ToolReuse = serde_json::from_value(json!({
+            "sources": [{"action_id": "b2-test"}],
+            "model_action_id": "b1-model-2",
+            "target_action_id": "b1-call-1"
+        })).unwrap();
+        assert!(tree.valid_tool_reuse(tree.branch(&b2).unwrap(), &[reuse.clone()]));
+
+        // Authority-level session_reusable_tools MUST NOT be reused into a candidate parent with COW state.
+        tree.session_reusable_tools.push_back(SessionReusableTool {
+            started_at_ms: None,
+            branch_id: "retired-auth-cand".into(),
+            action_id: "auth-read".into(),
+            tool_name: "bash".into(),
+            arguments: json!({"command": "pytest tests/test_a.py"}),
+            exit_code: Some(0),
+            is_error: false,
+            output_text: "ok".into(),
+            source_truncated: false,
+            preview_truncated: false,
+            truncated: false,
+            action_reads: Value::Null,
+            read_paths: BTreeSet::new(),
+            read_dirs: BTreeSet::new(),
+            reads_incomplete: false,
+        });
+        let stale_session_reuse: ToolReuse = serde_json::from_value(json!({
+            "sources": [{"branch_id": "retired-auth-cand", "action_id": "auth-read"}],
+            "model_action_id": "b1-model-2",
+            "target_action_id": "b1-call-1"
+        })).unwrap();
+        assert!(!tree.valid_tool_reuse(tree.branch(&b2).unwrap(), &[stale_session_reuse]));
+
+        // Complete partial Promote of B2 into B1, verify claimed_targets recorded on B1 and B1 releases cleanly.
+        tree.pending_acceptance = Some(PendingAcceptance {
+            branch_id: b2.clone(),
+            interrupted: false,
+            reuse_source_branches: BTreeSet::new(),
+            stage: AcceptanceStage::Committing {
+                outcome: Acceptance::PartResults { results: vec![] },
+                kept_source_environment: false,
+                previous_status: BranchStatus::Finished,
+                accepted: false,
+                yielded: None,
+                reuse: vec![reuse],
+                model_output: None,
+                validation_id: 21,
+                yield_options: YieldOptions::default(),
+            },
+        });
+        let post_promote_cmds = tree.apply_command_result(&b2, "part-promote-b2", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
+        assert!(tree.pending_tool_reuse[&b1].claimed_targets.contains("b1-call-1"));
+        assert!(!tree.tool_reuse_target_available(&b1, "b1-model-2", "b1-call-1"));
+        // Acknowledge cancel_acceptance on B1 via handle_command_result so pending_commands clears.
+        for cmd in post_promote_cmds {
+            if let AgentCommand::CancelAcceptance { branch_id, command_id, generation } = cmd {
+                tree.handle_command_result(&command_id, &branch_id, None, CommandOperation::CancelAcceptance, CommandStatus::Applied, generation, None).unwrap();
+            }
+        }
+
+        // Release B1's arbitration gate once B2 is discarded and chance wait finishes.
+        let _ = tree.finish_chance_wait(&inner_chance);
+        let mut flush_actions = ControlActions::default();
+        tree.flush_tool_reuse(&mut flush_actions).unwrap();
+        assert!(!tree.pending_tool_reuse.contains_key(&b1));
+        assert!(flush_actions.commands.iter().any(|cmd| matches!(cmd,
+            AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
+            if branch_id == &b1 && operation_id == "b1-model-2" && outcome["phase"] == "continue")));
+
+        // Also verify lazy tool_execution boundary on candidate parent B1.
+        let (mut tree2, b1_2, b2_2, _) = nested_candidate_tree();
+        tree2.branch_mut(&b2_2).unwrap().yielded = true;
+        tree2.register_action(&b1_2, "b1-tool-3".into(), ActionRecord {
+            action_kind: ActionKind::ToolExecution, name: "bash".into(),
+            parent_action_id: None, arguments: Some(json!({"command": "pytest tests/test_a.py"})),
+            started_at_ms: Some(130), progress: None,
+        }).unwrap();
+        let _lazy = tree2.admit_chance(&b1_2, "b1-tool-3", "bash", None, json!({"command": "pytest tests/test_a.py"}), None, Some(130)).unwrap();
+        let lazy_boundary = tree2.tool_reuse_boundary(tree2.branch(&b2_2).unwrap()).expect("nested lazy tool_execution reuse boundary");
+        assert_eq!(lazy_boundary.0, "b1-tool-3");
+        assert_eq!(lazy_boundary.1[0]["id"], "b1-tool-3");
+    }
+
+    #[test]
+    fn nested_partial_delivery_allows_same_assumptions_and_blocks_cross_ancestor() {
+        let (mut tree, b1, b2, inner_chance) = nested_candidate_tree();
+        let part = PartialDisposition {
+            results: vec![NotifiedResult {
+                id: "b2-test".into(),
+                files: vec![],
+                notification: "Verified speculative observation (bash pytest tests/test_a.py) [exit=0]".into(),
+                include_assistant_text: false,
+                include_thinking: false,
+            }],
+            reuse: None,
+            model_output: None,
+        };
+        let mut actions = ControlActions::default();
+        assert!(tree.apply_partial_delivery(&b2, &inner_chance, &part, false, true, &mut actions).unwrap());
+        assert!(actions.commands.iter().any(|cmd| matches!(cmd,
+            AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
+            if branch_id == &b1 && operation_id == "b1-model-2"
+                && outcome["results"].as_array().is_some_and(|arr| arr.len() == 1))));
+
+        // Cross-ancestor unresolved assumption (extra assumption not held by target B1) MUST still be blocked!
+        let (mut tree2, _b1_2, b2_2, inner_chance_2) = nested_candidate_tree();
+        tree2.branch_mut(&b2_2).unwrap().assumption_set.push(Assumption {
+            chance_id: "unrelated-unresolved-chance".into(),
+            proposal_id: "unrelated-proposal".into(),
+        });
+        let mut blocked_actions = ControlActions::default();
+        assert!(!tree2.apply_partial_delivery(&b2_2, &inner_chance_2, &part, false, true, &mut blocked_actions).unwrap());
+        assert!(blocked_actions.commands.is_empty());
+    }
+
+    #[test]
+    fn per_branch_pending_tool_reuse_cleans_up_on_discard_and_promote() {
+        let (mut tree, b1, _b2, _) = nested_candidate_tree();
+        tree.pending_tool_reuse.insert("authority".into(), PendingToolReuse {
+            parent_branch_id: "authority".into(), model_action_id: "auth-model-1".into(),
+            tool_calls: vec![json!({"id": "auth-call", "name": "bash"})],
+            claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
+            session_matched: false, release_needed: true,
+        });
+        tree.pending_tool_reuse.insert(b1.clone(), PendingToolReuse {
+            parent_branch_id: b1.clone(), model_action_id: "b1-model-2".into(),
+            tool_calls: vec![json!({"id": "b1-call", "name": "bash"})],
+            claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
+            session_matched: false, release_needed: true,
+        });
+
+        // Discarding B1 removes B1's entry while leaving Authority's entry intact.
+        let mut tree_discard = tree.clone();
+        tree_discard.discard_candidate(&b1, DiscardedReason::MatchRejected, "discard b1").unwrap();
+        assert!(!tree_discard.pending_tool_reuse.contains_key(&b1));
+        assert!(tree_discard.pending_tool_reuse.contains_key("authority"));
+
+        // Promoting B1 to Authority retires old Authority's pending_tool_reuse cleanly.
+        let mut tree_promote = tree;
+        tree_promote.apply_promote(&b1, false).unwrap();
+        assert!(!tree_promote.pending_tool_reuse.contains_key("authority"));
+    }
+
+    #[test]
+    fn nested_tool_reuse_rejected_on_stale_write_conflict() {
+        let (mut tree, b1, b2, inner_chance) = nested_candidate_tree();
+        // Record that B2 read /work/app.py during a tool call via real ActionStarted + ActionFinished,
+        // while B1 wrote /work/app.py after the fork.
+        tree.branch_mut(&b2).unwrap().status = BranchStatus::Running;
+        tree.branch_mut(&b2).unwrap().execution_state.turn_active = true;
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(),
+            branch_id: b2.clone(),
+            action_id: "b2-read-app".into(),
+            action_kind: ActionKind::ToolExecution,
+            name: "bash".into(),
+            parent_action_id: None,
+            arguments: json!({"command": "pytest tests/test_a.py"}),
+            checkpoint: None,
+            timestamp_ms: 121,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(),
+            branch_id: b2.clone(),
+            action_id: "b2-read-app".into(),
+            action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded,
+            result: json!({"tool_name": "bash", "arguments": {"command": "pytest tests/test_a.py"}, "content": [{"type": "text", "text": "1 passed"}]}),
+            evidence: Some(json!({"action_reads": {"paths": ["/work/app.py"], "truncated": false}})),
+            timestamp_ms: 122,
+        }).unwrap();
+        tree.branch_mut(&b2).unwrap().status = BranchStatus::Finished;
+        tree.branch_mut(&b2).unwrap().execution_state.turn_active = false;
+        let inner = tree.chance_mut(&inner_chance).unwrap();
+        inner.deferred_forked = true;
+        inner.authority_evidence = Some(json!({
+            "action_writes_post_fork": {"paths": ["/work/app.py"], "truncated": false}
+        }));
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(),
+            branch_id: b1.clone(),
+            action_id: "b1-model-2".into(),
+            action_kind: ActionKind::ModelInference,
+            status: ActionStatus::Succeeded,
+            result: json!({"tool_calls": [{"id": "b1-call-1", "name": "bash", "arguments": {"command": "pytest tests/test_a.py"}}]}),
+            evidence: Some(json!({"arbitration_waiting": true})),
+            timestamp_ms: 125,
+        }).unwrap();
+
+        let (w_post, complete_post) = tree.deferred_fork_post_writes(&inner_chance, &[]).unwrap();
+        let (unsalvageable, _) = tree.branch(&b2).unwrap().progress.deferred_reuse(&w_post, complete_post);
+        assert!(unsalvageable.contains("b2-read-app"), "stale post-fork write on depth-1 parent must mark depth-2 tool unsalvageable");
+
+        // And sibling reuse from a stale sibling is also excluded by unsafe_sibling_tool_sources.
+        let b2_sibling = {
+            let AgentCommand::StartCandidate { branch_id, .. } = tree
+                .create_candidate(&inner_chance, None, &json!({"kind": "model_output"}))
+                .unwrap()
+            else { unreachable!() };
+            branch_id
+        };
+        let offered: Vec<_> = tree.sibling_tool_sources(tree.branch(&b2_sibling).unwrap())
+            .map(|(_, fact)| fact.action_id.clone())
+            .collect();
+        assert!(
+            !offered.contains(&"b2-read-app".to_string()),
+            "stale depth-2 sibling tool with conflicting post-fork write must not be offered for reuse"
+        );
     }
 }

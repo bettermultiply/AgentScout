@@ -115,5 +115,40 @@ rules:
       policy_config:
         max_batch_chars: 8000
 
+  - name: tomasullm_model_runahead
+    admit:
+      include:
+        - {kind: model_inference, max_depth: 2}
+      function: admit_nested_model_runahead
+    launch: eager
+    predict:
+      function: runahead_predict_model_action
+      history: {mode: transcript_tail, max_entries: 32}
+      action_io_scope: full
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: low
+      policy_config:
+        max_live_candidates: 6
+        proposal_label: tomasullm_model_runahead
+        static_post_edit_only: true
+    extent:
+      function: runahead_extent
+      max_steps: 2
+    effect:
+      function: runahead_effect
+      fs_write: allow
+    match:
+      function: runahead_match
+      session_tool_reuse: true
+      history: {mode: transcript_tail, max_entries: 16}
+      action_io_scope: since_chance
+      policy_config:
+        max_batch_chars: 8000
+    dispose:
+      function: runahead_dispose
+      policy_config:
+        max_batch_chars: 8000
+
 record: true
 on_task_end: composed_on_task_end

@@ -59,6 +59,7 @@ except ImportError:
 
 TOOL_RUNAHEAD = _base.TOOL_RUNAHEAD
 TOMASULLM_RUNAHEAD = 'tomasullm_runahead'
+TOMASULLM_MODEL_RUNAHEAD = 'tomasullm_model_runahead'
 MODEL_ACTION_DRAFT = _base.MODEL_ACTION_DRAFT
 POST_EDIT_TEST = 'post_edit_test'
 NESTED_CHILD_OWNER = _base.NESTED_CHILD_OWNER
@@ -398,6 +399,7 @@ def runahead_predict_model_action(
     if slots <= 0:
         return ap.Abstain('protected_slot_unavailable')
 
+    static_only = bool(policy_config.get('static_post_edit_only', False))
     static_plan = _static_post_edit_command(history, action_writes, policy_state, workspace)
     if static_plan is not None:
         epoch_id, target, cmd = static_plan
@@ -409,7 +411,7 @@ def runahead_predict_model_action(
                 provenance=ap.Provenance(source='static_repo_profile', label=POST_EDIT_TEST, extra={'rank': 1}),
             ),
         ]
-        if slots >= 2:
+        if not static_only and slots >= 2:
             proposals.append(ap.Proposal(
                 provenance=ap.Provenance(source='draft_model', label=MODEL_ACTION_DRAFT, extra={'rank': 2}),
             ))
@@ -421,6 +423,8 @@ def runahead_predict_model_action(
             {'post_edit_epoch_id': epoch_id, 'post_edit_epoch_targets': [*prior, target]},
         )
 
+    if static_only:
+        return ap.Abstain('no_post_edit_test')
     return _base.predict_model_action(runtime, active_branches, policy_config)
 
 
@@ -435,7 +439,7 @@ def runahead_extent(
 def _is_tool_runahead(proposal: ap.ProposalView, candidate: ap.CandidateFacts) -> bool:
     if proposal.rule_name in (TOOL_RUNAHEAD, TOMASULLM_RUNAHEAD) or proposal.label in (TOOL_RUNAHEAD, TOMASULLM_RUNAHEAD):
         return True
-    if proposal.rule_name == MODEL_ACTION_DRAFT or proposal.label in (MODEL_ACTION_DRAFT, POST_EDIT_TEST):
+    if proposal.rule_name in (MODEL_ACTION_DRAFT, TOMASULLM_MODEL_RUNAHEAD) or proposal.label in (MODEL_ACTION_DRAFT, POST_EDIT_TEST, TOMASULLM_MODEL_RUNAHEAD):
         return False
     return _base._is_tool_runahead(proposal, candidate)
 
@@ -854,8 +858,10 @@ def _match_tool_reuse(
                     break
         return ap.Match.incompatible(details)
 
-    # Non-binary observation Salvage (outer, fresh, zero-write read/test that didn't match current call).
-    if own_source is not None and own_clean_readonly and not is_nested:
+    # Non-binary observation Salvage (fresh, zero-write read/test that didn't match current call).
+    # Allowed for outer run-ahead and nested model_action_draft (depth 2 -> depth 1 candidate parent);
+    # nested bash-chain tool_runahead continues to park via Yield instead.
+    if own_source is not None and own_clean_readonly and (not is_nested or mode == MODEL_ACTION_DRAFT):
         matched_claimed = any(
             call.get('id') in claimed
             and _match_single_source_exact_or_pipe(

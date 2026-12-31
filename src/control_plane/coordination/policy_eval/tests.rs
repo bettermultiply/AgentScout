@@ -882,7 +882,7 @@ fn session_tool_match_validates_and_delivers_reuse_without_live_candidates() {
         read_dirs: Default::default(),
         reads_incomplete: true,
     });
-    tree.pending_tool_reuse = Some(PendingToolReuse {
+    tree.pending_tool_reuse.insert("root".into(), PendingToolReuse {
         parent_branch_id: "root".into(),
         model_action_id: "model".into(),
         tool_calls: vec![json!({"id": "target", "name": "bash", "arguments": {

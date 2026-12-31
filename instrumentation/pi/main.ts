@@ -231,6 +231,7 @@ function clearToolBranches(branch: string) {
 }
 const reusedToolResults = new Map<string, {source?: ToolResultMessage; packed?: string; remainder?: ToolReuse; origin: object}>();
 const retainedToolResults = new RetainedToolResults();
+const branchParents = new Map<string, string>();
 let nextAction = 1;
 if (!socketPath) throw Error('usage: main.ts <socket> <agent> [--model provider/model] [--thinking level]');
 let modelPattern, modelsPath;
@@ -352,6 +353,10 @@ async function stopSession(branch) {
             .catch(() => {});
     }
     pendingToolNames.delete(branch);
+    branchParents.delete(branch);
+    for (const [child, parent] of branchParents) {
+        if (parent === branch) branchParents.delete(child);
+    }
     session?.dispose();sessions.delete(branch);modelActions.delete(branch);
     transcriptScans.delete(branch);
     transcriptQueues.delete(branch);
@@ -979,11 +984,14 @@ function install(session,branch) {
                     const content=structuredClone(event.message.content);
                     const tool_calls=content.filter(part=>part.type==='toolCall');
                     const checkpoint = checkpoints.get(key(branch, action.action_id));
-                    const hasLiveCandidate = branch === authority && tool_calls.length > 0
-                        && [...sessions.keys()].some(id => id !== authority && !cancelled.has(id));
+                    const hasLiveCandidate = tool_calls.length > 0
+                        && [...sessions.keys()].some(id => id !== branch && !cancelled.has(id)
+                            && (branch === authority || branchParents.get(id) === branch || yieldCandidates.get(id) === branch));
+                    const hasRetainedTool = branch === authority
+                        && tool_calls.some(call => retainedToolResults.hasTool(call.name));
                     const arbitration_waiting = Boolean((checkpoint?.model && !checkpoint.speculationSkipped)
                         || hasLiveCandidate
-                        || (branch === authority && tool_calls.some(call => retainedToolResults.hasTool(call.name))));
+                        || hasRetainedTool);
                     if (arbitration_waiting) gate.block(branch, 'result_arbitration', action.action_id);
                     const evidence = {tool_calls, arbitration_waiting, ...(action.reusedModelOutput ? {reused_model_output: true} : {})};
                     void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status,result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`,usage:event.message.usage},evidence,timestamp_ms:Date.now()});
@@ -1319,6 +1327,7 @@ async function handle(command) {
             const parent=sessions.get(command.parent_branch_id),checkpoint=checkpoints.get(key(command.parent_branch_id,command.operation_id));
             if(!parent||!checkpoint||checkpoint.checkpoint.adapter!==command.checkpoint?.adapter||checkpoint.checkpoint.kind!==command.checkpoint?.kind||checkpoint.checkpoint.opaqueId!==command.checkpoint?.opaqueId)throw Error('Candidate requires its parent and registered checkpoint');
             checkpoint.speculationSkipped = false;
+            branchParents.set(branch, command.parent_branch_id);
             const source = tree.branches.get(command.parent_branch_id).manager;
             const modelPrediction = command.prediction == null;
             const options = command.model_options;
@@ -1613,6 +1622,10 @@ async function handle(command) {
             }
             if (replacesAuthority) {
                 authority = branch;
+                branchParents.delete(branch);
+                for (const [child, childParent] of branchParents) {
+                    if (childParent === parent) branchParents.set(child, branch);
+                }
                 if (!command.replace) replacePredictedResults(branch, sessions.get(branch).messages);
                 const fork = modelForks.get(branch);
                 if (fork) {
@@ -1621,6 +1634,10 @@ async function handle(command) {
                     await fork.session.setModel(authoritySession?.model ?? fork.authorityModel);
                     await fork.session.setThinkingLevel(authoritySession?.thinkingLevel ?? fork.authorityThinking);
                 }
+            } else {
+                const grandParent = branchParents.get(parent);
+                if (grandParent) branchParents.set(branch, grandParent);
+                else branchParents.delete(branch);
             }
             await access.control({...command, parent_branch_id:parent});
             host.promote(branch, parent, replacesAuthority);
