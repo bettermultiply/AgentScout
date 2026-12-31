@@ -34,6 +34,7 @@ FILTERS = ('instance', 'model', 'spec_model', 'tag', 'run_id')
 MODEL = '__ASCOUT_RECORDED_MODEL__'
 PI_FILES = ('auth.json', 'models.json')
 NAME_PATTERN = r'[A-Za-z0-9][A-Za-z0-9_.-]*'
+POLICY_PATTERN = rf'{NAME_PATTERN}(?:/{NAME_PATTERN})?'
 POLICY_STATE_MOUNT = Path('/data/policy_state')
 
 
@@ -863,7 +864,7 @@ def run_live(host, args):
         raise ValueError('--parallel and --timeout must be positive and finite')
     if any(not re.fullmatch(NAME_PATTERN, instance) for instance in args.instances):
         raise ValueError('invalid instance name')
-    if not re.fullmatch(NAME_PATTERN, args.policy):
+    if not re.fullmatch(POLICY_PATTERN, args.policy):
         raise ValueError(f'invalid policy name: {args.policy!r}')
     policy_state = getattr(args, 'policy_state', None)
     if policy_state and not re.fullmatch(NAME_PATTERN, policy_state):
@@ -874,9 +875,13 @@ def run_live(host, args):
     thinking = getattr(args, 'thinking', None) or 'high'
     if not re.fullmatch(r'[A-Za-z0-9_-]+', thinking):
         raise ValueError(f'invalid --thinking level: {thinking!r}')
-    policy_dir = args.policy_dir if args.policy_dir is not None else corpus.ROOT/'assets/policy'/args.policy
+    policy_group, _, policy_variant = args.policy.partition('/')
+    policy_dir = args.policy_dir if args.policy_dir is not None else corpus.ROOT/'assets/policy'/policy_group
     if not policy_dir.is_dir():
         raise ValueError(f'policy directory does not exist: {policy_dir}')
+    policy_yaml = policy_dir / (f'{policy_variant}.yaml' if policy_variant else 'policy.yaml')
+    if not policy_yaml.is_file():
+        raise ValueError(f'policy definition does not exist: {policy_yaml}')
     if args.smoke_no_model:
         credentials = {'auth.json': '{}'}
     else:
@@ -904,7 +909,7 @@ def run_live(host, args):
                 for rel in ('tools/policy-loop/scripts', 'assets/policy', 'instrumentation'):
                     shutil.copytree(corpus.ROOT/rel, staging/rel, ignore=ignored, symlinks=True)
                 if args.policy_dir is not None:
-                    destination = staging/'assets/policy'/args.policy
+                    destination = staging/'assets/policy'/policy_group
                     if destination.is_dir() and not destination.is_symlink():
                         shutil.rmtree(destination)
                     else:

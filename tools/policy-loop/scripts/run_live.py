@@ -134,7 +134,14 @@ def prepare(args, out):
     policy_dir = out / 'policy-staged'
     shutil.copytree(ROOT / 'assets/policy', policy_dir, ignore=shutil.ignore_patterns('__pycache__'))
     policy_name = getattr(args, 'policy', None) or 'coding'
-    selected_policy_dir = (policy_dir / policy_name).resolve()
+    parts = policy_name.split('/')
+    if not 1 <= len(parts) <= 2 or any(
+        not part or part in ('.', '..') or '\\' in part or '\x00' in part
+        for part in parts
+    ):
+        raise ValueError(f'invalid policy name: {policy_name!r}')
+    policy_group, policy_variant = (parts[0], parts[1]) if len(parts) == 2 else (parts[0], 'policy')
+    selected_policy_dir = (policy_dir / policy_group).resolve()
     if selected_policy_dir.parent != policy_dir.resolve():
         raise ValueError(f'invalid policy name: {policy_name!r}')
     if args.policy_dir is not None:
@@ -143,7 +150,9 @@ def prepare(args, out):
         else:
             selected_policy_dir.unlink(missing_ok=True)
         shutil.copytree(args.policy_dir, selected_policy_dir, ignore=shutil.ignore_patterns('__pycache__'))
-    policy_file = selected_policy_dir / 'policy.yaml'
+    policy_file = (selected_policy_dir / f'{policy_variant}.yaml').resolve()
+    if policy_file.parent != selected_policy_dir:
+        raise ValueError(f'invalid policy name: {policy_name!r}')
 
     def replace_model(value):
         if isinstance(value, dict):
