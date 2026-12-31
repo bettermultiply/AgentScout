@@ -304,6 +304,8 @@ def replay_gold_via_eec(
     actions = (task.get("evaluation_criteria") or {}).get("actions") or []
     executed_on_bridge: list[dict[str, Any]] = []
     commit_ops: list[str] = []
+    simulated_errors: list[dict[str, Any]] = []
+    bridge_errors: list[dict[str, Any]] = []
     try:
         desc = rpc("describe", {})
         rpc("fork", {"parent_state": None, "child_state": "state-1"})
@@ -325,7 +327,14 @@ def replay_gold_via_eec(
                 },
             )
             if sim.get("isError"):
-                raise RuntimeError(f"Simulated tool error on {action['name']}: {sim}")
+                simulated_errors.append(
+                    {
+                        "op_id": op_id,
+                        "name": action["name"],
+                        "error": (sim.get("details") or {}).get("error")
+                        or (sim.get("content") or [{}])[0].get("text"),
+                    }
+                )
         commit_res = rpc("commit", {"state": "state-1"})
         commit_ops = list(commit_res["commit_ops"])
     finally:
@@ -334,14 +343,15 @@ def replay_gold_via_eec(
                 pipe.close()
         proc.wait(timeout=5)
 
-    # Replay committed mutations + reads against the authoritative HTTP tool bridge.
+    # Replay actions against the authoritative HTTP tool bridge (matching official
+    # tau2 EnvironmentEvaluator, which logs and continues past expected lookup/guard errors).
     state = Tau2ToolState(domain, base_db, api_latency_ms=api_latency_ms)
     with Tau2HttpServer(state, host="127.0.0.1", port=0) as server:
         client = Tau2HttpClient(server.base_url)
         for action in actions:
             res = client.call_tool(action["name"], action.get("arguments") or {})
             if not res.get("ok"):
-                raise RuntimeError(f"Bridge replay failed for {action['name']}: {res}")
+                bridge_errors.append({"name": action["name"], "error": res.get("error")})
             executed_on_bridge.append(
                 {"name": action["name"], "arguments": action.get("arguments") or {}}
             )
@@ -360,6 +370,8 @@ def replay_gold_via_eec(
     report["eec"] = {
         "described_tool_count": len(desc["tools"]),
         "committed_mutating_ops": commit_ops,
+        "simulated_errors": simulated_errors,
+        "bridge_errors": bridge_errors,
     }
     return report
 

@@ -130,6 +130,52 @@ class TestTau2ScoringAndBridge(unittest.TestCase):
                 self.assertTrue(report["db_check"]["db_match"])
                 self.assertGreaterEqual(len(report["eec"]["committed_mutating_ops"]), 1)
 
+    def test_replay_gold_tolerates_expected_domain_errors_and_excludes_failed_writes(self) -> None:
+        # Mirrors official tau2-bench retail tasks (e.g. #39, #64) whose golden trajectories
+        # contain a lookup miss or rejected guard call before the valid mutation.
+        task = {
+            "id": "fixture_retail_with_expected_errors",
+            "initial_state": None,
+            "evaluation_criteria": {
+                "actions": [
+                    {
+                        "action_id": "e0",
+                        "name": "find_user_id_by_name_zip",
+                        "arguments": {"first_name": "Alex", "last_name": "Chen", "zip": "00000"},
+                    },
+                    {
+                        "action_id": "e1",
+                        "name": "exchange_delivered_order_items",
+                        "arguments": {
+                            "order_id": "#W1001",
+                            "item_ids": ["V100_M"],
+                            "new_item_ids": ["V100_L"],
+                            "payment_method_id": "gift_card_9002",
+                        },
+                    },
+                    {
+                        "action_id": "e2",
+                        "name": "modify_pending_order_items",
+                        "arguments": {
+                            "order_id": "#W1001",
+                            "item_ids": ["V100_M"],
+                            "new_item_ids": ["V100_L"],
+                            "payment_method_id": "gift_card_9002",
+                        },
+                    },
+                ],
+                "communicate_info": ["#W1001"],
+                "reward_basis": ["DB", "ACTION", "COMMUNICATE"],
+            },
+        }
+        report = replay_gold_via_eec("retail", task)
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["reward"], 1.0)
+        self.assertTrue(report["db_check"]["db_match"])
+        self.assertEqual(report["eec"]["committed_mutating_ops"], ["op-3"])
+        self.assertEqual(len(report["eec"]["simulated_errors"]), 2)
+        self.assertEqual(len(report["eec"]["bridge_errors"]), 2)
+
     def test_subset_selection_and_runtime_toml(self) -> None:
         tasks = builtin_fixture_tasks("retail")
         splits = load_domain_splits("retail")
