@@ -18,7 +18,7 @@ policy_model_grant:
   decisions: [predict, match]
   models: [deepseek/deepseek-flash, zai-coding-cn/glm-5.4]
   max_requests: 1
-  timeout_ms: 60000
+  timeout_ms: 120000
   max_prompt_bytes: 524288
 
 select:
@@ -72,6 +72,8 @@ rules:
         verifier_max_tokens: 2048
         verifier_commit_thinking: "low"
         verifier_commit_max_tokens: 4096
+        verifier_final_thinking: "high"
+        verifier_final_max_tokens: 16384
         max_observation_chars: 6000
         max_history_text_chars: 2000
         hold_final_answer: true

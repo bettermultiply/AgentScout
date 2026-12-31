@@ -346,6 +346,14 @@ def _prompt(
     user_task: ap.UserTask | None = None,
     workspace: str = '',
 ) -> str:
+    final_audit = (
+        'FINAL PRE-SUBMISSION AUDIT: This draft proposes the final answer to complete the task. '
+        'Inspect the actual code edits and observations (including earlier confirmed_history edits) against every '
+        'task requirement and edge case, and verify that relevant existing regression tests (not just narrow '
+        'self-written checks) were executed and passed. If any requirement, edge case, or regression check is '
+        'missing or subtly wrong, REJECT the final answer (accepted_steps < K, replacement_action: null) with a '
+        'concise diagnosis in reason.\n'
+    ) if held_final is not None else ''
     header = (
         'You are the Strong verifier for a COW-isolated Weak-led speculative coding agent.\n'
         'All steps with pending=false (including read, edit, write, and bash/test runs) ALREADY EXECUTED '
@@ -359,6 +367,7 @@ def _prompt(
         'only verified pre-edit read-only observations in 1..j are salvaged to the main agent.\n'
         '3. For code edits and final answers, verify that the edited code actually implements the requested behavior '
         'end-to-end (no no-op stubs or unreachable test assertions) and that tests genuinely exercise the changed behavior.\n'
+        f'{final_audit}'
         '4. Output ONLY one raw JSON object with exact keys in this order (no markdown fences, no prose):\n'
         '{"reason": <string or null>, "accepted_steps": <int 0..K>, "replacement_action": <{"tool": "...", "arguments": {...}} or null>}\n'
         'If K > 0 and accepted_steps == K, set both "reason" and "replacement_action" to null.\n\n'
@@ -542,18 +551,17 @@ def specagent_match(
     if not separator:
         model = provider
         provider = 'deepseek'
+    is_final_review = held_final is not None
     has_workspace_edit = bool(published_writes) or any(_tool_name(r) in WRITE_TOOLS for r in tool_results)
-    is_commit_review = has_workspace_edit or held_final is not None
-    max_tokens = int(
-        config.get('verifier_commit_max_tokens', 4096)
-        if is_commit_review
-        else config.get('verifier_max_tokens', 2048)
-    )
-    thinking = (
-        config.get('verifier_commit_thinking', 'low')
-        if is_commit_review
-        else config.get('verifier_thinking', 'low')
-    )
+    if is_final_review:
+        max_tokens = int(config.get('verifier_final_max_tokens', 16384))
+        thinking = config.get('verifier_final_thinking', 'high')
+    elif has_workspace_edit:
+        max_tokens = int(config.get('verifier_commit_max_tokens', 4096))
+        thinking = config.get('verifier_commit_thinking', 'low')
+    else:
+        max_tokens = int(config.get('verifier_max_tokens', 2048))
+        thinking = config.get('verifier_thinking', 'low')
     request: dict[str, Any] = {
         'provider': provider,
         'model': model,
