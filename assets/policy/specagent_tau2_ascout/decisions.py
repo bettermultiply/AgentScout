@@ -191,25 +191,65 @@ def _valid_replacement(value: Any, config: Mapping[str, Any]) -> bool:
     return known
 
 
+def _action_signature(action: Any) -> tuple[str, str] | None:
+    """Return `(tool_name, canonical_arguments_json)` for duplicate-call detection."""
+    name = _tool_name(action)
+    if not name:
+        return None
+    raw_args = _args(action)
+    try:
+        canonical = json.dumps(dict(raw_args), sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+    return (name, canonical)
+
+
+def _record_succeeded(record: Any) -> bool:
+    raw_status = getattr(record, 'status', None) if not isinstance(record, Mapping) else record.get('status')
+    status = (
+        raw_status.value
+        if isinstance(raw_status, ap.ActionStatus)
+        else (str(raw_status) if raw_status is not None else 'succeeded')
+    )
+    raw_is_error = getattr(record, 'is_error', None) if not isinstance(record, Mapping) else record.get('is_error')
+    is_error = bool(raw_is_error) if raw_is_error is not None else (status == 'failed')
+    return not is_error and status != 'failed'
+
+
+def _executed_action_signatures(
+    history: Sequence[Any],
+    accepted_results: Sequence[Any],
+) -> set[tuple[str, str]]:
+    sigs: set[tuple[str, str]] = set()
+    for record in (*history, *accepted_results):
+        if getattr(record, 'kind', '') == 'model_inference':
+            continue
+        if not _record_succeeded(record):
+            continue
+        sig = _action_signature(record)
+        if sig is not None:
+            sigs.add(sig)
+    return sigs
+
+
 def _coerce_verdict_dict(text: str) -> tuple[dict[str, Any], bool]:
     stripped = text.strip()
     if '```' in stripped:
-        fenced = re.search(r'```(?:json)?\s*(\{.*\})\s*```', stripped, re.DOTALL)
+        fenced = re.search(r'```(?:json)?\s*(.*?)```', stripped, re.DOTALL)
         if fenced:
             stripped = fenced.group(1).strip()
     start = stripped.find('{')
     if start < 0:
         raise ValueError('verdict is not a JSON object')
-    end = stripped.rfind('}') + 1
-    candidate_json = stripped[start:end] if end > start else stripped[start:]
+    decoder = json.JSONDecoder()
     dropped_replacement = False
     try:
-        value = json.loads(candidate_json)
+        value, _ = decoder.raw_decode(stripped, start)
     except json.JSONDecodeError:
         matches = list(re.finditer(r',\s*"replacement_action"\s*:', stripped[start:]))
         if not matches:
             raise
-        value = json.loads(stripped[start:start + matches[-1].start()] + '}')
+        value, _ = decoder.raw_decode(stripped[start:start + matches[-1].start()] + '}', 0)
         dropped_replacement = True
     if not isinstance(value, dict):
         raise ValueError('verdict is not a JSON object')
@@ -418,6 +458,18 @@ def match(
 
     if n > 0 and verdict['accepted_steps'] == n:
         return ap.Match.compatible(verdict)
+
+    # Guard against verifier replacement loops: if replacement_action repeats an
+    # already-succeeded call in confirmed_history or the accepted prefix, drop it
+    # so Authority takes a fresh Strong repair turn instead of re-running it.
+    replacement = verdict.get('replacement_action')
+    if replacement is not None:
+        accepted_prefix = tool_results[:min(verdict['accepted_steps'], executed_count)]
+        executed_sigs = _executed_action_signatures(history, accepted_prefix)
+        repl_sig = _action_signature(replacement)
+        if repl_sig is not None and repl_sig in executed_sigs:
+            verdict['replacement_action'] = None
+            verdict['dropped_duplicate_replacement'] = True
 
     # On rejection, only salvage non-simulated leading read-only steps; simulated
     # mutations are discarded cleanly by EEC when the candidate branch is dropped.

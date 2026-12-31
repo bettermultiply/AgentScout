@@ -278,6 +278,148 @@ class TestEecPolicies(unittest.TestCase):
         self.assertEqual(m.verdict, ap.MatchVerdict.INCOMPATIBLE)
         self.assertEqual([r.id for r in m.salvageable_results], ["act-read"])
 
+    def test_specagent_tau2_ascout_verdict_trailing_prose_and_strict_malformed(self) -> None:
+        mod = _load_module(
+            "specagent_tau2_ascout_decisions_parse",
+            REPO_ROOT / "assets" / "policy" / "specagent_tau2_ascout" / "decisions.py",
+        )
+        # Valid JSON verdict followed by trailing commentary (including braces) parses cleanly
+        trailing = (
+            '{"reason": "needs flight search", "accepted_steps": 1, '
+            '"replacement_action": {"tool": "search_direct_flight", "arguments": {"origin": "JFK", "destination": "LAX", "date": "2024-05-20"}}}\n\n'
+            'Note: step 2 skipped searching {direct flights} before booking.'
+        )
+        parsed = mod._verdict({"text": trailing}, 2)
+        self.assertEqual(parsed["accepted_steps"], 1)
+        self.assertEqual(parsed["replacement_action"]["tool"], "search_direct_flight")
+
+        # Markdown-fenced JSON verdict followed by trailing prose also parses cleanly
+        fenced = (
+            'Here is the verdict:\n```json\n'
+            '{"reason": null, "accepted_steps": 2, "replacement_action": null}\n'
+            '```\nExtra note: {all good}.'
+        )
+        parsed_fenced = mod._verdict({"text": fenced}, 2)
+        self.assertEqual(parsed_fenced["accepted_steps"], 2)
+        self.assertIsNone(parsed_fenced["reason"])
+
+        # Missing required key / malformed / non-object payloads are still rejected strictly
+        with self.assertRaises(ValueError):
+            mod._verdict({"text": '{"reason": "no count"} trailing'}, 2)
+        with self.assertRaises(ValueError):
+            mod._verdict({"text": '[1, 2, 3] trailing'}, 2)
+        with self.assertRaises(ValueError):
+            mod._verdict({"text": 'not json at all'}, 2)
+
+    def test_specagent_tau2_ascout_drops_duplicate_replacement_action(self) -> None:
+        mod = _load_module(
+            "specagent_tau2_ascout_decisions_dedup",
+            REPO_ROOT / "assets" / "policy" / "specagent_tau2_ascout" / "decisions.py",
+        )
+        cfg = {
+            "adapter": "tau2",
+            "hold_final_answer": False,
+            "readonly_tools": ["get_user_details", "get_reservation_details"],
+            "readonly_prefixes": ["get_"],
+            "simulate_tools": ["cancel_reservation"],
+            "block_tools": ["transfer_to_human_agents"],
+            "verifier_model": "zai-coding-cn/glm-5.4",
+        }
+        cand = ap.CandidateFacts._from_raw({
+            "branch": {"branch_id": "c-loop", "is_candidate": True},
+            "model_output_eligible": True,
+        })
+        history = [
+            ap.ToolRecord._from_raw({
+                "action_id": "hist-1",
+                "kind": "tool_execution",
+                "tool_name": "get_user_details",
+                "arguments": {"user_id": "omar_davis_3817"},
+                "status": "succeeded",
+                "output_text": '{"user_id": "omar_davis_3817"}',
+            }),
+        ]
+        results = [
+            ap.ToolRecord._from_raw({
+                "action_id": "act-res",
+                "kind": "tool_execution",
+                "tool_name": "get_reservation_details",
+                "arguments": {"reservation_id": "RES001"},
+                "status": "succeeded",
+                "output_text": '{"reservation_id": "RES001"}',
+            }),
+            ap.ToolRecord._from_raw({
+                "action_id": "act-sim",
+                "kind": "tool_execution",
+                "tool_name": "cancel_reservation",
+                "arguments": {"reservation_id": "RES001"},
+                "status": "succeeded",
+                "output_text": "cancelled",
+                "evidence": {"simulated": True},
+            }),
+        ]
+
+        # Case 1: replacement_action duplicates a succeeded call in confirmed_history -> dropped
+        class _DupHistoryCaps:
+            def model_complete(self, request):
+                return {
+                    "text": (
+                        '{"reason": "re-check user", "accepted_steps": 0, '
+                        '"replacement_action": {"tool": "get_user_details", "arguments": {"user_id": "omar_davis_3817"}}}'
+                    )
+                }
+
+        m_hist = mod.match(cand, results, cfg, capabilities=_DupHistoryCaps(), history=history)
+        self.assertEqual(m_hist.verdict, ap.MatchVerdict.INCOMPATIBLE)
+        self.assertIsNone(m_hist.details["replacement_action"])
+        self.assertTrue(m_hist.details.get("dropped_duplicate_replacement"))
+
+        # Dispose must fall back to Discard (not Salvage with fused duplicate tool_calls)
+        dc = ap.DisposeCandidate._from_raw({
+            "branch_id": "c-loop",
+            "candidate": {"branch": {"branch_id": "c-loop", "is_candidate": True}, "model_output_eligible": True},
+            "candidate_results": [],
+            "match": {
+                "verdict": "incompatible",
+                "premise_compatible": False,
+                "details": m_hist.details,
+            },
+            "deferred_model_output_safe": True,
+        })
+        disp = mod.dispose([dc])
+        self.assertIsInstance(disp.by_branch["c-loop"], ap.Discard)
+
+        # Case 2: replacement_action duplicates an accepted step in steps[:accepted_steps] -> dropped
+        class _DupPrefixCaps:
+            def model_complete(self, request):
+                return {
+                    "text": (
+                        '{"reason": "re-check reservation", "accepted_steps": 1, '
+                        '"replacement_action": {"tool": "get_reservation_details", "arguments": {"reservation_id": "RES001"}}}'
+                    )
+                }
+
+        m_pref = mod.match(cand, results, cfg, capabilities=_DupPrefixCaps(), history=history)
+        self.assertIsNone(m_pref.details["replacement_action"])
+        self.assertTrue(m_pref.details.get("dropped_duplicate_replacement"))
+
+        # Case 3: fresh, non-duplicate replacement_action is preserved cleanly
+        class _FreshCaps:
+            def model_complete(self, request):
+                return {
+                    "text": (
+                        '{"reason": "check other reservation", "accepted_steps": 1, '
+                        '"replacement_action": {"tool": "get_reservation_details", "arguments": {"reservation_id": "RES999"}}}'
+                    )
+                }
+
+        m_fresh = mod.match(cand, results, cfg, capabilities=_FreshCaps(), history=history)
+        self.assertEqual(
+            m_fresh.details["replacement_action"],
+            {"tool": "get_reservation_details", "arguments": {"reservation_id": "RES999"}},
+        )
+        self.assertNotIn("dropped_duplicate_replacement", m_fresh.details)
+
 
 if __name__ == "__main__":
     unittest.main()
