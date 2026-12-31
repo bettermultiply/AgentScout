@@ -794,7 +794,7 @@ pub struct SpeculativeTree {
     #[serde(default)]
     pending_model_admission: Option<(String, String, BeforeActionRequest)>,
     #[serde(default)]
-    pub(crate) pending_tool_reuse: Option<PendingToolReuse>,
+    pub(crate) pending_tool_reuse: BTreeMap<String, PendingToolReuse>,
     #[serde(skip)]
     pub(crate) session_reusable_tools: VecDeque<SessionReusableTool>,
     #[serde(default)]
@@ -880,7 +880,7 @@ impl SpeculativeTree {
             pending_acceptance: None,
             retained_source_environments: BTreeSet::new(),
             pending_model_admission: None,
-            pending_tool_reuse: None,
+            pending_tool_reuse: BTreeMap::new(),
             session_reusable_tools: VecDeque::new(),
             capability_revision: 0,
             authority_version: 0,

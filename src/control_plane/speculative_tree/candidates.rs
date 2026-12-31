@@ -375,6 +375,37 @@ impl SpeculativeTree {
         candidate.parent_branch_id.as_deref().or(Some(&chance.parent_branch_id))
     }
 
+    pub(crate) fn parent_assumptions_compatible(
+        &self,
+        candidate: &BranchRecord,
+        parent: &BranchRecord,
+    ) -> bool {
+        if self.authority_branch_id.as_deref() == Some(parent.branch_id.as_str()) {
+            return parent.status.is_live_authority()
+                && !self.ancestor_assumptions_unresolved(candidate);
+        }
+        if parent.role != BranchRole::Candidate
+            || !parent.is_decidable()
+            || self.branch_proposal(&parent.branch_id).is_none()
+            || !self.active_branch_ids().contains(&parent.branch_id)
+        {
+            return false;
+        }
+        let unresolved = |assumption: &&Assumption| !self.assumption_confirmed(assumption);
+        let inherited = candidate.assumption_set.iter().filter(|assumption| {
+            Some(&assumption.chance_id) != candidate.chance_id.as_ref()
+        }).filter(unresolved);
+        inherited.clone().all(|assumption| parent.assumption_set.contains(assumption))
+            && parent.assumption_set.iter().filter(unresolved).all(|assumption| inherited.clone().any(|item| item == assumption))
+            && !parent.assumption_set.iter().any(|assumption| {
+                self.chances.get(&assumption.chance_id).is_none_or(|chance| match &chance.stage {
+                    ChanceStage::Accepted(id) => id != &assumption.proposal_id,
+                    ChanceStage::Discarded(_) => true,
+                    _ => false,
+                })
+            })
+    }
+
     pub(crate) fn acceptance_target<'a>(&'a self, candidate: &'a BranchRecord) -> Option<&'a str> {
         if !self.can_promote_unclosed(candidate) {
             return None;
@@ -394,36 +425,8 @@ impl SpeculativeTree {
             return None;
         }
         let parent = self.branches.get(self.chance_parent(candidate)?)?;
-        if self.authority_branch_id.as_ref() == Some(&parent.branch_id) {
-            return (parent.status.is_live_authority()
-                && !self.ancestor_assumptions_unresolved(candidate))
-                .then_some(&parent.branch_id);
-        }
-
-        if parent.role != BranchRole::Candidate
-            || !parent.is_decidable()
-            || self.branch_proposal(&parent.branch_id).is_none()
-            || !self.active_branch_ids().contains(&parent.branch_id)
-        {
-            return None;
-        }
-        let unresolved = |assumption: &&Assumption| !self.assumption_confirmed(assumption);
-        let inherited = candidate.assumption_set.iter().filter(|assumption| {
-            Some(&assumption.chance_id) != candidate.chance_id.as_ref()
-        }).filter(unresolved);
-        if !inherited.clone().all(|assumption| parent.assumption_set.contains(assumption))
-            || !parent.assumption_set.iter().filter(unresolved).all(|assumption| inherited.clone().any(|item| item == assumption))
-            || parent.assumption_set.iter().any(|assumption| {
-                self.chances.get(&assumption.chance_id).is_none_or(|chance| match &chance.stage {
-                    ChanceStage::Accepted(id) => id != &assumption.proposal_id,
-                    ChanceStage::Discarded(_) => true,
-                    _ => false,
-                })
-            })
-        {
-            return None;
-        }
-        Some(&parent.branch_id)
+        self.parent_assumptions_compatible(candidate, parent)
+            .then_some(&parent.branch_id)
     }
 
     pub fn can_promote(&self, candidate: &str, compatible: bool) -> bool {
@@ -446,13 +449,12 @@ impl SpeculativeTree {
             return None;
         }
         if partial && (candidate.yielded || candidate.reattached) {
-            let parent = self.chance_parent(candidate)?;
-            // A yielded or reattached (adopted) branch can salvage/reuse into its Authority
-            // using per-action freshness and conflict checks even if unclosed ancestor writes
-            // disallow full Promote.
-            return (self.authority_branch_id.as_deref() == Some(parent)
-                && self.branches.get(parent)?.status.is_live_authority()
-                && !self.ancestor_assumptions_unresolved(candidate)).then_some(parent);
+            let parent_id = self.chance_parent(candidate)?;
+            let parent = self.branches.get(parent_id)?;
+            // A yielded or reattached (adopted) branch can salvage/reuse into its active parent
+            // (Authority or decidable candidate parent) using per-action freshness and conflict
+            // checks even if unclosed ancestor writes disallow full Promote.
+            return self.parent_assumptions_compatible(candidate, parent).then_some(parent_id);
         }
         let target = self.acceptance_target(candidate)?;
         (!partial && (candidate.yielded || candidate.reattached)
@@ -462,7 +464,7 @@ impl SpeculativeTree {
     pub(super) fn cross_boundary_tool_reuse_due(&self, candidate: &BranchRecord) -> bool {
         let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };
         let Some(parent) = self.chance_parent(candidate) else { return false };
-        let pending = self.pending_tool_reuse.as_ref();
+        let pending = self.pending_tool_reuse.get(parent);
         // The candidate's original model outcome remains visible after the tool gate
         // closes, but only an open gate can record that a candidate was evaluated.
         let unevaluated = match pending {
@@ -497,37 +499,31 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn tool_reuse_boundary(&self, candidate: &BranchRecord) -> Option<(&str, &[Value])> {
-        if candidate.yielded {
-            if let Some(pending) = self.pending_tool_reuse.as_ref() {
-                if !self.task_finishing()
-                    && self.transfer_target(candidate, true) == Some(pending.parent_branch_id.as_str())
-                    && !candidate.status.is_discarded()
-                    && !pending.tool_calls.is_empty()
-                {
-                    return Some((&pending.model_action_id, pending.tool_calls.as_slice()));
-                }
-            }
-            if let Some(parent) = self.chance_parent(candidate)
-                && let Some(chance) = self.lazy_tool_reuse_chance(parent)
-                && self.transfer_target(candidate, true) == Some(parent)
-                && !candidate.status.is_discarded()
+        if candidate.yielded
+            && !self.task_finishing()
+            && !candidate.status.is_discarded()
+            && let Some(parent) = self.transfer_target(candidate, true)
+        {
+            if let Some(pending) = self.pending_tool_reuse.get(parent)
+                && !pending.tool_calls.is_empty()
             {
+                return Some((&pending.model_action_id, pending.tool_calls.as_slice()));
+            }
+            if let Some(chance) = self.lazy_tool_reuse_chance(parent) {
                 return Some((&chance.operation_id, chance.tool_calls.as_slice()));
             }
         }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
-        let parent = self.transfer_target(candidate, true)?;
+        let _parent = self.transfer_target(candidate, true)?;
         if chance.speculation_kind == Some(ActionKind::ToolExecution)
             && chance.authority == AuthorityState::NotRequested
             && !self.task_finishing()
-            && self.authority_branch_id.as_deref() == Some(parent)
             && self.chance_waiting_live(chance)
         {
             return (!chance.tool_calls.is_empty()).then_some((&chance.operation_id, chance.tool_calls.as_slice()));
         }
         if chance.speculation_kind != Some(ActionKind::ModelInference)
             || chance.authority != AuthorityState::Arrived
-            || self.authority_branch_id.as_deref() != Some(parent)
         {
             return None;
         }
@@ -550,8 +546,13 @@ impl SpeculativeTree {
         Some(&chance.operation_id)
     }
 
-    pub(crate) fn tool_reuse_target_available(&self, model_action_id: &str, target_action_id: &str) -> bool {
-        self.pending_tool_reuse.as_ref().is_none_or(|pending| {
+    pub(crate) fn tool_reuse_target_available(
+        &self,
+        parent_branch_id: &str,
+        model_action_id: &str,
+        target_action_id: &str,
+    ) -> bool {
+        self.pending_tool_reuse.get(parent_branch_id).is_none_or(|pending| {
             pending.model_action_id != model_action_id || !pending.claimed_targets.contains(target_action_id)
         })
     }
@@ -687,16 +688,19 @@ impl SpeculativeTree {
 
     pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &[ToolReuse]) -> bool {
         let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };
+        let Some(parent) = self.chance_parent(candidate) else { return false };
+        let parent_is_authority = self.authority_branch_id.as_deref() == Some(parent);
         let mut targets = BTreeSet::new();
         !mappings.is_empty() && mappings.iter().all(|mapping| {
             !mapping.target_action_id.trim().is_empty()
                 && targets.insert(&mapping.target_action_id)
                 && mapping.arguments.is_some() == mapping.output_position.is_some()
                 && mapping.model_action_id.as_deref().is_none_or(|id| id == model_action_id)
-                && self.tool_reuse_target_available(model_action_id, &mapping.target_action_id)
+                && self.tool_reuse_target_available(parent, model_action_id, &mapping.target_action_id)
                 && mapping.valid_sources(&candidate.branch_id)
                 && mapping.source_ids(&candidate.branch_id).all(|(branch, action)| {
-                    let pooled = self.session_reusable_tools.iter().any(|tool| tool.branch_id == branch && tool.action_id == *action);
+                    let pooled = parent_is_authority
+                        && self.session_reusable_tools.iter().any(|tool| tool.branch_id == branch && tool.action_id == *action);
                     pooled || self.branches.get(branch).is_some_and(|source| {
                         (branch == candidate.branch_id || self.ready_tool_sibling(candidate, source)
                             || (source.status.is_discarded()
@@ -837,6 +841,7 @@ impl SpeculativeTree {
         let mut commands = Vec::new();
         let mut chance_ids = BTreeSet::new();
         for id in ids {
+            self.pending_tool_reuse.remove(&id);
             let status = self.branch(&id)?.status;
             if status.is_live_candidate()
                 || (after_acceptance && status == BranchStatus::Promoting)

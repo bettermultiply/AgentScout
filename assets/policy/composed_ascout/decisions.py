@@ -7,10 +7,39 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.readonly_salvage import ReadonlySalvageBatch
-from tomasullm.runahead import TOOL_RUNAHEAD, TOMASULLM_RUNAHEAD, _valid_reuse_sources, dispatch_weight, tool_latency_ema
+from tomasullm.runahead import (
+    MODEL_ACTION_DRAFT,
+    POST_EDIT_TEST,
+    TOOL_RUNAHEAD,
+    TOMASULLM_MODEL_RUNAHEAD,
+    TOMASULLM_RUNAHEAD,
+    _valid_reuse_sources,
+    dispatch_weight,
+    tool_latency_ema,
+)
 
 SPECAGENT_COW = 'specagent_cow'
 PENDING_CRITICAL_KEY = 'composed_pending_critical'
+_RUNAHEAD_LABELS = frozenset({
+    TOOL_RUNAHEAD,
+    TOMASULLM_RUNAHEAD,
+    TOMASULLM_MODEL_RUNAHEAD,
+    MODEL_ACTION_DRAFT,
+    POST_EDIT_TEST,
+})
+
+
+def admit_nested_model_runahead(branch: ap.BranchView) -> bool:
+    """Admit nested model run-ahead strictly inside depth-1 candidate branches (e.g. specagent_cow)."""
+    return branch.is_candidate and branch.assumption_depth == 1
+
+
+def _is_specagent_cow_chance(chance: ap.PendingChance) -> bool:
+    return chance.rule_name == SPECAGENT_COW or (
+        chance.rule_name != TOMASULLM_MODEL_RUNAHEAD
+        and chance.action_kind == 'model_inference'
+        and chance.assumption_depth == 0
+    )
 
 
 def select_composed(
@@ -27,7 +56,7 @@ def select_composed(
     ema = tool_latency_ema(scheduling)
 
     def priority(chance: ap.PendingChance) -> tuple[int, float, int, str]:
-        if chance.rule_name == SPECAGENT_COW or chance.action_kind == 'model_inference':
+        if _is_specagent_cow_chance(chance):
             # Lazy critical path always runs first so Authority never stalls waiting for a slot.
             return (0, 0.0, chance.assumption_depth, chance.chance_id)
         w = dispatch_weight(chance.tool_name, chance.arguments)
@@ -39,8 +68,7 @@ def select_composed(
     waiting_critical = any(
         chance.chance_id not in selected_set
         and (
-            chance.rule_name == SPECAGENT_COW
-            or chance.action_kind == 'model_inference'
+            _is_specagent_cow_chance(chance)
             or (chance.assumption_depth == 0 and dispatch_weight(chance.tool_name, chance.arguments) >= 30)
         )
         for chance in ordered
@@ -58,7 +86,7 @@ def _branch_priority(
 
     Tier 3: `specagent_cow` (lazy critical path; never preempted).
     Tier 2: outer depth-0/1 `tomasullm_runahead` (rank 1 > rank 2).
-    Tier 1: nested `tomasullm_runahead` (depth >= 2).
+    Tier 1: nested `tomasullm_runahead` / `tomasullm_model_runahead` (depth >= 2).
     """
     info = enriched or summary
     prov = info.proposal_provenance or summary.proposal_provenance or {}
@@ -67,7 +95,7 @@ def _branch_priority(
     rank = int(extra.get('rank', 1) or 1)
     depth = info.assumption_depth if enriched is not None else summary.assumption_depth
     spec_kind = info.speculation_kind or summary.speculation_kind
-    if label == SPECAGENT_COW or (label not in (TOOL_RUNAHEAD, TOMASULLM_RUNAHEAD) and spec_kind == 'model_inference'):
+    if label == SPECAGENT_COW or (label not in _RUNAHEAD_LABELS and spec_kind == 'model_inference' and depth <= 1):
         tier = 3
     elif depth <= 1:
         tier = 2

@@ -143,7 +143,7 @@ impl SpeculativeTree {
 
     pub(super) fn interrupt_writers(&mut self) -> io::Result<Vec<AgentCommand>> {
         self.pending_model_admission = None;
-        self.pending_tool_reuse = None;
+        self.pending_tool_reuse.clear();
         self.clear_yield_boundaries();
         self.record_session_interruption(None, "Execution interrupted");
         self.interrupt_acceptance();

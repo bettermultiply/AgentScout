@@ -59,6 +59,7 @@ except ImportError:
 
 TOOL_RUNAHEAD = _base.TOOL_RUNAHEAD
 TOMASULLM_RUNAHEAD = 'tomasullm_runahead'
+TOMASULLM_MODEL_RUNAHEAD = 'tomasullm_model_runahead'
 MODEL_ACTION_DRAFT = _base.MODEL_ACTION_DRAFT
 POST_EDIT_TEST = 'post_edit_test'
 NESTED_CHILD_OWNER = _base.NESTED_CHILD_OWNER
@@ -435,7 +436,7 @@ def runahead_extent(
 def _is_tool_runahead(proposal: ap.ProposalView, candidate: ap.CandidateFacts) -> bool:
     if proposal.rule_name in (TOOL_RUNAHEAD, TOMASULLM_RUNAHEAD) or proposal.label in (TOOL_RUNAHEAD, TOMASULLM_RUNAHEAD):
         return True
-    if proposal.rule_name == MODEL_ACTION_DRAFT or proposal.label in (MODEL_ACTION_DRAFT, POST_EDIT_TEST):
+    if proposal.rule_name in (MODEL_ACTION_DRAFT, TOMASULLM_MODEL_RUNAHEAD) or proposal.label in (MODEL_ACTION_DRAFT, POST_EDIT_TEST, TOMASULLM_MODEL_RUNAHEAD):
         return False
     return _base._is_tool_runahead(proposal, candidate)
 
@@ -854,8 +855,10 @@ def _match_tool_reuse(
                     break
         return ap.Match.incompatible(details)
 
-    # Non-binary observation Salvage (outer, fresh, zero-write read/test that didn't match current call).
-    if own_source is not None and own_clean_readonly and not is_nested:
+    # Non-binary observation Salvage (fresh, zero-write read/test that didn't match current call).
+    # Allowed for outer run-ahead and nested model_action_draft (depth 2 -> depth 1 candidate parent);
+    # nested bash-chain tool_runahead continues to park via Yield instead.
+    if own_source is not None and own_clean_readonly and (not is_nested or mode == MODEL_ACTION_DRAFT):
         matched_claimed = any(
             call.get('id') in claimed
             and _match_single_source_exact_or_pipe(

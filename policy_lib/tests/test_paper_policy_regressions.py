@@ -874,3 +874,191 @@ class TestTransparentIsolationNoGuidance(unittest.TestCase):
                     self.assertNotIn('candidate_guidance', draft)
 
 
+class TestComposedNestedModelRunahead(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.policy_dir = POLICIES / 'composed_ascout'
+        cls.cfg = yaml.safe_load((cls.policy_dir / 'policy.yaml').read_text())
+        assets_policy = str(POLICIES)
+        if assets_policy not in sys.path:
+            sys.path.insert(0, assets_policy)
+        cls.mod = _decisions('composed_ascout')
+        cls.runahead = importlib.import_module('tomasullm.runahead')
+
+    def test_yaml_declares_nested_model_runahead_rule(self):
+        rules = {r['name']: r for r in self.cfg['rules']}
+        self.assertIn('tomasullm_model_runahead', rules)
+        rule = rules['tomasullm_model_runahead']
+        self.assertEqual(rule['admit']['include'], [{'kind': 'model_inference', 'max_depth': 2}])
+        self.assertEqual(rule['admit']['function'], 'admit_nested_model_runahead')
+        self.assertEqual(rule['launch'], 'eager')
+        self.assertEqual(rule['predict']['function'], 'runahead_predict_model_action')
+        self.assertEqual(rule['extent']['max_steps'], 2)
+        self.assertEqual(rule['effect']['fs_write'], 'allow')
+        self.assertTrue(rule['match']['session_tool_reuse'])
+
+    def test_admit_nested_model_runahead_strictly_depth_one_candidate(self):
+        auth = ap.BranchView._from_raw({'branch_id': 'authority', 'is_candidate': False, 'assumption_depth': 0})
+        cow_d1 = ap.BranchView._from_raw({'branch_id': 'cand-1', 'is_candidate': True, 'assumption_depth': 1})
+        nested_d2 = ap.BranchView._from_raw({'branch_id': 'cand-2', 'is_candidate': True, 'assumption_depth': 2})
+        self.assertFalse(self.mod.admit_nested_model_runahead(auth))
+        self.assertTrue(self.mod.admit_nested_model_runahead(cow_d1))
+        self.assertFalse(self.mod.admit_nested_model_runahead(nested_d2))
+
+    def test_static_post_edit_test_fires_inside_cow_candidate(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'pkg').mkdir()
+            (root / 'pkg' / 'math_ops.py').write_text('def add(a, b): return a + b\n')
+            (root / 'pkg' / 'test_math_ops.py').write_text('def test_add(): assert True\n')
+            history = (
+                ap.ToolRecord._from_raw({
+                    'action_id': 'edit-1',
+                    'kind': 'tool_execution',
+                    'tool_name': 'edit',
+                    'arguments': {'path': 'pkg/math_ops.py', 'oldText': 'a + b', 'newText': 'a + b'},
+                    'exit_code': 0,
+                    'output_text': 'ok',
+                }),
+            )
+            action_writes = ap.ActionWrites._from_raw({
+                'truncated': False,
+                'mounts': {'workspace': {'paths': ['pkg/math_ops.py'], 'publish': True}},
+                'by_action': [{'action_id': 'edit-1', 'mounts': {'workspace': {'paths': ['pkg/math_ops.py'], 'publish': True}}}],
+            })
+            runtime = ap.RuntimeView._from_raw({'capabilities': {'effect_protection': {'fs_cow': True}}})
+            pred = self.runahead.runahead_predict_model_action(
+                history, action_writes, runtime, (), ap.PolicyState({}), {'max_live_candidates': 6}, workspace=tmp,
+            )
+            self.assertIsInstance(pred, ap.WithState)
+            proposals = pred.result.proposals
+            self.assertEqual(len(proposals), 2)
+            self.assertEqual(proposals[0].provenance.label, self.runahead.POST_EDIT_TEST)
+            self.assertEqual(proposals[0].provenance.extra, {'rank': 1})
+            self.assertIn('pkg/test_math_ops.py', proposals[0].payload['tool_calls'][0]['arguments']['command'])
+            self.assertEqual(proposals[1].provenance.label, self.runahead.MODEL_ACTION_DRAFT)
+            self.assertEqual(proposals[1].provenance.extra, {'rank': 2})
+
+    def test_nested_model_runahead_is_preemptable_tier_below_specagent_cow(self):
+        cow_branch = ap.CandidateSummary._from_raw({
+            'branch_id': 'cand-cow',
+            'assumption_depth': 1,
+            'speculation_kind': 'model_inference',
+            'proposal_provenance': {'source': 'draft_model', 'label': 'specagent_cow'},
+        })
+        post_edit_branch = ap.CandidateSummary._from_raw({
+            'branch_id': 'cand-post-edit',
+            'assumption_depth': 2,
+            'speculation_kind': 'model_inference',
+            'proposal_provenance': {'source': 'static_repo_profile', 'label': 'post_edit_test', 'extra': {'rank': 1}},
+        })
+        draft_branch = ap.CandidateSummary._from_raw({
+            'branch_id': 'cand-model-draft',
+            'assumption_depth': 2,
+            'speculation_kind': 'model_inference',
+            'proposal_provenance': {'source': 'draft_model', 'label': 'model_action_draft', 'extra': {'rank': 2}},
+        })
+        self.assertEqual(self.mod._branch_priority(cow_branch, None)[0], 3)
+        self.assertLess(self.mod._branch_priority(post_edit_branch, None)[0], 3)
+        self.assertLess(self.mod._branch_priority(draft_branch, None)[0], 3)
+        # Rank-2 LLM draft preempts before Rank-1 zero-cost static post_edit_test.
+        self.assertLess(
+            self.mod._branch_priority(draft_branch, None),
+            self.mod._branch_priority(post_edit_branch, None),
+        )
+
+        # Under slot saturation + waiting specagent_cow, rebalance preempts nested model_runahead, never specagent_cow.
+        active = [cow_branch, post_edit_branch, draft_branch]
+        scheduling = ap.SchedulingView._from_raw({
+            'active_candidate_count': 3,
+            'pending_chance_count': 1,
+            'active_branches': [],
+            'authority_active_tools': [],
+        })
+        actions = self.mod.rebalance_composed(
+            active, [], scheduling, ap.PolicyState({self.mod.PENDING_CRITICAL_KEY: True}), {'max_active_candidates': 3},
+        )
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0].branch_id, 'cand-model-draft')
+        self.assertEqual(actions[0].action, ap.RebalanceOp.PREEMPT)
+
+        # select_composed prioritizes specagent_cow over nested tomasullm_model_runahead and does not mark nested as critical.
+        chances = [
+            ap.PendingChance._from_raw({
+                'chance_id': 'ch-nested',
+                'rule_name': 'tomasullm_model_runahead',
+                'action_kind': 'model_inference',
+                'assumption_depth': 1,
+            }),
+            ap.PendingChance._from_raw({
+                'chance_id': 'ch-cow',
+                'rule_name': 'specagent_cow',
+                'action_kind': 'model_inference',
+                'assumption_depth': 0,
+            }),
+        ]
+        sched_sel = ap.SchedulingView._from_raw({'active_candidate_count': 5, 'authority_recent_actions': []})
+        sel = self.mod.select_composed(
+            chances, sched_sel, ap.PolicyState({}), {'max_active_candidates': 6, 'max_select_batch': 4},
+        )
+        selected = sel.result if isinstance(sel, ap.WithState) else sel
+        self.assertEqual(selected, ['ch-cow'])
+        # Since only ch-nested remains unselected, waiting_critical must stay False (no state flip to True).
+        self.assertIsInstance(sel, list)
+
+    def test_nested_model_runahead_observation_salvage_and_dispose(self):
+        proposal = ap.ProposalView._from_raw({
+            'rule_name': 'tomasullm_model_runahead',
+            'provenance': {'source': 'static_repo_profile', 'label': 'post_edit_test', 'extra': {'rank': 1}},
+        })
+        candidate = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'cand-d2', 'is_candidate': True, 'assumption_depth': 2},
+            'tool_reuse_eligible': True,
+        })
+        authority = ap.CandidateFacts._from_raw({
+            'branch': {'branch_id': 'cand-d1', 'is_candidate': True, 'assumption_depth': 1},
+            'tool_calls': [{'id': 'c1-read', 'name': 'read', 'arguments': {'path': 'pkg/other.py'}}],
+        })
+        cand_res = (
+            ap.ToolRecord._from_raw({
+                'action_id': 'pred-test-0',
+                'kind': 'tool_execution',
+                'tool_name': 'bash',
+                'arguments': {'command': 'python -m pytest -v -p no:cacheprovider pkg/test_math_ops.py'},
+                'status': 'succeeded',
+                'exit_code': 0,
+                'output_text': '1 passed in 0.12s',
+                'result': {'content': [{'type': 'text', 'text': '1 passed in 0.12s'}], 'is_error': False, 'exit_code': 0},
+            }),
+        )
+        match = self.runahead.runahead_match(
+            proposal, candidate, authority, None, cand_res,
+            ap.ActionReads._from_raw({'truncated': False}),
+            ap.ActionWrites._from_raw({'truncated': False, 'by_action': [{'action_id': 'pred-test-0'}]}),
+            ap.ActionFreshness._from_raw({'available': True, 'statuses': {'pred-test-0': 'fresh'}}),
+            ap.UnchangedOverlaps._from_raw({'files': [], 'dirs': []}),
+            ap.AuthoritySuffix._from_raw({'truncated': False}),
+            (), (), {}, '/workspace',
+        )
+        self.assertTrue(match.details.get('observation_salvage'))
+        self.assertEqual(len(match.salvageable_results), 1)
+        self.assertEqual(match.salvageable_results[0].files, ())
+        disp_cand = ap.DisposeCandidate._from_raw({
+            'branch_id': 'cand-d2',
+            'rule_name': 'tomasullm_model_runahead',
+            'is_finished': True,
+            'candidate': {'tool_reuse_eligible': True},
+            'match': {
+                'verdict': 'incompatible',
+                'details': match.details,
+                'salvageable_results': [{'id': 'pred-test-0', 'notification': match.salvageable_results[0].notification, 'files': []}],
+            },
+            'action_writer_conflicts': {},
+        })
+        local = self.runahead.runahead_dispose([disp_cand], parent_branch_id='cand-d1', workspace='/workspace')
+        local_disp = local.result if isinstance(local, ap.WithState) else local
+        self.assertIsInstance(local_disp.by_branch['cand-d2'], ap.Salvage)
+        self.assertEqual(len(local_disp.by_branch['cand-d2'].results), 1)
+
+

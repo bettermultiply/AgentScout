@@ -64,6 +64,7 @@ export async function runToolCall(toolCall, opts) {
 `,
     );
 
+    let simWriteExecutions = 0;
     await writeFile(
         join(piRoot, 'packages/coding-agent/src/index.ts'),
         `
@@ -75,6 +76,8 @@ export function getAgentDir() { return process.env.ASCOUT_PI_AUTH_DIR || '/tmp';
 export class SettingsManager {
     static create() { return new SettingsManager(); }
 }
+
+let simWriteRuns = 0;
 
 export class DefaultResourceLoader {
     constructor(opts) { this.opts = opts; this.tools = new Map(); }
@@ -108,7 +111,10 @@ export class DefaultResourceLoader {
             label: 'sim_write',
             description: 'simulatable mutation tool',
             parameters: { type: 'object', properties: {} },
-            execute: async () => ({ content: [{ type: 'text', text: 'real-write-ok' }], details: {}, isError: false }),
+            execute: async () => {
+                simWriteRuns += 1;
+                return { content: [{ type: 'text', text: 'real-write-ok-' + simWriteRuns }], details: { runs: simWriteRuns }, isError: false };
+            },
         });
         for (const factory of this.opts.extensionFactories || []) {
             factory({ getCommands: () => [] });
@@ -231,7 +237,33 @@ export async function createAgentSession(options) {
             const msg = await stream.result();
             this.sessionManager.appendMessage(msg);
             this.agent.state.messages = this.sessionManager.buildSessionContext().messages;
+            for (const fn of listeners) fn({ type: 'message_start', message: msg });
             for (const fn of listeners) fn({ type: 'message_end', message: msg });
+            const toolCalls = (msg.content || []).filter(p => p.type === 'toolCall');
+            if (toolCalls.length && !signal.aborted) {
+                const { runToolCall } = await import('../../agent/src/index.ts');
+                for (const toolCall of toolCalls) {
+                    const outcome = await runToolCall(toolCall, {
+                        tools: this.agent.state.tools,
+                        assistantMessage: msg,
+                        context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
+                        signal,
+                        beforeToolCall: this.agent.beforeToolCall,
+                        afterToolCall: this.agent.afterToolCall,
+                    });
+                    const tr = {
+                        role: 'toolResult',
+                        toolCallId: toolCall.id,
+                        toolName: toolCall.name,
+                        content: outcome.result.content,
+                        isError: outcome.isError,
+                        timestamp: Date.now(),
+                    };
+                    this.sessionManager.appendMessage(tr);
+                    this.agent.state.messages = this.sessionManager.buildSessionContext().messages;
+                    for (const fn of listeners) fn({ type: 'message_end', message: tr });
+                }
+            }
         },
         async prompt(text) {
             this.sessionManager.appendMessage({ role: 'user', content: [{ type: 'text', text }] });
@@ -243,15 +275,21 @@ export async function createAgentSession(options) {
             beforeToolCall: undefined,
             afterToolCall: undefined,
             convertToLlm: async m => m,
-            streamFunction: async (model, _ctx, streamOpts) => {
-                // Simulate a quick assistant text response unless aborted.
+            streamFunction: async (model, ctx, streamOpts) => {
+                const wantToolCall = (ctx?.messages || []).some(m =>
+                    m.role === 'user' && Array.isArray(m.content) && m.content.some(p => p.text === 'nested-tool-reuse')
+                );
+                const alreadyCalled = (ctx?.messages || []).some(m => m.role === 'toolResult');
+                const content = wantToolCall && !alreadyCalled
+                    ? [{ type: 'toolCall', id: 'cand-call-1', name: 'sim_write', arguments: {} }]
+                    : [{ type: 'text', text: 'resumed-model-reply' }];
                 const msg = {
                     role: 'assistant',
                     api: model.api,
                     provider: model.provider,
                     model: model.id,
-                    stopReason: streamOpts?.signal?.aborted ? 'aborted' : 'stop',
-                    content: [{ type: 'text', text: 'resumed-model-reply' }],
+                    stopReason: streamOpts?.signal?.aborted ? 'aborted' : (wantToolCall && !alreadyCalled ? 'toolUse' : 'stop'),
+                    content,
                     usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { total: 0 } },
                     timestamp: Date.now(),
                 };
@@ -497,6 +535,106 @@ test('Bug 2: EEC phase=simulate tool on admitted candidate does not leave orphan
             2000,
         );
         assert.equal(resumedModel.branch_id, 'candidate-2');
+    } finally {
+        await h.close();
+    }
+});
+
+test('Nested depth-2 ToolReuse delivers cached tool result into depth-1 candidate parent (branch !== authority)', { timeout: 10000 }, async t => {
+    const h = await startPiHarness(t);
+    try {
+        await h.waitFor(m => m.message === 'agent_ready', 'agent_ready');
+        const execAccess = (id: string) => ({ environment_id: id, transport: 'unix-json-lines', address: h.runtimeSock });
+        h.send({ command: 'start_branch', command_id: 'sb-auth', branch_id: 'authority', workspace: h.cwd, execution_access: execAccess('env-auth') });
+        await h.waitFor(m => m.message === 'branch_ready' && m.branch_id === 'authority', 'authority ready');
+
+        h.send({
+            command: 'local_policy', command_id: 'lp-nested', branch_id: 'authority', policy_digest: 'd-nested',
+            effect: { tools: {}, default: 'allow', custom: false },
+            rules: [
+                {
+                    name: 'specagent_cow',
+                    admit: { include: [{ kind: 'model_inference' }], exclude: [] },
+                    extent: { check_before_action: false },
+                    effect: { tools: {}, default: 'allow', custom: false },
+                },
+                {
+                    name: 'tomasullm_model_runahead',
+                    admit: { include: [{ kind: 'model_inference' }], exclude: [] },
+                    extent: { check_before_action: false },
+                    effect: { tools: {}, default: 'allow', custom: false },
+                },
+            ],
+        });
+
+        // Trigger Authority model_inference (held) and spawn depth-1 candidate-1.
+        h.send({ command: 'prompt', command_id: 'p-nested', branch_id: 'authority', prompt: 'nested-tool-reuse' });
+        const authModel = await h.waitFor(
+            m => m.message === 'before_action_request' && m.branch_id === 'authority' && m.action_kind === 'model_inference',
+            'authority model before_action_request',
+        );
+        h.send({
+            command: 'start_candidate', command_id: 'sc-1', branch_id: 'candidate-1',
+            parent_branch_id: 'authority', operation_id: authModel.action_id,
+            rule_name: 'specagent_cow', workspace: h.cwd,
+            checkpoint: authModel.checkpoint,
+            execution_access: execAccess('env-cand-1'),
+        });
+
+        // Depth-1 candidate-1 starts its model_inference; spawn depth-2 candidate-2 (predicted_tool_calls) under candidate-1!
+        const c1Model = await h.waitFor(
+            m => m.message === 'before_action_request' && m.branch_id === 'candidate-1' && m.action_kind === 'model_inference',
+            'candidate-1 model before_action_request',
+        );
+        h.send({
+            command: 'start_candidate', command_id: 'sc-2', branch_id: 'candidate-2',
+            parent_branch_id: 'candidate-1', operation_id: c1Model.action_id,
+            rule_name: 'tomasullm_model_runahead', workspace: h.cwd,
+            checkpoint: c1Model.checkpoint,
+            prediction: { kind: 'predicted_tool_calls', tool_calls: [{ name: 'sim_write', arguments: {} }] },
+            execution_access: execAccess('env-cand-2'),
+        });
+        await h.waitFor(
+            m => m.message === 'action_finished' && m.branch_id === 'candidate-2' && m.action_id === 'pred-candidate-2-0' && m.status === 'succeeded',
+            'candidate-2 tool finished',
+        );
+
+        // Release candidate-1's model_inference (speculation_skipped=true so arbitration_waiting relies on live child candidate-2!).
+        h.send({ command: 'resolve_pending', command_id: 'rp-c1', branch_id: 'candidate-1', operation_id: c1Model.action_id, outcome: { phase: 'execute', speculation_skipped: true } });
+        const c1ModelDone = await h.waitFor(
+            m => m.message === 'action_finished' && m.branch_id === 'candidate-1' && m.action_id === c1Model.action_id,
+            'candidate-1 model_inference finished',
+        );
+        assert.equal(c1ModelDone.evidence?.arbitration_waiting, true, 'depth-1 candidate with live depth-2 child must wait for tool-reuse arbitration');
+
+        // Perform 2-phase partial acceptance + ToolReuse from candidate-2 into candidate-1, then release candidate-1.
+        h.send({ command: 'prepare_acceptance', command_id: 'pa-n1', branch_id: 'candidate-2', authority_branch_id: 'candidate-1', target_suspended: false, part: true });
+        await h.waitFor(m => m.command_id === 'pa-n1' && m.status === 'applied', 'pa-n1 applied');
+        h.send({ command: 'prepare_acceptance', command_id: 'pa-n2', branch_id: 'candidate-2', authority_branch_id: 'candidate-1', target_suspended: true, part: true });
+        await h.waitFor(m => m.command_id === 'pa-n2' && m.status === 'applied', 'pa-n2 applied');
+        h.send({
+            command: 'promote', command_id: 'pr-n1', branch_id: 'candidate-2', parent_branch_id: 'candidate-1', part: true,
+            results: [{ id: 'pred-candidate-2-0', files: [], notification: 'Matching tool result transferred.' }],
+            reuse_tool_result: [{
+                sources: [{ action_id: 'pred-candidate-2-0' }],
+                model_action_id: c1Model.action_id,
+                target_action_id: 'cand-call-1',
+            }],
+        });
+        await h.waitFor(m => m.command_id === 'pr-n1' && m.status === 'applied', 'pr-n1 applied');
+        h.send({ command: 'cancel_acceptance', command_id: 'ca-n1', branch_id: 'candidate-1' });
+        await h.waitFor(m => m.command_id === 'ca-n1' && m.status === 'applied', 'ca-n1 applied');
+        h.send({ command: 'resolve_pending', command_id: 'rp-c1-cont', branch_id: 'candidate-1', operation_id: c1Model.action_id, outcome: { phase: 'continue' } });
+
+        // candidate-1's cand-call-1 MUST finish via reused_tool_result without re-running sim_write!
+        const c1ToolDone = await h.waitFor(
+            m => m.message === 'action_finished' && m.branch_id === 'candidate-1' && m.action_id === 'cand-call-1',
+            'candidate-1 reused tool finished',
+            3000,
+        );
+        assert.equal(c1ToolDone.status, 'succeeded');
+        assert.equal(c1ToolDone.evidence?.reused_tool_result, true);
+        assert.equal(c1ToolDone.result?.content?.[0]?.text, 'real-write-ok-1', 'must reuse candidate-2 cached output without re-executing');
     } finally {
         await h.close();
     }
