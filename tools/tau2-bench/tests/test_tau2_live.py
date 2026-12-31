@@ -22,9 +22,11 @@ if str(TOOLS_DIR) not in sys.path:
 
 from run_tau2 import render_runtime_toml, replay_gold_via_eec  # noqa: E402
 from run_tau2_live import (  # noqa: E402
+    OpenAIUserSimulator,
     build_user_simulator_prompt,
     extract_ascout_metrics,
     prepare_task_workspace,
+    resolve_pi_user_model,
     run_multiturn_session,
     stage_policy,
 )
@@ -251,6 +253,118 @@ class TestRunTau2LiveOrchestration(unittest.TestCase):
             prompt = build_user_simulator_prompt({"user_scenario": {"instructions": {"reason_for_call": "Cancel flight"}}})
             self.assertIn("Cancel flight", prompt)
             self.assertIn("###STOP###", prompt)
+
+    def test_resolve_pi_user_model_and_openai_anthropic_simulators(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pi_dir = Path(tmp)
+            (pi_dir / "models-store.json").write_text(
+                json.dumps(
+                    {
+                        "zai-coding-cn": {
+                            "models": [
+                                {
+                                    "id": "glm-5.3-flash",
+                                    "api": "openai-completions",
+                                    "baseUrl": "https://example.invalid/paas/v4",
+                                    "reasoning": True,
+                                    "compat": {"thinkingFormat": "zai"},
+                                }
+                            ]
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pi_dir / "models.json").write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "anthropic-custom": {
+                                "baseUrl": "https://anthropic.invalid",
+                                "api": "anthropic-messages",
+                                "models": [{"id": "claude-test"}],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pi_dir / "auth.json").write_text(
+                json.dumps(
+                    {
+                        "zai-coding-cn": {"type": "api_key", "key": "synthetic-zai-token"},
+                        "anthropic-custom": {"type": "api_key", "key": "synthetic-anth-token"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            zai = resolve_pi_user_model("zai-coding-cn/glm-5.3-flash", agent_dir=pi_dir)
+            self.assertEqual(zai["model"], "glm-5.3-flash")
+            self.assertEqual(zai["api"], "openai-completions")
+            self.assertEqual(zai["base_url"], "https://example.invalid/paas/v4")
+            self.assertEqual(zai["api_key"], "synthetic-zai-token")
+            self.assertTrue(zai["reasoning"])
+            self.assertEqual(zai["thinking_format"], "zai")
+
+            anth = resolve_pi_user_model("anthropic-custom/claude-test", agent_dir=pi_dir)
+            self.assertEqual(anth["api"], "anthropic-messages")
+            self.assertEqual(anth["api_key"], "synthetic-anth-token")
+
+        # Exercise OpenAI (with ZAI thinking disabled) & Anthropic paths against local mock HTTP server
+        seen: list[tuple[str, dict, dict]] = []
+
+        class MockLlmHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+                if self.path == "/chat/completions":
+                    resp = {"choices": [{"message": {"content": "Please cancel my booking."}}]}
+                else:
+                    resp = {"content": [{"type": "text", "text": "Thanks! ###STOP###"}]}
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockLlmHandler)
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            oai_sim = OpenAIUserSimulator(
+                base_url=url,
+                model="glm-5.3-flash",
+                api_key="synthetic-key",
+                api="openai-completions",
+                system_prompt="sys",
+                disable_thinking=True,
+                thinking_format="zai",
+            )
+            self.assertEqual(oai_sim.next_message(None), "Please cancel my booking.")
+            self.assertEqual(seen[-1][0], "/chat/completions")
+            self.assertEqual(seen[-1][2].get("thinking"), {"type": "disabled"})
+
+            anth_sim = OpenAIUserSimulator(
+                base_url=url,
+                model="claude-test",
+                api_key="synthetic-anth",
+                api="anthropic-messages",
+                system_prompt="sys",
+            )
+            self.assertEqual(anth_sim.next_message("All done!"), "Thanks! ###STOP###")
+            self.assertEqual(seen[-1][0], "/v1/messages")
+            self.assertEqual(seen[-1][1].get("x-api-key"), "synthetic-anth")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=5.0)
 
     def test_multiturn_orchestration_against_mock_control_plane_and_real_bridge(self) -> None:
         state = Tau2ToolState("airline", builtin_fixture_db("airline"))

@@ -287,8 +287,114 @@ class ScriptedUserSimulator:
         return msg
 
 
+def resolve_pi_user_model(
+    model_spec: str,
+    *,
+    agent_dir: Path | None = None,
+    base_url_override: str | None = None,
+    api_key_override: str | None = None,
+    api_override: str | None = None,
+) -> dict[str, Any]:
+    """Resolve provider base_url, api type, compat flags, and api_key from ~/.pi/agent/.
+
+    Never logs or returns secrets in exception messages.
+    """
+    pi_dir = agent_dir if agent_dir is not None else (Path.home() / ".pi" / "agent")
+    if "/" in model_spec:
+        provider, model_id = model_spec.split("/", 1)
+    else:
+        provider, model_id = "", model_spec
+
+    base_url = base_url_override
+    api = api_override
+    api_key = api_key_override
+    reasoning = False
+    thinking_format: str | None = None
+
+    def _inspect_model_entry(entry: dict[str, Any], prov_defaults: dict[str, Any]) -> None:
+        nonlocal base_url, api, api_key, reasoning, thinking_format
+        if not base_url:
+            base_url = entry.get("baseUrl") or prov_defaults.get("baseUrl")
+        if not api:
+            api = entry.get("api") or prov_defaults.get("api")
+        if not api_key and prov_defaults.get("apiKey"):
+            raw_key = str(prov_defaults["apiKey"])
+            api_key = os.environ.get(raw_key[1:], raw_key) if raw_key.startswith("$") else raw_key
+        if entry.get("reasoning") is True:
+            reasoning = True
+        compat = entry.get("compat")
+        if isinstance(compat, dict) and compat.get("thinkingFormat"):
+            thinking_format = str(compat["thinkingFormat"])
+
+    # 1. Check models.json (user overrides) then models-store.json (Pi synced catalog)
+    for fname in ("models.json", "models-store.json"):
+        path = pi_dir / fname
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        providers_map = raw.get("providers") if isinstance(raw.get("providers"), dict) else raw
+        prov_cfg = providers_map.get(provider) if provider else None
+        if not isinstance(prov_cfg, dict):
+            continue
+        models = prov_cfg.get("models")
+        if isinstance(models, list):
+            for item in models:
+                if isinstance(item, dict) and str(item.get("id")) == model_id:
+                    _inspect_model_entry(item, prov_cfg)
+                    break
+        elif isinstance(models, dict) and model_id in models and isinstance(models[model_id], dict):
+            _inspect_model_entry(models[model_id], prov_cfg)
+        # Apply provider-level defaults even if model wasn't listed explicitly
+        if not base_url and prov_cfg.get("baseUrl"):
+            base_url = str(prov_cfg["baseUrl"])
+        if not api and prov_cfg.get("api"):
+            api = str(prov_cfg["api"])
+        if not api_key and prov_cfg.get("apiKey"):
+            raw_key = str(prov_cfg["apiKey"])
+            api_key = os.environ.get(raw_key[1:], raw_key) if raw_key.startswith("$") else raw_key
+
+    # 2. Check auth.json for provider API key
+    if not api_key and provider:
+        auth_path = pi_dir / "auth.json"
+        if auth_path.is_file():
+            try:
+                auth_data = json.loads(auth_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                auth_data = {}
+            if isinstance(auth_data, dict) and provider in auth_data:
+                entry = auth_data[provider]
+                if isinstance(entry, str) and entry:
+                    api_key = entry
+                elif isinstance(entry, dict):
+                    for key_field in ("key", "apiKey", "token", "access_token"):
+                        val = entry.get(key_field)
+                        if isinstance(val, str) and val:
+                            api_key = val
+                            break
+
+    if not base_url:
+        raise RuntimeError(
+            f"Could not resolve base_url for user model {model_spec!r} from {pi_dir}; "
+            "pass --user-base-url or configure ~/.pi/agent/models*.json."
+        )
+    return {
+        "provider": provider,
+        "model": model_id,
+        "base_url": str(base_url).rstrip("/"),
+        "api": str(api or "openai-completions"),
+        "api_key": str(api_key or "EMPTY"),
+        "reasoning": reasoning,
+        "thinking_format": thinking_format,
+    }
+
+
 class OpenAIUserSimulator:
-    """OpenAI-compatible LLM customer simulator matching τ²-Bench's half-duplex loop."""
+    """OpenAI-completions & Anthropic-messages LLM customer simulator for τ²-Bench."""
 
     def __init__(
         self,
@@ -297,27 +403,40 @@ class OpenAIUserSimulator:
         model: str,
         api_key: str,
         system_prompt: str,
+        api: str = "openai-completions",
         temperature: float = 0.7,
         timeout: float = 60.0,
+        disable_thinking: bool = True,
+        thinking_format: str | None = None,
+        max_tokens: int = 512,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
+        self.api = api
+        self.system_prompt = system_prompt
         self.temperature = temperature
         self.timeout = timeout
+        self.disable_thinking = disable_thinking
+        self.thinking_format = thinking_format
+        self.max_tokens = max_tokens
         self.messages: list[dict[str, str]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": "Hi! How can I help you today?"},
         ]
 
-    def next_message(self, assistant_reply: str | None) -> str:
-        if assistant_reply is not None:
-            self.messages.append({"role": "user", "content": assistant_reply})
-        payload = {
+    def _call_openai(self) -> str:
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": self.messages,
             "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
         }
+        if self.disable_thinking:
+            if self.thinking_format == "zai":
+                payload["thinking"] = {"type": "disabled"}
+            elif self.thinking_format == "qwen":
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
         req = urllib.request.Request(
             f"{self.base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -329,7 +448,47 @@ class OpenAIUserSimulator:
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        text = str(data["choices"][0]["message"].get("content") or "").strip()
+        msg = data["choices"][0]["message"]
+        content = str(msg.get("content") or "").strip()
+        if not content and msg.get("reasoning_content"):
+            # Fallback if a reasoning endpoint ignored thinking disable
+            content = str(msg["reasoning_content"]).strip().splitlines()[-1].strip()
+        return content
+
+    def _call_anthropic(self) -> str:
+        url = self.base_url if self.base_url.endswith("/messages") else (
+            f"{self.base_url}/messages" if self.base_url.endswith("/v1") else f"{self.base_url}/v1/messages"
+        )
+        non_system = [m for m in self.messages if m["role"] != "system"]
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "system": self.system_prompt,
+            "messages": non_system,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-api-key": self.api_key,
+                "anthropic-version": "2023-06-01",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        blocks = data.get("content") or []
+        parts = [str(b.get("text", "")).strip() for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+        return "\n".join(p for p in parts if p).strip()
+
+    def next_message(self, assistant_reply: str | None) -> str:
+        if assistant_reply is not None:
+            self.messages.append({"role": "user", "content": assistant_reply})
+        text = self._call_anthropic() if self.api == "anthropic-messages" else self._call_openai()
+        if not text:
+            text = "Could you please help me with my request?"
         self.messages.append({"role": "assistant", "content": text})
         return text
 
@@ -626,20 +785,28 @@ def _make_user_simulator(args: argparse.Namespace, task: dict[str, Any], tau2_ro
             turns = turns.get(str(task["id"])) or turns.get("default") or []
         return ScriptedUserSimulator([str(t) for t in turns])
 
-    base_url = args.user_base_url or os.environ.get("SPECAGENT_USER_BASE_URL") or os.environ.get("SPECAGENT_JUDGE_BASE_URL")
     model = args.user_model or os.environ.get("SPECAGENT_USER_MODEL") or os.environ.get("SPECAGENT_JUDGE_MODEL")
-    api_key = args.user_api_key or os.environ.get("SPECAGENT_USER_API_KEY") or os.environ.get("SPECAGENT_JUDGE_API_KEY") or "EMPTY"
-    if not base_url or not model:
+    if not model:
         raise RuntimeError(
-            "User simulator not configured: pass --user-base-url and --user-model "
-            "(or set SPECAGENT_JUDGE_BASE_URL/SPECAGENT_JUDGE_MODEL), or use --scripted-user for offline tests."
+            "User simulator not configured: pass --user-model (e.g. zai-coding-cn/glm-5.3-flash) "
+            "or set SPECAGENT_JUDGE_MODEL, or use --scripted-user for offline tests."
         )
+    base_url = args.user_base_url or os.environ.get("SPECAGENT_USER_BASE_URL") or os.environ.get("SPECAGENT_JUDGE_BASE_URL")
+    api_key = args.user_api_key or os.environ.get("SPECAGENT_USER_API_KEY") or os.environ.get("SPECAGENT_JUDGE_API_KEY")
+    resolved = resolve_pi_user_model(
+        model,
+        base_url_override=base_url,
+        api_key_override=api_key,
+    )
     return OpenAIUserSimulator(
-        base_url=base_url,
-        model=model,
-        api_key=api_key,
+        base_url=resolved["base_url"],
+        model=resolved["model"],
+        api_key=resolved["api_key"],
+        api=resolved["api"],
         system_prompt=build_user_simulator_prompt(task, tau2_root=tau2_root),
         temperature=args.user_temperature,
+        disable_thinking=True,
+        thinking_format=resolved["thinking_format"],
     )
 
 
@@ -699,12 +866,20 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
     home_dir = task_out / "home"
     agent_dir = home_dir / ".pi" / "agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
-    for cred in ("auth.json", "models.json"):
+    for cred in ("auth.json", "models.json", "models-store.json"):
         src = Path.home() / ".pi" / "agent" / cred
         if src.is_file() and not os.path.lexists(agent_dir / cred):
             (agent_dir / cred).symlink_to(src)
 
-    runs_dir = home_dir / ".local" / "share" / "ascout" / "runs"
+    # Link repo instrumentation into isolated HOME so prebuilt binaries from another
+    # build path always resolve `instrumentation/pi/main.ts` cleanly.
+    share_ascout = home_dir / ".local" / "share" / "ascout"
+    share_ascout.mkdir(parents=True, exist_ok=True)
+    inst_link = share_ascout / "instrumentation"
+    if not os.path.lexists(inst_link):
+        inst_link.symlink_to(REPO_ROOT / "instrumentation")
+
+    runs_dir = share_ascout / "runs"
     env = dict(
         os.environ,
         HOME=str(home_dir),
@@ -713,6 +888,9 @@ def run_single_task(args: argparse.Namespace, task: dict[str, Any], tau2_root: P
         TAU2_SYSTEM_PROMPT_FILE=str(prompt_file.resolve()),
         PYTHONDONTWRITEBYTECODE="1",
     )
+    nearby_adapter = Path(args.ascout_bin).parent / "ascout-runtime-adapter"
+    if nearby_adapter.is_file():
+        env.setdefault("ASCOUT_RUNTIME_ADAPTER", str(nearby_adapter.resolve()))
 
     control_cmd = [
         str(args.ascout_bin),
