@@ -90,6 +90,8 @@ class PolicyLoopTest(unittest.TestCase):
             subprocess.run([*git, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
                             'commit', '--quiet', '-m', 'base'], check=True)
             base = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+            self.assertEqual(corpus.repo_git_commit(source), base)
+            self.assertIsNone(corpus.repo_git_commit(root))
             (source/'tracked.so').write_bytes(b'dirty')
             (source/'nested').mkdir()
             (source/'nested/generated.so').write_bytes(b'generated')
@@ -117,13 +119,51 @@ class PolicyLoopTest(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'escapes workspace checkout'):
                             run_live.prepare(args, root/f'escape-{i}')
 
+    def test_policy_dir_sha256_tracks_paths_and_contents_but_not_caches(self):
+        with tempfile.TemporaryDirectory() as temp:
+            first, second = (Path(temp)/name for name in ('first', 'second'))
+            files = [('nested/logic.py', b'pass\n'), ('policy.yaml', b'{}\n')]
+            for root, entries in ((first, files), (second, reversed(files))):
+                (root/'nested').mkdir(parents=True)
+                for name, content in entries:
+                    (root/name).write_bytes(content)
+            digest = corpus.policy_dir_sha256(first)
+            self.assertRegex(digest, r'^[0-9a-f]{64}$')
+            (second/'nested/__pycache__').mkdir()
+            for name in ('nested/__pycache__/ignored.txt', 'nested/logic.pyc', 'logic.pyo', '.DS_Store'):
+                (second/name).write_bytes(b'ignored')
+            self.assertEqual(corpus.policy_dir_sha256(second), digest)
+
+            logic = second/'nested/logic.py'
+            logic.write_bytes(b'fail\n')
+            self.assertNotEqual(corpus.policy_dir_sha256(second), digest)
+            logic.write_bytes(files[0][1])
+            logic.rename(logic.with_name('renamed.py'))
+            self.assertNotEqual(corpus.policy_dir_sha256(second), digest)
+
+    def test_native_metrics_include_commit_and_null_policy_hash(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = SimpleNamespace(execution_mode='native', skip_acceptance=True, git_commit='a'*40)
+            with (patch.object(run_live, 'prepare', return_value=(root, 'base', root, 'task', {})),
+                  patch.object(run_live, 'run_native', return_value={'status': 'succeeded'}),
+                  patch.object(run_live, 'repo_git_commit') as git):
+                self.assertEqual(run_live.run(args, root), 0)
+            git.assert_not_called()
+            metrics = corpus.load(root/'metrics.json')
+            self.assertEqual(metrics['git_commit'], args.git_commit)
+            self.assertIsNone(metrics['policy_sha256'])
+
     def test_skip_acceptance_writes_unscored_metrics_without_invoking_tests(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             args = SimpleNamespace(instance='example', policy='coding', home=root, model='fake', thinking='high',
                                    spec_model='fake', environment='test', ascout_bin='fake', runtime_socket='fake',
-                                   timeout=1, skip_acceptance=True, no_verify=False)
+                                   timeout=1, skip_acceptance=True, no_verify=False, policy_dir=root/'policy')
+            args.policy_dir.mkdir()
+            (args.policy_dir/'policy.yaml').write_text('{}\n')
             with (patch.object(run_live, 'prepare', return_value=(root, 'base', root, 'task', {})),
+                  patch.object(run_live, 'repo_git_commit', return_value='b'*40),
                   patch.object(run_live, 'wait_for', side_effect=[True, True, 'succeeded']),
                   patch.object(run_live, 'request', return_value=b'{"run_id":"run-fake"}'),
                   patch.object(run_live, 'shutdown', return_value=True),
@@ -131,8 +171,11 @@ class PolicyLoopTest(unittest.TestCase):
                   redirect_stdout(StringIO())):
                 self.assertEqual(run_live.run(args, root), 0)
             self.assertEqual([call.args[0][0] for call in command.call_args_list], ['git', 'git'])
-            self.assertIsNone(corpus.load(root/'metrics.json')['acceptance_exit'])
-            self.assertIsNone(corpus.load(root/'metrics.json')['error'])
+            metrics = corpus.load(root/'metrics.json')
+            self.assertEqual(metrics['git_commit'], 'b'*40)
+            self.assertEqual(metrics['policy_sha256'], corpus.policy_dir_sha256(args.policy_dir))
+            self.assertIsNone(metrics['acceptance_exit'])
+            self.assertIsNone(metrics['error'])
             self.assertFalse((root/'acceptance_exit').exists())
             self.assertFalse((root/'acceptance.log').exists())
 
@@ -141,7 +184,7 @@ class PolicyLoopTest(unittest.TestCase):
             root = Path(temp)
             args = SimpleNamespace(instance='example', policy='coding', home=root, model='fake', thinking='high',
                                    spec_model='fake', environment='test', ascout_bin='fake', runtime_socket='fake',
-                                   timeout=1, skip_acceptance=True, no_verify=False)
+                                   timeout=1, skip_acceptance=True, no_verify=False, git_commit='', policy_sha256='c'*64)
             with (patch.object(run_live, 'prepare', return_value=(root, 'base', root, 'task', {})),
                   patch.object(run_live, 'wait_for', side_effect=[True, True, ('failed', 'provider stopped')]),
                   patch.object(run_live, 'request', return_value=b'{"run_id":"run-fake"}'),
@@ -149,7 +192,10 @@ class PolicyLoopTest(unittest.TestCase):
                   patch.object(run_live.subprocess, 'Popen'), patch.object(run_live.subprocess, 'run'),
                   redirect_stdout(StringIO())):
                 self.assertEqual(run_live.run(args, root), 1)
-            self.assertEqual(corpus.load(root/'metrics.json')['error'], 'provider stopped')
+            metrics = corpus.load(root/'metrics.json')
+            self.assertEqual(metrics['error'], 'provider stopped')
+            self.assertIsNone(metrics['git_commit'])
+            self.assertEqual(metrics['policy_sha256'], args.policy_sha256)
 
         with tempfile.TemporaryDirectory() as temp:
             run = Path(temp)

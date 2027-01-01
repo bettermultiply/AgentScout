@@ -523,7 +523,8 @@ def guest_live(folder):
                     model=spec.get('model'), thinking=spec.get('thinking'), policy=spec.get('policy'),
                     run_id=run.name, run_dir=str(run), smoke_no_model=True, workspace_commits=commits,
                     duration_seconds=0, model_calls=None, tool_calls=None, model_seconds=None,
-                    tool_seconds=None, total_cost_usd=None, acceptance_exit=None))
+                    tool_seconds=None, total_cost_usd=None, acceptance_exit=None, git_commit=spec.get('git_commit'),
+                    policy_sha256=None if is_native else spec.get('policy_sha256')))
         os.chown(metric_path, uid, gid)
         return 0
     home = work/'home'
@@ -555,6 +556,10 @@ def guest_live(folder):
                     '--spec-model', spec['spec_model'], '--timeout', str(spec['timeout']),
                     '--environment', 'overstand-'+spec['remote'], '--skip-acceptance',
                     '--execution-mode', spec.get('execution_mode', 'ascout'), '--thinking', spec.get('thinking', 'high')]
+    if 'git_commit' in spec:
+        command_line.extend(['--git-commit', spec['git_commit'] or ''])
+    if spec.get('policy_sha256') is not None:
+        command_line.extend(['--policy-sha256', spec['policy_sha256']])
     assert_isolated(BENCH, BENCH/spec['instance'], Path('/'))
     username = pwd.getpwuid(uid).pw_name
     run_env = dict(os.environ, HOME=str(home), USER=username, LOGNAME=username,
@@ -891,7 +896,10 @@ def run_live(host, args):
     else:
         agent = Path.home()/'.pi/agent'
         credentials = {name: (agent/name).read_text() for name in PI_FILES if (agent/name).is_file()}
-    binary = build(host)['path'] if getattr(args, 'execution_mode', 'ascout') == 'ascout' else None
+    execution_mode = getattr(args, 'execution_mode', 'ascout')
+    git_commit = corpus.repo_git_commit(corpus.ROOT)
+    policy_sha256 = corpus.policy_dir_sha256(policy_dir) if execution_mode == 'ascout' else None
+    binary = build(host)['path'] if execution_mode == 'ascout' else None
     mounts = ()
     if policy_state:
         state_dir = BASE/'corpus/policy_state'/policy_state
@@ -921,8 +929,9 @@ def run_live(host, args):
                     shutil.copytree(policy_dir, destination, ignore=ignored, symlinks=True)
                 corpus.dump(staging/'live.json', dict(instance=instance, label=label, remote=host.alias,
                             smoke=args.smoke_no_model, policy=args.policy, image=image, model=args.model,
-                            thinking=thinking, execution_mode=getattr(args, 'execution_mode', 'ascout'),
-                            spec_model=args.spec_model, timeout=args.timeout, policy_state=policy_state))
+                            thinking=thinking, execution_mode=execution_mode, git_commit=git_commit,
+                            policy_sha256=policy_sha256, spec_model=args.spec_model, timeout=args.timeout,
+                            policy_state=policy_state))
                 (staging/'live.json').chmod(0o644)
                 active = True
                 host.up(label, 8, 16384, 'off', image=image, work='none', mounts=mounts, offline=args.smoke_no_model)
@@ -958,7 +967,7 @@ def run_live(host, args):
                 result.update(collect_live(host, label, target, label, local,
                                            policy_state=policy_state if not args.smoke_no_model else None))
                 result.update({name.replace('-', '_'): (local/name).is_file() for name in LIFECYCLE_MARKERS})
-                native = getattr(args, 'execution_mode', 'ascout') == 'native'
+                native = execution_mode == 'native'
                 complete = all((local/name).is_file() for name in LIFECYCLE_MARKERS)
                 if native:
                     complete = complete and (local/'metrics.json').is_file() and (local/'acceptance_exit').is_file()

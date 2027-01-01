@@ -1,8 +1,11 @@
 """Index recordings in place; neither copying nor updating the original files."""
 from collections import Counter, defaultdict
+from hashlib import sha256
 from pathlib import Path
 import json
+import os
 import re
+import subprocess
 import tempfile
 
 HERE = Path(__file__).resolve().parents[1]
@@ -13,6 +16,32 @@ EXPERIMENT = Path('/var/tmp/ascout-iter-20261223')
 HISTORY = Path.home() / '.local/share/ascout/runs'
 OUTCOMES = ('Promote', 'Salvage', 'Yield', 'Discard', 'Reuse')
 POOLS = ('replay_full', 'diagnostic_only', 'live_benchmark', 'invalid')
+
+
+def repo_git_commit(root):
+    try:
+        return subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def policy_dir_sha256(path):
+    root = path.resolve(strict=True)
+    files = []
+    for directory, dirs, names in os.walk(root):
+        dirs[:] = [name for name in dirs if name != '__pycache__']
+        for name in names:
+            file = Path(directory)/name
+            if name not in ('__pycache__', '.DS_Store') and file.suffix not in ('.pyc', '.pyo') and file.is_file():
+                files.append(file.relative_to(root).as_posix())
+    digest = sha256()
+    for name in sorted(files):
+        # Lengths keep file boundaries unambiguous, even with binary content.
+        for field in (os.fsencode(name), (root/name).read_bytes()):
+            digest.update(len(field).to_bytes(8, 'big'))
+            digest.update(field)
+    return digest.hexdigest()
 
 
 def reuse_pair(row):

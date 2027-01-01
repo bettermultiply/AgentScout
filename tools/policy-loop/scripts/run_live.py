@@ -14,7 +14,7 @@ import tomllib
 
 import yaml
 
-from corpus import ROOT, dump, events
+from corpus import ROOT, dump, events, policy_dir_sha256, repo_git_commit
 
 BENCH = Path(os.environ.get('ASCOUT_BENCH_ROOT', '/home/betmul/BETMUL/AgentScout-suit/ascout-swebench'))
 PI = BENCH.with_name('pi')
@@ -291,14 +291,22 @@ def run_native(args, out, workspace, prompt, env, base):
 
 def run(args, out):
     workspace, base, policy_dir, prompt, env = prepare(args, out)
+    git_commit = getattr(args, 'git_commit', None)
+    git_commit = repo_git_commit(ROOT) if git_commit is None else git_commit or None
     if getattr(args, 'execution_mode', 'ascout') == 'native':
         metrics = run_native(args, out, workspace, prompt, env, base)
+        metrics.update(git_commit=git_commit, policy_sha256=None)
         if args.skip_acceptance:
             dump(out / 'metrics.json', metrics)
         else:
             argv = [sys.executable, str(BENCH / 'run-tests.py'), args.instance, '--repo', str(workspace)] 
             record_acceptance(out, metrics, argv)
         return int(metrics['status'] != 'succeeded' or metrics.get('acceptance_exit') not in (None, 0))
+    policy_sha256 = getattr(args, 'policy_sha256', None)
+    if policy_sha256 is None:
+        # Identify the input policy, before prepare() substitutes model names in its copy.
+        source = getattr(args, 'policy_dir', None) or ROOT/'assets/policy'/args.policy.partition('/')[0]
+        policy_sha256 = policy_dir_sha256(source)
     config = args.home / '.config/ascout/config.toml'
     file_config = tomllib.loads(config.read_text()) if config.is_file() else {}
     configured_runs = file_config.get('runs_dir', '~/.local/share/ascout/runs')
@@ -374,7 +382,8 @@ def run(args, out):
                    model_seconds=observed['timing'].get('authority_model_seconds'),
                    tool_seconds=observed['timing'].get('authority_tool_seconds'), total_cost_usd=observed['cost'],
                    status=status, cost=observed['cost'], candidate_branches=observed['candidate_starts'],
-                   timing=observed['timing'], acceptance_exit=None, error=error)
+                   timing=observed['timing'], acceptance_exit=None, error=error,
+                   git_commit=git_commit, policy_sha256=policy_sha256)
     acceptance_exit = None
     if args.skip_acceptance:
         dump(out / 'metrics.json', metrics)
@@ -395,6 +404,9 @@ def main():
     parser.add_argument('--out-dir', type=Path, required=True)
     parser.add_argument('--policy', default='coding')
     parser.add_argument('--policy-dir', type=Path)
+    # Remote runs supply provenance from the checkout, which the guest cannot see.
+    parser.add_argument('--git-commit', help=argparse.SUPPRESS)
+    parser.add_argument('--policy-sha256', help=argparse.SUPPRESS)
     parser.add_argument('--pi-agent-dir', type=Path)
     parser.add_argument('--model', default='zai/glm-5.4')
     parser.add_argument('--execution-mode', choices=('ascout', 'native'), default='ascout')
