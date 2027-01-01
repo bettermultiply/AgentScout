@@ -372,13 +372,58 @@ class RemoteRunnerTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'not confirmed gone'):
                     remote.guest_accept(root)
                 (root/'credentials').rmdir()
-                with patch.object(remote.subprocess, 'run') as launch:
+                with patch.object(remote.subprocess, 'run') as launch, patch.object(os, 'chown'):
                     remote.guest_accept(root)
                 self.assertIn('score', launch.call_args.args[0])
                 remote.guest_score(root)
             self.assertEqual(remote.corpus.load(out/'metrics.json')['acceptance_exit'], 1)
             self.assertEqual(remote.corpus.load(out/'acceptance_exit'), 1)
             self.assertIn('fixture scored', (out/'acceptance.log').read_text())
+
+    def test_guest_accept_uses_and_removes_dedicated_home(self):
+        inherited = dict.fromkeys(('XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+                                   'XDG_STATE_HOME', 'PYLINTHOME'), '/root/inherited')
+        account = remote.pwd.getpwnam('nobody')
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            instance = root/'bench/a__b-1'
+            remote.corpus.dump(instance/'public.json', {'base_commit': 'base'})
+            remote.corpus.dump(root/'live.json', {'instance': instance.name})
+            for name in remote.LIFECYCLE_MARKERS:
+                (root/name).touch()
+            work_home = root/'work/home'
+            work_home.mkdir(parents=True)
+            homes = []
+            for fails in (False, True):
+                with self.subTest(fails=fails):
+                    def score(argv, *, check, env):
+                        home = Path(env['HOME'])
+                        self.assertNotIn(home, (Path('/nonexistent'), Path('/root'), work_home, *homes))
+                        self.assertTrue(home.is_dir())
+                        self.assertEqual(list(home.iterdir()), [])
+                        chown.assert_called_once_with(str(home), account.pw_uid, account.pw_gid)
+                        self.assertEqual(env['USER'], account.pw_name)
+                        self.assertEqual(env['LOGNAME'], account.pw_name)
+                        self.assertTrue(inherited.keys().isdisjoint(env))
+                        homes.append(home)
+                        (home/'score-created').touch()
+                        if fails:
+                            raise subprocess.CalledProcessError(1, argv)
+
+                    with (patch.multiple(remote, BENCH=instance.parent, LIVE_CGROUP=root/'cgroup',
+                                         CREDENTIAL_DIR=root/'credentials', PI_STATE_DIR=root/'pi-state'),
+                          patch.object(remote, 'assert_isolated'), patch.object(os, 'chown') as chown,
+                          patch.dict(os.environ, dict(inherited, HOME='/root', USER='root', LOGNAME='root')),
+                          patch.object(sys, 'stdin', StringIO('{"base_commit":"base"}')),
+                          patch.object(remote.subprocess, 'run', side_effect=score) as launch):
+                        if fails:
+                            with self.assertRaises(subprocess.CalledProcessError):
+                                remote.guest_accept(root)
+                        else:
+                            remote.guest_accept(root)
+                    launch.assert_called_once()
+                    self.assertFalse(homes[-1].exists())
+                (instance/'meta.json').unlink()
 
     def test_live_stages_selected_policy_and_only_overrides_when_requested(self):
         with tempfile.TemporaryDirectory() as temp:
