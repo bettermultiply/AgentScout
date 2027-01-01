@@ -1206,3 +1206,58 @@ class TestAScoutSubstrateUpgrades(unittest.TestCase):
         import inspect
         self.assertIn('action_reads', inspect.signature(self.specagent._salvageable_readonly_prefix).parameters)
 
+
+def test_cow_verified_prefix_salvages_latest_files_and_preserves_disposal_files():
+    cow = importlib.import_module('specagent.cow')
+    capabilities = Mock()
+    capabilities.model_complete.return_value = {
+        'text': json.dumps({'accepted_steps': 3, 'reason': 'step 4 rejected', 'replacement_action': None}),
+    }
+    def tool(aid, name, args):
+        return ap.ToolRecord._from_raw({'action_id': aid, 'kind': 'tool_execution', 'tool_name': name,
+                                        'status': 'succeeded', 'arguments': args})
+    results = [tool('e1', 'edit', {'path': 'src/core.py'}),
+               tool('t1', 'bash', {'command': 'pytest -q'}),
+               tool('r1', 'read', {'path': 'src/core.py'}),
+               tool('e2', 'edit', {'path': 'other.py'})]
+    writes = ap.ActionWrites._from_raw({
+        'mounts': {'/workspace': {'paths': ['/workspace/src/core.py', '/workspace/other.py'], 'publish': True}},
+        'by_action': [
+            {'action_id': 'e1', 'mounts': {'/workspace': {'paths': ['/workspace/src/core.py'], 'publish': True}}},
+            {'action_id': 'e2', 'mounts': {'/workspace': {'paths': ['/workspace/other.py'], 'publish': True}}},
+        ],
+    })
+    verdict = cow.specagent_match(ap.CandidateFacts._from_raw({}), results, writes, ap.ActionFreshness(False, {}), ap.ActionReads._from_raw({}),
+                        {'max_steps': 8}, capabilities, workspace='/workspace')
+    assert verdict.details['salvaged_files'] == ['/workspace/src/core.py']
+    assert [(r.id, r.files) for r in verdict.salvageable_results] == [
+        ('e1', ('/workspace/src/core.py',)), ('t1', ()), ('r1', ()),
+    ]
+    cand = ap.DisposeCandidate._from_raw({'branch_id': 'draft', 'match': verdict.to_dict(), 'candidate_results': results})
+    disposed = cow.specagent_dispose([cand]).to_dict()['draft']
+    assert disposed['results'][0]['files'] == ['/workspace/src/core.py']
+
+
+def test_cow_verified_prefix_rejects_suffix_overlap_atomically():
+    cow = importlib.import_module('specagent.cow')
+    cap = Mock()
+    cap.model_complete.return_value = {'text': '{"accepted_steps": 2, "reason": "bad", "replacement_action": null}'}
+    def rec(aid):
+        return ap.ToolRecord._from_raw({'action_id': aid, 'kind': 'tool_execution', 'tool_name': 'edit', 'status': 'succeeded', 'arguments': {}})
+    results = [rec('a'), rec('b'), rec('c')]
+    writes = ap.ActionWrites._from_raw({'by_action': [
+        {'action_id': 'a', 'mounts': {'/workspace': {'paths': ['/workspace/a.py'], 'publish': True}}},
+        {'action_id': 'b', 'mounts': {'/workspace': {'paths': ['/workspace/b.py'], 'publish': True}}},
+        {'action_id': 'c', 'mounts': {'/workspace': {'paths': ['/workspace/b.py'], 'publish': True}}},
+    ]})
+    verdict = cow.specagent_match(ap.CandidateFacts._from_raw({}), results, writes, ap.ActionFreshness(False, {}), ap.ActionReads._from_raw({}), {}, cap, workspace='/workspace')
+    assert verdict.details['salvaged_files'] == []
+
+
+class TestVerifiedPrefixCowSalvage(unittest.TestCase):
+    def test_files_and_disposal_preserved(self):
+        test_cow_verified_prefix_salvages_latest_files_and_preserves_disposal_files()
+
+    def test_suffix_overlap_is_atomic(self):
+        test_cow_verified_prefix_rejects_suffix_overlap_atomically()
+
