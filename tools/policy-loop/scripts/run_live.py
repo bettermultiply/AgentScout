@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run one SWE-bench instance and save artifacts for policy-loop ingest."""
 import argparse
+from datetime import datetime, timedelta, timezone
 import http.client
 import json
 import os
@@ -203,18 +204,24 @@ def record_acceptance(out, metrics, argv):
     return score
 
 
-def parse_native_pi(path, duration_seconds, status, error=None):
+def parse_native_pi(path, duration_seconds, status, error=None, wall_start_utc=None):
     """Parse Pi's JSON event protocol, whose final message events carry usage."""
     model_calls = tool_calls = successful_turns = 0
     total_cost_usd = 0.0
     cost_seen = False
     model_seconds = tool_seconds = None
     last_error_message = None
+    session_ts = None
     for line in path.read_text(errors='replace').splitlines() if path.is_file() else ():
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if session_ts is None and event.get('type') == 'session' and event.get('timestamp'):
+            try:
+                session_ts = datetime.fromisoformat(event['timestamp'].replace('Z', '+00:00')).astimezone(timezone.utc)
+            except (TypeError, ValueError):
+                pass
         kind = event.get('type')
         if kind == 'message_end':
             message = event.get('message') or {}
@@ -249,7 +256,14 @@ def parse_native_pi(path, duration_seconds, status, error=None):
     if status == 'succeeded' and model_calls > 0 and successful_turns == 0:
         status = 'failed'
         error = error or last_error_message or 'all assistant turns ended with stopReason=error'
-    return dict(duration_seconds=round(duration_seconds, 3), model_calls=model_calls or None,
+    startup_seconds = None
+    if wall_start_utc is not None and session_ts is not None:
+        end = wall_start_utc + timedelta(seconds=duration_seconds)
+        if wall_start_utc <= session_ts <= end:
+            startup_seconds = round(max(0.0, (session_ts - wall_start_utc).total_seconds()), 3)
+    task_wall_seconds = round(duration_seconds - startup_seconds, 3) if startup_seconds is not None else round(duration_seconds, 3)
+    return dict(duration_seconds=round(duration_seconds, 3), startup_seconds=startup_seconds,
+                task_wall_seconds=max(0.0, task_wall_seconds), model_calls=model_calls or None,
                 tool_calls=tool_calls or None,
                 model_seconds=round(model_seconds, 3) if model_seconds is not None else None,
                 tool_seconds=round(tool_seconds, 3) if tool_seconds is not None else None,
@@ -261,6 +275,7 @@ def run_native(args, out, workspace, prompt, env, base):
     log = out/'native_pi.log'
     stream = out/'native_pi.jsonl'
     start = time.monotonic()
+    wall_start_utc = datetime.now(timezone.utc)
     status, error = 'failed', None
     # In remote runs, remote_runner enforces equivalent outbound tool-egress blocking
     # for both modes: tool-network.sh in AScout mode and a per-UID firewall plus
@@ -277,7 +292,7 @@ def run_native(args, out, workspace, prompt, env, base):
         status, error = 'timeout', f'timed out after {args.timeout:g}s'
     except OSError as exc:
         error = str(exc)
-    metrics = parse_native_pi(stream, time.monotonic()-start, status, error)
+    metrics = parse_native_pi(stream, time.monotonic()-start, status, error, wall_start_utc)
     subprocess.run(['git', 'add', '--intent-to-add', '--all'], cwd=workspace, check=True)
     with (out/'workspace.diff').open('wb') as output:
         subprocess.run(['git', 'diff', '--binary', '--no-ext-diff', base, '--'], cwd=workspace,
@@ -285,7 +300,8 @@ def run_native(args, out, workspace, prompt, env, base):
     metrics.update(instance=args.instance, execution_mode='native', policy=None,
                    policy_dir=None, model=args.model, thinking=args.thinking,
                    spec_model=args.spec_model, environment=args.environment, run_id=None,
-                   run_dir=None, wall_seconds=metrics['duration_seconds'], acceptance_exit=None)
+                   run_dir=None, wall_seconds=metrics['duration_seconds'], startup_seconds=metrics['startup_seconds'],
+                   task_wall_seconds=metrics['task_wall_seconds'], acceptance_exit=None)
     return metrics
 
 
@@ -313,6 +329,8 @@ def run(args, out):
     run_id = run_dir = error = None
     status = 'failed'
     start = time.monotonic()
+    prompt_start = None
+    task_end = None
     with log.open('wb') as output:
         process = None
         try:
@@ -338,9 +356,11 @@ def run(args, out):
                 return True if state.get('ready') else None
 
             wait_for(process, 90, 'authority readiness', ready)
+            prompt_start = time.monotonic()
             request(port, api + '/request', {'action': 'prompt', 'prompt': prompt})
             result = wait_for(process, args.timeout, 'task completion',
                               lambda: task_status_detail(event_path))
+            task_end = time.monotonic()
             if isinstance(result, tuple):
                 status, error = result
             else:
@@ -349,6 +369,11 @@ def run(args, out):
             error = str(exc)
         finally:
             wall_seconds = time.monotonic() - start
+            if prompt_start is None:
+                startup_seconds, task_wall_seconds = wall_seconds, 0.0
+            else:
+                startup_seconds = prompt_start - start
+                task_wall_seconds = (task_end or time.monotonic()) - prompt_start
             if process is not None and not shutdown(process, port):
                 status = 'failed'
                 error = error or f'control plane exited {process.returncode} at shutdown'
@@ -368,7 +393,8 @@ def run(args, out):
     metrics = dict(instance=args.instance, execution_mode='ascout', policy=args.policy, policy_dir=str(policy_dir), model=args.model,
                    thinking=args.thinking, spec_model=args.spec_model, environment=args.environment,
                    run_id=run_id, run_dir=str(run_dir) if run_dir else None, wall_seconds=round(wall_seconds, 3),
-                   duration_seconds=round(wall_seconds, 3),
+                   duration_seconds=round(wall_seconds, 3), startup_seconds=round(startup_seconds, 3),
+                   task_wall_seconds=round(max(0.0, task_wall_seconds), 3),
                    model_calls=observed['timing'].get('authority_model_count'),
                    tool_calls=observed['timing'].get('authority_tool_count'),
                    model_seconds=observed['timing'].get('authority_model_seconds'),
