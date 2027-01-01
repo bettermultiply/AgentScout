@@ -650,10 +650,14 @@ def guest_accept(folder):
         json.dump(meta, output)
     (instance/'meta.json').chmod(0o644)
     account = pwd.getpwnam('nobody')
-    subprocess.run(['unshare', '--net', 'setpriv', '--reuid', str(account.pw_uid), '--regid', str(account.pw_gid),
-                    '--clear-groups',
-                    sys.executable, str(__file__), 'score', str(folder)], check=True,
-                   env=dict(os.environ, HOME='/nonexistent'))
+    with tempfile.TemporaryDirectory(prefix='ascout-accept-home-') as accept_home:
+        os.chown(accept_home, account.pw_uid, account.pw_gid)
+        accept_env = dict(os.environ, HOME=accept_home, USER=account.pw_name, LOGNAME=account.pw_name)
+        for name in ('XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'PYLINTHOME'):
+            accept_env.pop(name, None)
+        subprocess.run(['unshare', '--net', 'setpriv', '--reuid', str(account.pw_uid), '--regid', str(account.pw_gid),
+                        '--clear-groups',
+                        sys.executable, str(__file__), 'score', str(folder)], check=True, env=accept_env)
 
 
 def guest_score(folder):
