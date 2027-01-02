@@ -47,6 +47,7 @@ rules:
       function: specagent_match
       history: {mode: transcript_tail, max_entries: 64}
       action_io_scope: since_chance
+      session_tool_reuse: true
       policy_config:
         max_steps: 8
         verifier_model: zai-coding-cn/glm-5.4

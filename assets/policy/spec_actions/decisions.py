@@ -52,6 +52,17 @@ def admit(op, branch, policy_config):
     )
 
 
+def _prediction_items(text):
+    text = text.strip()
+    if text.startswith('```'):
+        text = text.partition('\n')[2].lstrip()
+    start = min((i for i in (text.find('['), text.find('{')) if i >= 0), default=-1)
+    if start < 0:
+        raise ValueError('missing JSON prediction')
+    value, _ = json.JSONDecoder().raw_decode(text, start)
+    return value if isinstance(value, list) else [value]
+
+
 def _drafts(chance, history, user_task, capabilities, config):
     is_model = chance.action_kind == 'model_inference'
     if not is_model and (chance.action_kind != 'tool_execution'
@@ -62,10 +73,7 @@ def _drafts(chance, history, user_task, capabilities, config):
         return []
     if is_model:
         instruction = (
-            'Predict the single next authoritative read-only tool call, e.g. '
-            '{"name":"read","arguments":{"path":"relative/path"},"p":0.7} or '
-            '{"name":"bash","arguments":{"command":"git status"},"p":0.7}. '
-            'Only predict strictly read-only bash commands. '
+            'Predict the single next authoritative read-only tool call, preserving exact arguments. '
         )
     else:
         instruction = (
@@ -74,8 +82,8 @@ def _drafts(chance, history, user_task, capabilities, config):
         )
     data = {
         'task': [p[:2000] for p in user_task.prompts[-2:]],
-        'recent': [{'kind': e.kind, 'tool': e.tool_name, 'args': str(dict(e.arguments))[:300],
-                   'text': (e.output_text or e.content)[:600]} for e in history],
+        'recent': [{'kind': e.kind, 'tool': e.tool_name, 'args': str(dict(e.arguments))[:800],
+                   'text': (e.output_text or e.content)[:3000]} for e in history],
         'current_tool': chance.tool_name,
         'current_arguments': dict(chance.arguments),
     }
@@ -90,14 +98,11 @@ def _drafts(chance, history, user_task, capabilities, config):
         if not provider or not model:
             continue
         try:
-            answer = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': prompt, 'max_tokens': 1024})
+            answer = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': prompt, 'thinking': str(config.get('thinking') or 'low'), 'max_tokens': int(config.get('predictor_max_tokens', 2048))})
             text = answer['text']
             if not isinstance(text, str):
                 continue
-            text = text.strip()
-            if text.startswith('```') and text.endswith('```'):
-                text = text.partition('\n')[2][:-3]
-            items = json.loads(text[text.find('['):text.rfind(']') + 1])
+            items = _prediction_items(text)
         except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
             continue
         if not isinstance(items, list):
@@ -105,14 +110,16 @@ def _drafts(chance, history, user_task, capabilities, config):
         for item in items[:k]:
             if not isinstance(item, Mapping):
                 continue
-            p = item.get('p')
+            p = item.get('p', item.get('confidence'))
+            name = item.get('name') or item.get('tool') or item.get('tool_name')
+            args = item.get('arguments', item.get('args'))
             if type(p) not in (int, float) or not 0 <= p <= 1:
                 continue
             if is_model:
-                key = _canonical_key(item.get('name'), item.get('arguments'), config)
+                key = _canonical_key(name, args, config)
                 if key is None:
                     continue
-                payload = {'kind': 'predicted_tool_calls', 'tool_calls': [{'name': item['name'], 'arguments': item['arguments']}]}
+                payload = {'kind': 'predicted_tool_calls', 'tool_calls': [{'name': name, 'arguments': args}]}
             else:
                 text, is_error = item.get('text'), item.get('is_error')
                 if not isinstance(text, str) or len(text) > 4096 or type(is_error) is not bool:

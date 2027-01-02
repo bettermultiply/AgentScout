@@ -75,6 +75,7 @@ rules:
     admit:
       include: [{kind: model_inference, max_depth: 1}]
       function: runahead_admit_model_draft
+      policy_config: {in_flight_grid: [150, 450, 1000], recheck_ms: 400}
     launch: eager
     predict:
       function: runahead_predict_model_action
@@ -85,6 +86,11 @@ rules:
         thinking: low
       policy_config:
         max_live_candidates: 6
+        obs_drafter_model: deepseek/deepseek-flash
+        in_flight_grid: [150, 450, 1000]
+        recheck_ms: 400
+        min_stream_p: 0.5
+        defer_t0_without_static: true
     extent:
       function: runahead_extent
       max_steps: 2

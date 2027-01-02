@@ -890,9 +890,9 @@ class TestComposedNestedModelRunahead(unittest.TestCase):
         self.assertIn('tomasullm_model_runahead', rules)
         rule = rules['tomasullm_model_runahead']
         self.assertEqual(rule['admit']['include'], [{'kind': 'model_inference', 'max_depth': 2}])
-        self.assertEqual(rule['admit']['function'], 'admit_nested_model_runahead')
+        self.assertEqual(rule['admit']['function'], 'admit_composed_model_runahead')
         self.assertEqual(rule['launch'], 'eager')
-        self.assertEqual(rule['predict']['function'], 'runahead_predict_model_action')
+        self.assertEqual(rule['predict']['function'], 'predict_composed_model_runahead')
         self.assertTrue(rule['predict']['policy_config']['static_post_edit_only'])
         self.assertEqual(rule['extent']['max_steps'], 2)
         self.assertEqual(rule['effect']['fs_write'], 'allow')
@@ -1088,4 +1088,176 @@ class TestComposedNestedModelRunahead(unittest.TestCase):
         self.assertIsInstance(local_disp.by_branch['cand-d2'], ap.Salvage)
         self.assertEqual(len(local_disp.by_branch['cand-d2'].results), 1)
 
+
+class TestAScoutSubstrateUpgrades(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.spec_actions = _decisions('spec_actions')
+        directory = POLICIES / 'spec_actions'
+        spec = importlib.util.spec_from_file_location('spec_actions_ascout_tests', directory / 'ascout.py')
+        cls.ascout = importlib.util.module_from_spec(spec)
+        with patch.object(sys, 'path', [str(directory), *sys.path]):
+            spec.loader.exec_module(cls.ascout)
+        assets = str(POLICIES)
+        if assets not in sys.path:
+            sys.path.insert(0, assets)
+        cls.composed = _decisions('composed_ascout')
+        cls.tomasu = importlib.import_module('tomasullm.runahead')
+        cls.specagent = importlib.import_module('specagent.cow')
+
+    def test_spec_actions_context_and_admission_grid(self):
+        source = (POLICIES / 'spec_actions' / 'decisions.py').read_text()
+        self.assertIn('[:800]', source)
+        self.assertIn('[:3000]', source)
+        op = ap.AdmitOp._from_raw({'kind': 'model_inference', 'action_id': 'a'})
+        branch = ap.BranchView._from_raw({'assumption_depth': 0, 'is_candidate': False})
+        content = ap.InFlightContent._from_raw({'thinking': 'x'})
+        inf = ap.InFlightInference._from_raw({'action_id': 'a', 'approx_tokens': 2})
+        result = self.ascout.ascout_admit(op, branch, {'depth': 1, 'actor_ms': 3000, 'speculator_ms': 1000, 'in_flight_grid': [1, 2]}, inf, content, {'spec_actions_grid': {'a': 1}})
+        self.assertFalse(result)
+
+    def test_spec_actions_yaml_admits_and_extracts_mutating_eec_call(self):
+        rule = yaml.safe_load((POLICIES / 'spec_actions' / 'ascout.yaml').read_text())['rules'][0]
+        config = rule['admit']['policy_config']
+        self.assertGreater(config['speculator_ms'], 0)
+        op = ap.AdmitOp._from_raw({'kind': 'model_inference', 'action_id': 'a'})
+        branch = ap.BranchView._from_raw({'assumption_depth': 0})
+        stream = ap.InFlightContent._from_raw({'thinking': 'Cancel reservation RES007.'})
+        inference = ap.InFlightInference._from_raw({'action_id': 'a', 'approx_tokens': 100})
+        state = {'delivered_results': []}
+        admission = self.ascout.ascout_admit(op, branch, config, inference, stream, state)
+        self.assertEqual(admission.result, ap.Admit.admit_and_recheck(300))
+        self.assertEqual(admission.patch, {'spec_actions_grid': {'a': 0}})
+        chance = ap.ChanceInfo._from_raw({'action_kind': 'model_inference', 'operation_id': 'a'})
+        task = ap.UserTask._from_raw({})
+        cap = Mock()
+        cap.model_complete.return_value = {'text': '```json\n{"tool":"cancel_reservation","args":{"reservation_id":"RES007"},"confidence":0.85}\n```'}
+        cfg = rule['predict']['policy_config']
+
+        def predict(patch):
+            return self.ascout.ascout_predict(chance, branch, (), task, cap, cfg, stream, policy_state=patch)
+
+        result = predict(state)
+        request = cap.model_complete.call_args.args[0]
+        self.assertIn('Allowed tools', request['prompt'])
+        self.assertIn('cancel_reservation', request['prompt'])
+        self.assertIn('RES007', request['prompt'])
+        self.assertEqual((request['thinking'], request['max_tokens']), ('low', 2048))
+        self.assertEqual(set(result.patch), {'spec_actions_seen'})
+        self.assertTrue(result.result.proposals[0].provenance.extra['eec_eligible'])
+        self.assertEqual(predict(result.patch).reason, 'stream_duplicate')
+        self._assert_stream_diagnostics(cap, predict, state, 'cancel_reservation')
+
+    def test_tomasullm_stream_diagnostics_and_delta(self):
+        runtime = ap.RuntimeView._from_raw({'capabilities': {'effect_protection': {'fs_cow': True}}})
+        writes = ap.ActionWrites._from_raw({})
+        stream = ap.InFlightContent._from_raw({'thinking': 'Read pkg/mod.py'})
+        inference = ap.InFlightInference._from_raw({'action_id': 'a', 'approx_tokens': 150})
+        state = {'delivered_results': []}
+        cap = Mock()
+        cap.model_complete.return_value = {'text': '{"tool":"read","args":{"path":"pkg/mod.py"},"confidence":0.85}'}
+
+        def predict(patch):
+            return self.tomasu.runahead_predict_model_action(
+                (), writes, runtime, (), patch, {'max_live_candidates': 6},
+                capabilities=cap, in_flight_content=stream, in_flight_inference=inference,
+            )
+
+        result = predict(state)
+        request = cap.model_complete.call_args.args[0]
+        self.assertIn('pytest tests/test_mod.py -k foo', request['prompt'])
+        self.assertEqual((request['thinking'], request['max_tokens']), ('low', 2048))
+        self.assertEqual(set(result.patch), {'tomasullm_stream_seen'})
+        self.assertEqual(predict(result.patch).reason, 'stream_duplicate')
+        self._assert_stream_diagnostics(cap, predict, state, 'read', {'path': 'pkg/mod.py'})
+
+    def _assert_stream_diagnostics(self, cap, predict, state, eligible_tool, args=None):
+        for text, reason in (
+            ('', 'stream_empty_text'), ('[{', 'stream_parse_error'), ('[]', 'stream_empty_array'),
+            ('{"name":"unsupported","arguments":{},"p":0.9}', 'stream_ineligible_tool'),
+            (json.dumps({'name': eligible_tool, 'arguments': args or {}, 'p': 0.1}), 'stream_low_confidence'),
+        ):
+            with self.subTest(reason=reason):
+                cap.model_complete.return_value = {'text': text}
+                self.assertEqual(predict(state).reason, reason)
+        cap.model_complete.side_effect = RuntimeError('mock failure')
+        self.assertEqual(predict(state).reason, 'stream_call_error')
+
+    def test_composed_signature_and_takeover(self):
+        import inspect
+        names = tuple(inspect.signature(self.composed.predict_composed_model_runahead).parameters)
+        self.assertIn('branch', names)
+        self.assertIn('in_flight_content', names)
+        self.assertNotIn('args', names)
+        self.assertNotIn('kwargs', names)
+        op = ap.AdmitOp._from_raw({'kind': 'model_inference', 'action_id': 'a'})
+        branch = ap.BranchView._from_raw({'is_candidate': False, 'assumption_depth': 0})
+        self.assertIsNotNone(self.composed.admit_specagent_composed(op, branch))
+        inf = ap.InFlightInference._from_raw({'action_id': 'a', 'approx_tokens': 1})
+        self.assertFalse(self.composed.admit_specagent_composed(op, branch, inf))
+
+    def test_tomasullm_t0_and_promote_parity(self):
+        op = ap.AdmitOp._from_raw({'kind': 'model_inference', 'action_id': 'a'})
+        branch = ap.BranchView._from_raw({'is_candidate': False, 'assumption_depth': 0})
+        self.assertIsInstance(self.tomasu.runahead_admit_model_draft(op, branch, policy_config={'recheck_ms': 400}), ap.WithState)
+        self.assertNotIn('ap.Promote()', (POLICIES / 'tomasullm' / 'runahead.py').read_text())
+
+    def test_specagent_salvage_exposes_action_reads(self):
+        import inspect
+        self.assertIn('action_reads', inspect.signature(self.specagent._salvageable_readonly_prefix).parameters)
+
+
+def test_cow_verified_prefix_salvages_latest_files_and_preserves_disposal_files():
+    cow = importlib.import_module('specagent.cow')
+    capabilities = Mock()
+    capabilities.model_complete.return_value = {
+        'text': json.dumps({'accepted_steps': 3, 'reason': 'step 4 rejected', 'replacement_action': None}),
+    }
+    def tool(aid, name, args):
+        return ap.ToolRecord._from_raw({'action_id': aid, 'kind': 'tool_execution', 'tool_name': name,
+                                        'status': 'succeeded', 'arguments': args})
+    results = [tool('e1', 'edit', {'path': 'src/core.py'}),
+               tool('t1', 'bash', {'command': 'pytest -q'}),
+               tool('r1', 'read', {'path': 'src/core.py'}),
+               tool('e2', 'edit', {'path': 'other.py'})]
+    writes = ap.ActionWrites._from_raw({
+        'mounts': {'/workspace': {'paths': ['/workspace/src/core.py', '/workspace/other.py'], 'publish': True}},
+        'by_action': [
+            {'action_id': 'e1', 'mounts': {'/workspace': {'paths': ['/workspace/src/core.py'], 'publish': True}}},
+            {'action_id': 'e2', 'mounts': {'/workspace': {'paths': ['/workspace/other.py'], 'publish': True}}},
+        ],
+    })
+    verdict = cow.specagent_match(ap.CandidateFacts._from_raw({}), results, writes, ap.ActionFreshness(False, {}), ap.ActionReads._from_raw({}),
+                        {'max_steps': 8}, capabilities, workspace='/workspace')
+    assert verdict.details['salvaged_files'] == ['/workspace/src/core.py']
+    assert [(r.id, r.files) for r in verdict.salvageable_results] == [
+        ('e1', ('/workspace/src/core.py',)), ('t1', ()), ('r1', ()),
+    ]
+    cand = ap.DisposeCandidate._from_raw({'branch_id': 'draft', 'match': verdict.to_dict(), 'candidate_results': results})
+    disposed = cow.specagent_dispose([cand]).to_dict()['draft']
+    assert disposed['results'][0]['files'] == ['/workspace/src/core.py']
+
+
+def test_cow_verified_prefix_rejects_suffix_overlap_atomically():
+    cow = importlib.import_module('specagent.cow')
+    cap = Mock()
+    cap.model_complete.return_value = {'text': '{"accepted_steps": 2, "reason": "bad", "replacement_action": null}'}
+    def rec(aid):
+        return ap.ToolRecord._from_raw({'action_id': aid, 'kind': 'tool_execution', 'tool_name': 'edit', 'status': 'succeeded', 'arguments': {}})
+    results = [rec('a'), rec('b'), rec('c')]
+    writes = ap.ActionWrites._from_raw({'by_action': [
+        {'action_id': 'a', 'mounts': {'/workspace': {'paths': ['/workspace/a.py'], 'publish': True}}},
+        {'action_id': 'b', 'mounts': {'/workspace': {'paths': ['/workspace/b.py'], 'publish': True}}},
+        {'action_id': 'c', 'mounts': {'/workspace': {'paths': ['/workspace/b.py'], 'publish': True}}},
+    ]})
+    verdict = cow.specagent_match(ap.CandidateFacts._from_raw({}), results, writes, ap.ActionFreshness(False, {}), ap.ActionReads._from_raw({}), {}, cap, workspace='/workspace')
+    assert verdict.details['salvaged_files'] == []
+
+
+class TestVerifiedPrefixCowSalvage(unittest.TestCase):
+    def test_files_and_disposal_preserved(self):
+        test_cow_verified_prefix_salvages_latest_files_and_preserves_disposal_files()
+
+    def test_suffix_overlap_is_atomic(self):
+        test_cow_verified_prefix_rejects_suffix_overlap_atomically()
 

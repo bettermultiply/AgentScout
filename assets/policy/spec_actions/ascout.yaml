@@ -26,6 +26,8 @@ rules:
         depth: 3
         actor_ms: 3000
         speculator_ms: 1000
+        recheck_ms: 300
+        in_flight_grid: [100, 300, 700]
     launch: eager
     predict:
       function: ascout_predict
@@ -35,7 +37,9 @@ rules:
         predictor_models: [deepseek/deepseek-flash]
         candidate_models: [deepseek/deepseek-flash]
         thinking: low
-        gate: {mode: fixed, delta: 0.0, cost: 0.0}
+        gate: {mode: threshold, min_p: 0.5, delta: 0.0, cost: 0.0}
+        recheck_ms: 300
+        in_flight_grid: [100, 300, 700]
     extent:
       function: extent
       max_steps: 2
@@ -45,5 +49,6 @@ rules:
     match:
       function: ascout_match
       action_io_scope: since_chance
+      session_tool_reuse: true
     dispose:
       function: ascout_dispose

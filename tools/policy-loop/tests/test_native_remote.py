@@ -4,8 +4,25 @@ import sys
 from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import remote_runner as remote
+import run_live
 
 class NativeRemoteTest(unittest.TestCase):
+    def test_parse_native_pi_records_two_layer_timing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'native_pi.jsonl'
+            path.write_text('{"type":"session","timestamp":"2027-01-01T00:00:02Z"}\n')
+            result = run_live.parse_native_pi(path, 5.0, 'failed', wall_start_utc=run_live.datetime.fromisoformat('2027-01-01T00:00:00+00:00'))
+            self.assertEqual(result['startup_seconds'], 2.0)
+            self.assertEqual(result['task_wall_seconds'], 3.0)
+
+    def test_parse_native_pi_missing_session_keeps_full_task_time(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'native_pi.jsonl'
+            path.write_text('')
+            result = run_live.parse_native_pi(path, 5.0, 'failed')
+            self.assertIsNone(result['startup_seconds'])
+            self.assertEqual(result['task_wall_seconds'], 5.0)
+
     def test_native_live_script_uses_subshell_before_cgroup_assignment(self):
         body = remote.live_script('/tmp/run', 'label')
         start = body.index('== native')
