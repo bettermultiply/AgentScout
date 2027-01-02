@@ -664,8 +664,11 @@ class RemoteRunnerTest(unittest.TestCase):
             self.assertEqual(seen_live_json['image'], 'ascout-9tasks')
             self.assertEqual(seen_live_json['thinking'], 'medium')
             self.assertEqual(seen_live_json['policy'], 'tomasullm')
+            self.assertEqual(seen_live_json['git_commit'], remote.corpus.repo_git_commit(remote.corpus.ROOT))
+            self.assertEqual(seen_live_json['policy_sha256'],
+                             remote.corpus.policy_dir_sha256(remote.corpus.ROOT/'assets/policy/tomasullm'))
 
-        # Verify guest_live forwards spec['thinking'] to run_live.py.
+        # Verify the guest forwards the host's run settings and provenance.
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             credentials = folder / 'credentials'
@@ -675,6 +678,7 @@ class RemoteRunnerTest(unittest.TestCase):
             remote.corpus.dump(folder / 'live.json', dict(
                 instance='a__b-1', smoke=False, policy='tomasullm', model='zai/glm-5.4',
                 thinking='low', spec_model='zai-coding-cn/glm-5.3-flash', timeout=60, remote='193',
+                git_commit='a'*40, policy_sha256='b'*64,
             ))
             with (patch.multiple(remote, CREDENTIAL_DIR=str(credentials), PI_STATE_DIR=str(folder / 'pi-state')),
                   patch.object(remote, 'assert_isolated'), patch.object(os, 'chown'),
@@ -686,6 +690,8 @@ class RemoteRunnerTest(unittest.TestCase):
             argv = run.call_args.args[0]
             self.assertEqual(argv[argv.index('--policy') + 1], 'tomasullm')
             self.assertEqual(argv[argv.index('--thinking') + 1], 'low')
+            self.assertEqual(argv[argv.index('--git-commit') + 1], 'a'*40)
+            self.assertEqual(argv[argv.index('--policy-sha256') + 1], 'b'*64)
 
 
 if __name__ == '__main__':
